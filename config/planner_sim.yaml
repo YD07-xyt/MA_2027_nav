@@ -16,14 +16,14 @@ ros2:
   save_global_map_path:  "map"                # 探索地图保存目录路径，调用 save_map_srv_topic 后传给 MaMap 保存 .pgm + .yaml
   save_map_srv_topic: "/save_global_map"      # 保存探索地图的 ROS2 服务名 (std_srvs/srv/Trigger)
   map_params_path: "src/navigation/config/map.yaml"   # 地图配置文件路径，传给 MaMap 构造加载
-  global_map_path: "src/navigation/map/rmuc2027.pgm"  # 静态全局栅格地图路径，仅 mapping_model=false 时启动加载
+  global_map_path: "src/navigation/map/rmuc2027-test1.pgm"  # 静态全局栅格地图路径，仅 mapping_model=false 时启动加载
   # 点击隧道区域保存/加载
   tunnel_regions_path: "map/tunnel_regions.yaml"          # 隧道多边形 YAML 路径（相对进程工作目录）；mapping_model=false 启动加载，点选满 4 点或调服务时保存
   save_tunnel_regions_srv_topic: "/save_tunnel_regions"   # 手动保存隧道区域的 ROS2 服务名 (std_srvs/srv/Trigger)
 
 # ==================== 地图模式 ====================
 map:
-  mapping_model: true   # true=建图模式（允许图外目标按块扩图），false=规划模式（加载静态先验图与隧道区域，图外目标拒收）
+  mapping_model: false   # true=建图模式（允许图外目标按块扩图），false=规划模式（加载静态先验图与隧道区域，图外目标拒收）
 
 
 # ==================== 规划器配置 ====================
