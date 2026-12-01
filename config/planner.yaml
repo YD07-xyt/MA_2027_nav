@@ -1,3 +1,9 @@
+# ==================== 日志落盘配置 ====================
+logger:
+  enable: true    # 是否启用分 logger 同步纯文本文件落盘（false 仅输出到终端；终端保持整行按级别着色）
+  dir: "logs"     # 日志根目录（相对进程工作目录或绝对路径），每次运行生成 logYYYYMMDDHHMM/<logger>.log（同分钟冲突追加 _01/_02）
+  level: "info"   # 文件落盘最低级别：trace / debug / info / warn / error / critical / off（默认 info；终端仍保持 info）
+
 # ==================== ROS2 话题 / 路径配置 ====================
 ros2:
   num_threads: 8   # MultiThreadedExecutor 线程数（0 表示使用全部 CPU 核心数）

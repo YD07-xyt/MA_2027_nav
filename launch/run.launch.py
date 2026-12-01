@@ -13,7 +13,7 @@ def generate_launch_description():
     pkg_share = get_package_share_directory('ma_nav')
     
     # 默认配置文件路径（使用包内相对路径，更健壮）
-    default_config = os.path.join(pkg_share, 'config', 'planner.yaml')
+    default_config = os.path.join(pkg_share, 'config', 'planner_sim.yaml')
 
     # 声明参数，允许外部覆盖
     params_file_arg = DeclareLaunchArgument(
