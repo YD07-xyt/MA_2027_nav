@@ -6,6 +6,7 @@
 #include "traj_optimize/ma_spline_opt/optimizer_config.h"
 #include "traj_optimize/gcopter/trajectory.hpp"
 #include "utils/eigen_alias.hpp"
+#include "utils/logger.hpp"
 #include "ros2/color_msg_utils.hpp"
 #include <algorithm>
 #include <chrono>
@@ -822,7 +823,7 @@ void PubOptPath(SplineTrajectory::PPolyND<2, 6> traj, const std::string& frame_i
 
     inline void visualizeMap(const std::vector<Eigen::Vector3d>& map, const std::string& frame_id = "world") {
         if (!Mappub) {
-            spdlog::warn("map pub  empty");
+            logger::warn(logger::ros2, "map pub  empty");
             return;
         }
         if (map.empty()) {
@@ -1004,11 +1005,11 @@ void PubOptPath(SplineTrajectory::PPolyND<2, 6> traj, const std::string& frame_i
     }
     inline void visualizeSurfMap(const std::vector<Eigen::Vector3d>& surf_map, const std::string& frame_id = "world") {
         if (!SurfMapPub) {
-            spdlog::warn("map pub  empty");
+            logger::warn(logger::ros2, "map pub  empty");
             return;
         }
         if (surf_map.empty()) {
-            spdlog::warn("surf_map empty");
+            logger::warn(logger::ros2, "surf_map empty");
             return;
         }
 

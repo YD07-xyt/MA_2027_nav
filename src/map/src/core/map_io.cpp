@@ -300,7 +300,8 @@ auto MapIO::load(std::string_view map_path, const LoadOptions& options) -> tl::e
             out.terrain_prior = std::move(*prior_res);
             out.terrain_prior_path = terrain_candidate;
         } else {
-            logger::MaMap->warn(
+            logger::warn(
+                logger::MaMap,
                 "Companion terrain prior ignored ({}): {}; falling back to 2D static map without 2.5D prior",
                 terrain_candidate,
                 prior_res.error()

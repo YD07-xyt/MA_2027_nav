@@ -96,7 +96,8 @@ auto OnlineTerrainMapper::getOrCreateChunkLocked(const ChunkKey& key) -> Chunk* 
     if (chunks_.size() >= cfg_.max_chunks) {
         if (!chunk_limit_warned_) {
             chunk_limit_warned_ = true;
-            logger::MaMap->warn(
+            logger::warn(
+                logger::MaMap,
                 "[OnlineTerrainMapper] Sparse 3D chunk limit reached ({} chunks); refusing new chunks to bound memory.",
                 cfg_.max_chunks
             );

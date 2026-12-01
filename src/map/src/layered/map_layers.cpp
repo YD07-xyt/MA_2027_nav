@@ -154,7 +154,8 @@ auto StaticMapLayer::load(const LoadedMap& loaded) -> void {
 
 auto StaticMapLayer::setOccupancyMatrix(const grid_map::RowMatrixXi& mat, bool* changed) -> bool {
     if (!geom_.isValid() || mat.rows() != geom_.voxel_num.x() || mat.cols() != geom_.voxel_num.y()) {
-        logger::MaMap->error(
+        logger::error(
+            logger::MaMap,
             "StaticMapLayer::setOccupancyMatrix size mismatch: got {}x{}, expected {}x{}",
             mat.rows(),
             mat.cols(),

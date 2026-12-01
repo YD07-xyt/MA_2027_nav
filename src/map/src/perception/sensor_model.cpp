@@ -30,7 +30,8 @@ auto SensorModel::setConfig(const Config& cfg) -> void {
 
     auto sanitizeVec3 = [](Eigen::Vector3d& v, const Eigen::Vector3d& def, const char* name) {
         if (!v.allFinite()) {
-            logger::MaMap->warn(
+            logger::warn(
+                logger::MaMap,
                 "[SensorModel] non-finite {} [{}, {}, {}]; falling back to default [{}, {}, {}]",
                 name,
                 v.x(),
@@ -45,7 +46,7 @@ auto SensorModel::setConfig(const Config& cfg) -> void {
     };
     auto sanitizeScalar = [](double& v, double def, const char* name) {
         if (!std::isfinite(v)) {
-            logger::MaMap->warn("[SensorModel] non-finite {} = {}; falling back to {}", name, v, def);
+            logger::warn(logger::MaMap, "[SensorModel] non-finite {} = {}; falling back to {}", name, v, def);
             v = def;
         }
     };
@@ -62,11 +63,12 @@ auto SensorModel::setConfig(const Config& cfg) -> void {
     sanitizeScalar(cfg_.fov_margin_deg, defaults.fov_margin_deg, "fov_margin_deg");
 
     if (cfg_.min_range < 0.0) {
-        logger::MaMap->warn("[SensorModel] negative min_range {}; clamping to 0", cfg_.min_range);
+        logger::warn(logger::MaMap, "[SensorModel] negative min_range {}; clamping to 0", cfg_.min_range);
         cfg_.min_range = 0.0;
     }
     if (cfg_.max_range < cfg_.min_range) {
-        logger::MaMap->warn(
+        logger::warn(
+            logger::MaMap,
             "[SensorModel] max_range {} < min_range {}; clamping max_range to min_range",
             cfg_.max_range,
             cfg_.min_range
@@ -75,11 +77,12 @@ auto SensorModel::setConfig(const Config& cfg) -> void {
     }
     if (cfg_.fov_margin_deg < 0.0) {
         // 视场边界容差必须为非负扩张量，负值会反向收窄视场。
-        logger::MaMap->warn("[SensorModel] negative fov_margin_deg {}; clamping to 0", cfg_.fov_margin_deg);
+        logger::warn(logger::MaMap, "[SensorModel] negative fov_margin_deg {}; clamping to 0", cfg_.fov_margin_deg);
         cfg_.fov_margin_deg = 0.0;
     }
     if (cfg_.fov_min_elev_deg > cfg_.fov_max_elev_deg) {
-        logger::MaMap->warn(
+        logger::warn(
+            logger::MaMap,
             "[SensorModel] fov_min_elev_deg {} > fov_max_elev_deg {}; swapping bounds",
             cfg_.fov_min_elev_deg,
             cfg_.fov_max_elev_deg
@@ -209,7 +212,8 @@ auto SensorModel::checkExtrinsicsOnce(std::span<const Eigen::Vector3d> pts_world
         const double p5 = elevs_deg[elevs_deg.size() * 5 / 100];
         const double p50 = elevs_deg[elevs_deg.size() / 2];
         const double p95 = elevs_deg[elevs_deg.size() * 95 / 100];
-        logger::MaMap->warn(
+        logger::warn(
+            logger::MaMap,
             "[SensorModel] Extrinsics self-check: {:.1f}% points fall outside [{:.1f}, {:.1f}] deg "
             "(measured lidar elev p5={:.1f}, p50={:.1f}, p95={:.1f} deg; configured rpy_deg=[{:.1f}, {:.1f}, {:.1f}]). "
             "Check sensor.rpy_deg sign (REP-103: pitch=-20 tilts +X upward 20 deg).",

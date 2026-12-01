@@ -27,98 +27,94 @@
 #include <chrono>
 #include <cstring>
 #include <memory>
-#include"utils/logger.hpp"
+#include "utils/logger.hpp"
 #include <string>
 #include <unistd.h>
 
 namespace utils {
-    inline auto get_current_dir_name()->double{
-        return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+inline auto get_current_dir_name() -> double {
+    return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+class TimeConsuming {
+public:
+    TimeConsuming();
+
+    TimeConsuming(std::string msg, int repeat_time) {
+        repeat_time_ = repeat_time;
+        msg_ = msg;
+        tc_start = std::chrono::high_resolution_clock::now();
+        has_shown = false;
+        print_ = true;
     }
-    
-    class TimeConsuming {
 
-    public:
-        TimeConsuming();
+    TimeConsuming(std::string msg, bool print_log) {
+        msg_ = msg;
+        repeat_time_ = 1;
+        print_ = print_log;
+        tc_start = std::chrono::high_resolution_clock::now();
+        has_shown = false;
+    }
 
-        TimeConsuming(std::string msg, int repeat_time) {
-            repeat_time_ = repeat_time;
-            msg_ = msg;
-            tc_start = std::chrono::high_resolution_clock::now();
-            has_shown = false;
-            print_ = true;
-        
-        }
-
-        TimeConsuming(std::string msg, bool print_log) {
-            msg_ = msg;
-            repeat_time_ = 1;
-            print_ = print_log;
-            tc_start = std::chrono::high_resolution_clock::now();
-            has_shown = false;
-            
-        }
-
-        ~TimeConsuming() {
-            if (!has_shown && enable_ && print_) {
-                tc_end = std::chrono::high_resolution_clock::now();
-                double dt = std::chrono::duration_cast<std::chrono::duration<double >>(tc_end - tc_start).count();
-                double t_us = (double) dt * 1e6 / repeat_time_;
-                if (t_us < 1) {
-                    t_us *= 1000;
-                    logger::info(logger::timer,"[TIMER] {} time consuming \033[32m {} ns\033[0m\n", msg_.c_str(), t_us);
-
-                } else if (t_us > 1e6) {
-                    t_us /= 1e6;
-                    logger::info(logger::timer,"[TIMER] {} time consuming \033[32m {} s\033[0m\n", msg_.c_str(), t_us);
-                } else if (t_us > 1e3) {
-                    t_us /= 1e3;
-                    logger::info(logger::timer,"[TIMER] {} time consuming \033[32m {} ms\033[0m\n", msg_.c_str(), t_us);
-                } else
-                logger::info(logger::timer,"[TIMER] {} time consuming \033[32m {} us\033[0m\n", msg_.c_str(), t_us);
-            }
-        }
-
-        void set_enbale(bool enable) {
-            enable_ = enable;
-        }
-
-        void start() {
-            tc_start = std::chrono::high_resolution_clock::now();
-        }
-
-        double stop() {
-            if (!enable_) { return 0; }
-            has_shown = true;
+    ~TimeConsuming() {
+        if (!has_shown && enable_ && print_) {
             tc_end = std::chrono::high_resolution_clock::now();
-            double dt = std::chrono::duration_cast<std::chrono::duration<double >>(tc_end - tc_start).count();
-            if (!print_) {
-                return dt;
-            }
-            double t_us = (double) dt * 1e6 / repeat_time_;
+            double dt = std::chrono::duration_cast<std::chrono::duration<double>>(tc_end - tc_start).count();
+            double t_us = (double)dt * 1e6 / repeat_time_;
             if (t_us < 1) {
                 t_us *= 1000;
-                logger::timer->info("[TIMER] {} time consuming \033[32m {} ns\033[0m\n", msg_.c_str(), t_us);
+                logger::info(logger::timer, "[TIMER] {} time consuming \033[32m {} ns\033[0m\n", msg_.c_str(), t_us);
+
             } else if (t_us > 1e6) {
                 t_us /= 1e6;
-                logger::timer->info("[TIMER] {} time consuming \033[32m {} s\033[0m\n", msg_.c_str(), t_us);
+                logger::info(logger::timer, "[TIMER] {} time consuming \033[32m {} s\033[0m\n", msg_.c_str(), t_us);
             } else if (t_us > 1e3) {
                 t_us /= 1e3;
-                logger::timer->info("[TIMER] {} time consuming \033[32m {} ms\033[0m\n", msg_.c_str(), t_us);
-            } else
-                logger::timer->info("[TIMER] {} time consuming \033[32m {} us\033[0m\n", msg_.c_str(), t_us);
+                logger::info(logger::timer, "[TIMER] {} time consuming \033[32m {} ms\033[0m\n", msg_.c_str(), t_us);
+            } else logger::info(logger::timer, "[TIMER] {} time consuming \033[32m {} us\033[0m\n", msg_.c_str(), t_us);
+        }
+    }
+
+    void set_enbale(bool enable) {
+        enable_ = enable;
+    }
+
+    void start() {
+        tc_start = std::chrono::high_resolution_clock::now();
+    }
+
+    double stop() {
+        if (!enable_) {
+            return 0;
+        }
+        has_shown = true;
+        tc_end = std::chrono::high_resolution_clock::now();
+        double dt = std::chrono::duration_cast<std::chrono::duration<double>>(tc_end - tc_start).count();
+        if (!print_) {
             return dt;
         }
+        double t_us = (double)dt * 1e6 / repeat_time_;
+        if (t_us < 1) {
+            t_us *= 1000;
+            logger::info(logger::timer, "[TIMER] {} time consuming \033[32m {} ns\033[0m\n", msg_.c_str(), t_us);
+        } else if (t_us > 1e6) {
+            t_us /= 1e6;
+            logger::info(logger::timer, "[TIMER] {} time consuming \033[32m {} s\033[0m\n", msg_.c_str(), t_us);
+        } else if (t_us > 1e3) {
+            t_us /= 1e3;
+            logger::info(logger::timer, "[TIMER] {} time consuming \033[32m {} ms\033[0m\n", msg_.c_str(), t_us);
+        } else logger::info(logger::timer, "[TIMER] {} time consuming \033[32m {} us\033[0m\n", msg_.c_str(), t_us);
+        return dt;
+    }
 
-    private:
-        
-        std::chrono::high_resolution_clock::time_point tc_start, tc_end;
-        std::string msg_;
-        int repeat_time_{1};
-        bool has_shown = false;
-        bool enable_{true};
-        bool print_{true};
-    };
+private:
+    std::chrono::high_resolution_clock::time_point tc_start, tc_end;
+    std::string msg_;
+    int repeat_time_ {1};
+    bool has_shown = false;
+    bool enable_ {true};
+    bool print_ {true};
+};
 }
 
 #endif

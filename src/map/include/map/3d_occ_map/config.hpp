@@ -40,7 +40,10 @@ public:
         loader.LoadParam(name_space + "/intensity_thresh", intensity_thresh, -1);
         loader.LoadParam(name_space + "/point_filt_num", point_filt_num, 1);
         if (point_filt_num <= 0) {
-            logger::Parameter->warn("[map]point_filt_num should be larger or equal than 1, it is set to 1 now.");
+            logger::warn(
+                logger::Parameter,
+                "[map]point_filt_num should be larger or equal than 1, it is set to 1 now."
+            );
             point_filt_num = 1;
         }
 
@@ -53,7 +56,7 @@ public:
         loader.LoadParam(name_space + "/grid_map/resolution", grid_map_resolution, 0.05);
         loader.LoadParam(name_space + "/grid_map/expand_chunk_m", grid_map_expand_chunk_m, 4.0);
         if (!std::isfinite(grid_map_expand_chunk_m) || grid_map_expand_chunk_m <= 0.0) {
-            logger::Parameter->warn("[map] invalid grid_map/expand_chunk_m, fallback to 4.0");
+            logger::warn(logger::Parameter, "[map] invalid grid_map/expand_chunk_m, fallback to 4.0");
             grid_map_expand_chunk_m = 4.0;
         }
         std::vector<double> max_map_size_v;
@@ -64,7 +67,7 @@ public:
             grid_map_max_size_x = max_map_size_v[0];
             grid_map_max_size_y = max_map_size_v[1];
         } else {
-            logger::Parameter->warn("[map] invalid grid_map/max_map_size, fallback to [80.0, 80.0]");
+            logger::warn(logger::Parameter, "[map] invalid grid_map/max_map_size, fallback to [80.0, 80.0]");
             grid_map_max_size_x = 80.0;
             grid_map_max_size_y = 80.0;
         }

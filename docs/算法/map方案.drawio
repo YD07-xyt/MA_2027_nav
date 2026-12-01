@@ -1,0 +1,107 @@
+<mxfile host="65bd71144e">
+    <diagram id="DYESoim1hoSKf3RQ1zdI" name="第 1 页">
+        <mxGraphModel dx="939" dy="970" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="960" pageHeight="800" math="0" shadow="0">
+            <root>
+                <mxCell id="0"/>
+                <mxCell id="1" parent="0"/>
+                <mxCell id="in_data" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;fontColor=#1a1a1a;" value="&lt;font style=&quot;font-size: 21px;&quot;&gt;&amp;nbsp;3D 点云 + 里程计位姿&lt;/font&gt;" vertex="1">
+                    <mxGeometry height="44" width="400" x="280" y="62" as="geometry"/>
+                </mxCell>
+                <mxCell id="y_h7Q2RNdMY43fWqc9b8-3" edge="1" parent="1" source="preprocess" style="edgeStyle=none;html=1;" target="in_data" value="">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="preprocess" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;fontColor=#1a1a1a;" value="&lt;b&gt;&lt;font style=&quot;font-size: 22px;&quot;&gt;统一前端预处理&lt;/font&gt;&lt;/b&gt;" vertex="1">
+                    <mxGeometry height="58" width="520" x="220" y="134" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_in_pre" edge="1" parent="1" source="in_data" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#6c8ebf;strokeWidth=1.5;endArrow=block;endFill=1;" target="preprocess">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="grp_map" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;spacingTop=8;fillColor=#f4fbf4;strokeColor=#82b366;dashed=1;strokeWidth=1.5;fontSize=13;fontColor=#2d6a2e;" value="" vertex="1">
+                    <mxGeometry height="345" width="370" x="30" y="245" as="geometry"/>
+                </mxCell>
+                <mxCell id="y_h7Q2RNdMY43fWqc9b8-6" edge="1" parent="grp_map" source="m1" style="edgeStyle=none;html=1;" target="m3" value="">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="m1" parent="grp_map" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=12;fontColor=#1a1a1a;" value="&lt;font style=&quot;font-size: 17px;&quot;&gt;&lt;b style=&quot;&quot;&gt;&amp;nbsp;3D 稀疏体素证据累积&lt;/b&gt;&lt;br&gt;&lt;/font&gt;" vertex="1">
+                    <mxGeometry height="125" width="320" x="25" y="15" as="geometry"/>
+                </mxCell>
+                <mxCell id="m3" parent="grp_map" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=12;fontColor=#1a1a1a;" value="&lt;font style=&quot;font-size: 18px;&quot;&gt;&lt;b style=&quot;&quot;&gt;3D → 2.5D / 2D 地形提取&lt;/b&gt;&lt;br&gt;&lt;/font&gt;&lt;font color=&quot;#333333&quot;&gt;&lt;font style=&quot;font-size: 18px;&quot;&gt;区分地面 / 斜坡 / 墙体 / 悬空结构&lt;/font&gt;&lt;br&gt;&lt;/font&gt;" vertex="1">
+                    <mxGeometry height="139" width="320" x="25" y="200" as="geometry"/>
+                </mxCell>
+                <mxCell id="grp_nav" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;spacingTop=8;fillColor=#fffaf0;strokeColor=#d79b00;dashed=1;strokeWidth=1.5;fontSize=13;fontColor=#8a5a00;" value="" vertex="1">
+                    <mxGeometry height="345" width="370" x="560" y="245" as="geometry"/>
+                </mxCell>
+                <mxCell id="n1" parent="grp_nav" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontSize=12;fontColor=#1a1a1a;" value="&lt;b&gt;&lt;font style=&quot;font-size: 24px;&quot;&gt;静态背景差分&lt;/font&gt;&lt;/b&gt;" vertex="1">
+                    <mxGeometry height="68" width="320" x="25" y="25" as="geometry"/>
+                </mxCell>
+                <mxCell id="n2" parent="grp_nav" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontSize=12;fontColor=#1a1a1a;" value="&lt;font style=&quot;font-size: 18px;&quot;&gt;&lt;b style=&quot;&quot;&gt;射线清除 + 时空衰减（STVL）&lt;/b&gt;&lt;/font&gt;&lt;font color=&quot;#333333&quot;&gt;&lt;br&gt;&lt;/font&gt;" vertex="1">
+                    <mxGeometry height="68" width="320" x="25" y="121" as="geometry"/>
+                </mxCell>
+                <mxCell id="n3" parent="grp_nav" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontSize=12;fontColor=#1a1a1a;" value="&lt;b&gt;&lt;font style=&quot;font-size: 24px;&quot;&gt;动态障碍确认与投影&lt;/font&gt;&lt;/b&gt;&lt;font style=&quot;font-size: 11px;&quot; color=&quot;#333333&quot;&gt;&lt;br&gt;&lt;/font&gt;" vertex="1">
+                    <mxGeometry height="84" width="320" x="25" y="217" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_n1_n2" edge="1" parent="grp_nav" source="n1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;" target="n2">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_n2_n3" edge="1" parent="grp_nav" source="n2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;" target="n3">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_pre_map" edge="1" parent="1" source="preprocess" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;strokeWidth=1.5;endArrow=block;endFill=1;fontSize=11;fontColor=#2d6a2e;labelBackgroundColor=#ffffff;" target="grp_map" value="&lt;font style=&quot;font-size: 21px;&quot;&gt;建图模式&lt;/font&gt;">
+                    <mxGeometry relative="1" x="-0.15" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="480" y="218"/>
+                            <mxPoint x="215" y="218"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_pre_nav" edge="1" parent="1" source="preprocess" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;strokeWidth=1.5;endArrow=block;endFill=1;fontSize=11;fontColor=#8a5a00;labelBackgroundColor=#ffffff;" target="grp_nav" value="&lt;font style=&quot;font-size: 23px;&quot;&gt;导航模式&lt;/font&gt;">
+                    <mxGeometry relative="1" x="-0.15" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="480" y="218"/>
+                            <mxPoint x="745" y="218"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_m3_prior" edge="1" parent="1" source="m3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;dashed=1;strokeColor=#666666;strokeWidth=1.5;endArrow=block;endFill=1;fontSize=11;fontColor=#444444;labelBackgroundColor=#ffffff;" target="y_h7Q2RNdMY43fWqc9b8-4" value="&lt;font style=&quot;font-size: 19px;&quot;&gt;保存&lt;/font&gt;">
+                    <mxGeometry relative="1" x="-0.0838" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="480" y="517"/>
+                        </Array>
+                        <mxPoint x="480" y="458" as="targetPoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_prior_n1" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;entryX=0;entryY=0.5;entryDx=0;entryDy=0;dashed=1;strokeColor=#666666;strokeWidth=1.5;endArrow=block;endFill=1;fontSize=11;fontColor=#444444;labelBackgroundColor=#ffffff;" target="n1" value="&lt;font style=&quot;font-size: 17px;&quot;&gt;启动加载&lt;/font&gt;">
+                    <mxGeometry relative="1" x="0.0714" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="480" y="317"/>
+                        </Array>
+                        <mxPoint x="480" y="380" as="sourcePoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="layered" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=13;fontColor=#1a1a1a;" value="&lt;b&gt;&lt;font style=&quot;font-size: 27px;&quot;&gt;2D 地图&lt;/font&gt;&lt;/b&gt;&lt;font style=&quot;font-size: 11px;&quot; color=&quot;#333333&quot;&gt;&lt;br&gt;&lt;/font&gt;" vertex="1">
+                    <mxGeometry height="72" width="700" x="130" y="625" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_nav_layered" edge="1" parent="1" source="grp_nav" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.879;entryY=0;entryDx=0;entryDy=0;entryPerimeter=0;strokeWidth=1.5;endArrow=block;endFill=1;fontSize=11;fontColor=#8a5a00;labelBackgroundColor=#ffffff;" target="layered" value="">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="downstream" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontSize=12;fontColor=#1a1a1a;" value="&lt;b&gt;&lt;font style=&quot;font-size: 20px;&quot;&gt;导航模块&lt;/font&gt;&lt;/b&gt;" vertex="1">
+                    <mxGeometry height="44" width="520" x="220" y="728" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_layered_down" edge="1" parent="1" source="layered" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#9673a6;strokeWidth=1.5;endArrow=block;endFill=1;" target="downstream">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="y_h7Q2RNdMY43fWqc9b8-5" edge="1" parent="1" source="y_h7Q2RNdMY43fWqc9b8-4" style="edgeStyle=none;html=1;exitX=0.75;exitY=1;exitDx=0;exitDy=0;dashed=1;" target="layered">
+                    <mxGeometry relative="1" x="-0.1296" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="510" y="560"/>
+                            <mxPoint x="480" y="560"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="y_h7Q2RNdMY43fWqc9b8-4" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;" value="&lt;font style=&quot;font-size: 18px;&quot;&gt;先验地图&lt;/font&gt;" vertex="1">
+                    <mxGeometry height="60" width="120" x="420" y="379" as="geometry"/>
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+</mxfile>

@@ -463,7 +463,8 @@ auto LayeredMap::expandToCoverBoxLocked(
     if (!planAxis(need_x_neg, need_x_pos, budget_x, dx_neg, dx_pos)
         || !planAxis(need_y_neg, need_y_pos, budget_y, dy_neg, dy_pos))
     {
-        logger::MaMap->warn(
+        logger::warn(
+            logger::MaMap,
             "Map expansion rejected: target box [{:.2f},{:.2f}]x[{:.2f},{:.2f}] exceeds max_map_size [{:.1f},{:.1f}]",
             req_min.x(),
             req_max.x(),
@@ -477,7 +478,8 @@ auto LayeredMap::expandToCoverBoxLocked(
 
     if (dx_neg == 0 && dx_pos == 0 && dy_neg == 0 && dy_pos == 0) {
         if (!max_size_warned_) {
-            logger::MaMap->warn(
+            logger::warn(
+                logger::MaMap,
                 "Map reached max_map_size ({:.1f}x{:.1f}m); further perception outside bounds will be clipped",
                 geometry_.map_size.x(),
                 geometry_.map_size.y()
@@ -517,7 +519,8 @@ auto LayeredMap::expandByCellsLocked(int dx_neg, int dx_pos, int dy_neg, int dy_
         static_esdf_dirty_.store(true, std::memory_order_release);
     }
 
-    logger::MaMap->info(
+    logger::info(
+        logger::MaMap,
         "Expanded 2D map: {}x{} -> {}x{} (origin ({:.2f},{:.2f}) -> ({:.2f},{:.2f}), size {:.1f}x{:.1f}m)",
         old_geom.voxel_num.x(),
         old_geom.voxel_num.y(),

@@ -68,7 +68,8 @@ LocalPerceptionPipeline::LocalPerceptionPipeline(const rog_map::Config& cfg): cf
 
     scratch_pts_.reserve(20000);
 
-    logger::MaMap->info(
+    logger::info(
+        logger::MaMap,
         "[LocalPerceptionPipeline] sensor t_bl=[{:.3f},{:.3f},{:.3f}] rpy_deg=[{:.1f},{:.1f},{:.1f}]",
         scfg.t_base_lidar.x(),
         scfg.t_base_lidar.y(),
@@ -166,11 +167,11 @@ auto LocalPerceptionPipeline::updateCloud(const rog_map::PointCloud& cloud, doub
         }
     }
     if (no_odom) {
-        logger::MaMap->warn("No odom received, skip cloud callback.");
+        logger::warn(logger::MaMap, "No odom received, skip cloud callback.");
         return;
     }
     if (timed_out) {
-        logger::MaMap->warn("Odom timeout, skip cloud callback.");
+        logger::warn(logger::MaMap, "Odom timeout, skip cloud callback.");
         return;
     }
 }
@@ -195,7 +196,7 @@ auto LocalPerceptionPipeline::processPendingFrame(const StaticNavContext& static
     if (empty) {
         const double cur_t = clock_.nowSec();
         if (cfg_.ros_callback_en && (cur_t - last_empty_warn_t_ > 1.0)) {
-            logger::MaMap->warn("No point cloud input, check the topic name.");
+            logger::warn(logger::MaMap, "No point cloud input, check the topic name.");
             last_empty_warn_t_ = cur_t;
         }
         return std::nullopt;
@@ -206,7 +207,7 @@ auto LocalPerceptionPipeline::processPendingFrame(const StaticNavContext& static
     }
 
     if (pending > 1) {
-        logger::MaMap->warn("Unfinished frame cnt > 1, the map may not work in real-time");
+        logger::warn(logger::MaMap, "Unfinished frame cnt > 1, the map may not work in real-time");
     }
 
     scratch_pts_.clear();
