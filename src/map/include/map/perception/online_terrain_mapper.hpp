@@ -6,13 +6,14 @@
 
 #include <Eigen/Core>
 
+#include <ankerl/unordered_dense.h>
+
 #include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
-#include <unordered_map>
 #include <vector>
 
 namespace ma_map {
@@ -40,7 +41,8 @@ public:
         double footprint_ground_offset = 0.0; // base_odom Z 相对真实地面的高度偏置 (m)
         double tilt_jump_deg = 5.0; // 帧间机身倾角跳变阈值 (deg)，超过触发暂停写入
         int tilt_hold_frames = 3; // 倾角跳变后的暂停帧数
-        size_t max_chunks = 4096; // 16^3 稀疏块容量上限（4096 块 ≈ 256 MB，超限停止分配新块并告警一次）
+        size_t max_chunks =
+            4096; // 2D 16x16 稀疏瓦片容量上限（每瓦片 ~8 KB 基础槽 + 有序 Z 列，超限停止分配新瓦片并告警一次）
         StaticTerrainBuilder::Config terrain; // 3D -> 2.5D 静态地形提取参数
     };
 
@@ -99,60 +101,117 @@ public:
     auto stats() const -> Stats;
 
 private:
-    static constexpr int32_t kChunkShift = 4;
-    static constexpr int32_t kChunkSize = 16;
-    static constexpr int32_t kChunkMask = kChunkSize - 1;
-    static constexpr size_t kChunkVolume = 16U * 16U * 16U;
+    static constexpr int32_t kTileShift = 4;
+    static constexpr int32_t kTileSize = 16;
+    static constexpr int32_t kTileMask = kTileSize - 1;
+    static constexpr size_t kTileCols = 16U * 16U;
 
-    struct ChunkKey {
-        int32_t cx = 0;
-        int32_t cy = 0;
-        int32_t cz = 0;
-
-        auto operator==(const ChunkKey& o) const -> bool = default;
-    };
-
-    struct ChunkKeyHash {
-        auto operator()(const ChunkKey& k) const noexcept -> size_t {
-            uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(k.cx)) * 73856093ULL;
-            h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.cy)) * 19349663ULL;
-            h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.cz)) * 83492791ULL;
-            h ^= (h >> 33U);
-            h *= 0xff51afd7ed558ccdULL;
-            h ^= (h >> 33U);
-            return static_cast<size_t>(h);
-        }
-    };
-
-    struct VoxelCell {
-        uint16_t hits = 0;
-        uint16_t clears = 0;
+    struct ZEntry {
+        int32_t vz = 0;
         uint32_t last_hit_frame = 0;
         uint32_t last_clear_frame = 0;
+        uint16_t hits = 0;
+        uint16_t clears = 0;
         int16_t z_min_mm = 32767;
         int16_t z_max_mm = -32768;
     };
-    static_assert(sizeof(VoxelCell) == 16, "VoxelCell must stay compact (16 bytes)");
+    static_assert(sizeof(ZEntry) == 20, "ZEntry must stay compact (20 bytes)");
 
-    struct Chunk {
-        VoxelCell cells[kChunkVolume];
+    // 紧凑有序 Z 列（按 vz 严格升序）：
+    // - size <= 1 时直接内联存放在 inline_entry 中（覆盖绝大多数单层地面列，零堆分配、零指针跳转）；
+    // - size > 1 时复用原 20B 内联槽位保存 min_vz/max_vz 与 64-bit 位图：
+    //   无需解引用 heap 即可在 L1 中 O(1) 判定越界，且垂直跨度 < 64 格（3.2 m）时通过 popcount O(1) 直接定位。
+    struct ZColumn {
+        struct HeapMeta {
+            uint32_t mask_lo = 0;
+            uint32_t mask_hi = 0;
+            int32_t min_vz = 0;
+            int32_t max_vz = 0;
+            uint32_t reserved = 0;
+
+            auto mask64() const noexcept -> uint64_t {
+                return (static_cast<uint64_t>(mask_hi) << 32U) | static_cast<uint64_t>(mask_lo);
+            }
+            auto setMask64(uint64_t m) noexcept -> void {
+                mask_lo = static_cast<uint32_t>(m & 0xffffffffULL);
+                mask_hi = static_cast<uint32_t>(m >> 32U);
+            }
+        };
+        static_assert(sizeof(HeapMeta) == 20, "HeapMeta must fit inside inline_entry (20 bytes)");
+
+        union Storage {
+            ZEntry inline_entry;
+            HeapMeta meta;
+            Storage() noexcept: inline_entry {} {}
+        } store;
+        uint16_t size = 0;
+        uint16_t cap = 1;
+        std::unique_ptr<ZEntry[]> heap;
+
+        auto data() noexcept -> ZEntry* {
+            return (cap == 1U) ? &store.inline_entry : heap.get();
+        }
+        auto data() const noexcept -> const ZEntry* {
+            return (cap == 1U) ? &store.inline_entry : heap.get();
+        }
+        auto empty() const noexcept -> bool {
+            return size == 0U;
+        }
+        auto minVz() const noexcept -> int32_t {
+            return (cap == 1U) ? store.inline_entry.vz : store.meta.min_vz;
+        }
+        auto maxVz() const noexcept -> int32_t {
+            return (cap == 1U) ? store.inline_entry.vz : store.meta.max_vz;
+        }
+        auto findIndex(int32_t vz) const noexcept -> int32_t;
+        auto find(int32_t vz) noexcept -> ZEntry*;
+        auto find(int32_t vz) const noexcept -> const ZEntry*;
+        auto findOrInsert(int32_t vz) -> ZEntry*;
+    };
+    static_assert(sizeof(ZColumn) == 32, "ZColumn must stay compact (32 bytes)");
+
+    struct Tile {
+        uint64_t non_empty_mask[4] {0, 0, 0, 0}; // 256-bit 列非空位图，O(1) 跳过空列
+        bool has_bleed_candidate = false; // 瓦片内存在 hits>=static_min_hits 且 clears>=kWallBleedMinClears 体素
+        ZColumn cols[kTileCols];
     };
 
-    auto getOrCreateChunkLocked(const ChunkKey& key) -> Chunk*;
-    auto findChunkLocked(const ChunkKey& key) const -> const Chunk*;
-    auto findChunkMutableLocked(const ChunkKey& key) -> Chunk*;
-    auto isRawStaticOccupied(const VoxelCell& cell) const -> bool;
-    auto findVoxelLocked(int32_t vx, int32_t vy, int32_t vz) const -> const VoxelCell*;
+    // O(1) 零分配帧级去重表（stamp 递增重置，避免每帧 memset 或 std::sort+unique）
+    struct FrameDedupTable {
+        struct Slot {
+            uint64_t key = 0;
+            uint32_t stamp = 0;
+            uint32_t value = 0;
+        };
+        std::vector<Slot> slots;
+        uint32_t mask = 0;
+        uint32_t count = 0;
+        uint32_t cur_stamp = 0;
+
+        auto init(size_t min_pow2_cap) -> void;
+        auto clearStamps() -> void;
+        auto beginFrame() -> void;
+        auto insertOrGet(uint64_t key, uint32_t init_val) -> std::pair<bool, uint32_t*>;
+        auto rehash(size_t new_cap) -> void;
+    };
+
+    auto getOrCreateTileLocked(int32_t tx, int32_t ty) -> Tile*;
+    auto findTileLocked(int32_t tx, int32_t ty) const -> const Tile*;
+    auto findTileMutableLocked(int32_t tx, int32_t ty) -> Tile*;
+    auto tileHasBleedCandidateLocked(int32_t tx, int32_t ty) const -> bool;
+    auto isRawStaticOccupied(const ZEntry& cell) const -> bool;
+    auto findColumnLocked(int32_t vx, int32_t vy) const -> const ZColumn*;
     auto
-    isWallBleedLocked(int32_t vx, int32_t vy, int32_t vz, const VoxelCell& cell, const ChunkKey& ck, const Chunk& chunk)
+    isWallBleedLocked(int32_t vx, int32_t vy, int32_t vz, const ZEntry& cell, int32_t tx, int32_t ty, const Tile& tile)
         const -> bool;
     auto isStaticOccupiedLocked(
         int32_t vx,
         int32_t vy,
         int32_t vz,
-        const VoxelCell& cell,
-        const ChunkKey& ck,
-        const Chunk& chunk
+        const ZEntry& cell,
+        int32_t tx,
+        int32_t ty,
+        const Tile& tile
     ) const -> bool;
     auto columnHasStaticOccupiedLocked(int32_t vx, int32_t vy) const -> bool;
 
@@ -160,7 +219,8 @@ private:
         const Eigen::Vector3d& origin,
         const Eigen::Vector3d& target,
         uint32_t frame_seq,
-        std::vector<uint64_t>* erased_cols
+        bool track_erased,
+        bool& state_changed
     ) -> void;
 
     auto extractColumnGridLocked(
@@ -168,21 +228,37 @@ private:
         int32_t max_vx,
         int32_t min_vy,
         int32_t max_vy,
-        std::vector<uint8_t>* erased_cols = nullptr
+        std::vector<uint64_t>* erased_bits = nullptr
     ) const -> StaticTerrainBuilder::VoxelColumnGrid;
+
+    struct ZRangeCheck {
+        const Tile* tile = nullptr;
+        uint16_t lcol = 0;
+        int32_t vz = 0;
+        int16_t prev_z_min = 0;
+        int16_t prev_z_max = 0;
+    };
 
     Config cfg_;
     double inv_res_ = 20.0;
     StaticTerrainBuilder builder_;
 
     mutable std::mutex mtx_;
-    std::unordered_map<ChunkKey, std::unique_ptr<Chunk>, ChunkKeyHash> chunks_;
-    // (cx, cy) -> 已写入静态命中的最大 cz，用于悬空下方按需分配净空块
-    std::unordered_map<uint64_t, int32_t> tile_max_cz_;
-    std::unordered_map<uint64_t, float> footprint_ground_;
+    ankerl::unordered_dense::map<uint64_t, std::unique_ptr<Tile>> tiles_;
+    bool has_tiles_ = false;
+    int32_t min_tile_tx_ = 0;
+    int32_t max_tile_tx_ = 0;
+    int32_t min_tile_ty_ = 0;
+    int32_t max_tile_ty_ = 0;
+    ankerl::unordered_dense::map<uint64_t, float> footprint_ground_;
     std::vector<Eigen::Vector3d> clear_targets_scratch_; // 每帧复用，避免 3D DDA 目标列表重复分配
-    std::vector<uint64_t> erased_cols_scratch_; // 本帧因射线扫空失去静态占据的 (vx, vy) 列表，供跨预览边界 2D 同步
+    std::vector<double> clear_target_r_sq_scratch_; // 与 clear_targets_scratch_ 对齐，同体素保留更深/更低射线端点
+    std::vector<uint64_t> erased_cols_scratch_; // 本帧因射线扫空失去静态占据的去重 (vx, vy) 列表，供跨预览边界 2D 同步
+    std::vector<ZRangeCheck> z_check_scratch_; // 仅在帧内尚未检测到状态跳变时延迟核验 z_min/z_max 净变化
+    FrameDedupTable ray_target_dedup_; // 单帧 3D 扫空射线目标体素 O(1) 去重表
+    FrameDedupTable erased_col_dedup_; // 单帧被擦除静态列 O(1) 去重表
     uint32_t frame_seq_ = 0;
+    bool pending_preview_dirty_ = true; // 是否存在尚未反映到 2D 预览的可观察地形状态跳变
     bool has_prev_pose_ = false;
     Eigen::Quaterniond prev_q_base_w_ = Eigen::Quaterniond::Identity();
     int tilt_hold_left_ = 0;

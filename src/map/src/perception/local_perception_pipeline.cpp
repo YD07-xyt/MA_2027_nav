@@ -262,21 +262,23 @@ auto LocalPerceptionPipeline::processPendingFrame(const StaticNavContext& static
             std::lock_guard<std::mutex> lock(terrain_mtx_);
             last_terrain_map_ = frame->obstacle_cells;
         }
-        if (want_filtered || (cur_mode == MapMode::NAVIGATION && want_dynamic_3d)) {
-            std::lock_guard<std::mutex> lock(viz_mtx_);
-            const uint8_t cur_mask = viz_capture_mask_.load(std::memory_order_acquire);
-            if (want_filtered && (cur_mask & kVizCaptureFiltered) != 0U
-                && (!scratch_filtered_cloud_.empty() || !last_filtered_cloud_.empty()))
-            {
-                std::swap(last_filtered_cloud_, scratch_filtered_cloud_);
-                filtered_cloud_rev_.fetch_add(1, std::memory_order_release);
-            }
-            if (cur_mode == MapMode::NAVIGATION && want_dynamic_3d && (cur_mask & kVizCaptureDynamic3d) != 0U
-                && (!scratch_dynamic_3d_.empty() || !last_dynamic_3d_.empty()))
-            {
-                std::swap(last_dynamic_3d_, scratch_dynamic_3d_);
-                dynamic_3d_rev_.fetch_add(1, std::memory_order_release);
-            }
+    }
+    const bool publish_filtered = want_filtered && (frame.has_value() || !scratch_filtered_cloud_.empty());
+    const bool publish_dyn = frame.has_value() && cur_mode == MapMode::NAVIGATION && want_dynamic_3d;
+    if (publish_filtered || publish_dyn) {
+        std::lock_guard<std::mutex> lock(viz_mtx_);
+        const uint8_t cur_mask = viz_capture_mask_.load(std::memory_order_acquire);
+        if (publish_filtered && (cur_mask & kVizCaptureFiltered) != 0U
+            && (!scratch_filtered_cloud_.empty() || !last_filtered_cloud_.empty()))
+        {
+            std::swap(last_filtered_cloud_, scratch_filtered_cloud_);
+            filtered_cloud_rev_.fetch_add(1, std::memory_order_release);
+        }
+        if (publish_dyn && (cur_mask & kVizCaptureDynamic3d) != 0U
+            && (!scratch_dynamic_3d_.empty() || !last_dynamic_3d_.empty()))
+        {
+            std::swap(last_dynamic_3d_, scratch_dynamic_3d_);
+            dynamic_3d_rev_.fetch_add(1, std::memory_order_release);
         }
     }
     return frame;

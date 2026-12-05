@@ -6,10 +6,10 @@
 #include "utils/clock.hpp"
 
 #include <Eigen/Core>
+#include <ankerl/unordered_dense.h>
 
 #include <cstdint>
 #include <span>
-#include <unordered_map>
 #include <vector>
 
 namespace ma_map {
@@ -98,6 +98,8 @@ private:
     };
 
     struct VoxelKeyHash {
+        using is_avalanching = void;
+
         auto operator()(const VoxelKey& k) const noexcept -> size_t {
             uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(k.vx)) * 73856093ULL;
             h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.vy)) * 19349663ULL;
@@ -132,7 +134,7 @@ private:
     // 默认 steady_clock；仿真/回放由上层注入 /clock 或手动时钟。
     utils::Clock clock_ = utils::Clock::steady();
 
-    std::unordered_map<VoxelKey, DynamicVoxel, VoxelKeyHash> active_voxels_;
+    ankerl::unordered_dense::map<VoxelKey, DynamicVoxel, VoxelKeyHash> active_voxels_;
     std::vector<float> range_img_; // kAzBins * kElBins，0.0f 表示该角格无回波，>0 表示该角格最小测距 (m)
     std::vector<float> drift_samples_;
     std::vector<float> drift_wide_samples_;

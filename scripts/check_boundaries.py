@@ -14,7 +14,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 CPP_SUFFIXES = {".h", ".hpp", ".hh", ".hxx", ".cpp", ".cc", ".cxx"}
-EXCLUDED = {".git", "3rd", "build", "install", "log", "__pycache__", ".cache"}
+EXCLUDED = {".git", "3rd", "third_party", "build", "install", "log", "__pycache__", ".cache"}
 ROS = re.compile(r"\b(?:rclcpp|rcl|ament_\w*|[a-zA-Z0-9_]+_msgs)\b")
 HEAVY = re.compile(r'#\s*include\s*[<"](?:pcl/|opencv2/|boost/asio|OsqpEigen/)')
 EIGEN = re.compile(r"\bauto\b[^;=]*=\s*[^;]*\.(?:transpose|inverse|block|head|tail|segment|row|col)(?:<[^;]*?>)?\s*\(")

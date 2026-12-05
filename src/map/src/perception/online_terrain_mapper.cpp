@@ -3,6 +3,7 @@
 #include "utils/logger.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 
@@ -10,7 +11,7 @@ namespace ma_map {
 
 namespace {
 
-    constexpr int32_t kChunkSize = 16;
+    constexpr int32_t kTileSize = 16;
     constexpr int kWallBleedMinClears = 3;
     constexpr float kWallBleedClearRatio = 0.8f;
     constexpr int kWallBleedMinNeighborHits = 10;
@@ -20,16 +21,16 @@ namespace {
     constexpr int32_t kZMinQuantileStepDownMm = 9; // ~10% 分位下移步长 (mm)
     constexpr int32_t kZMinQuantileStepUpMm = 1; // ~10% 分位上移步长 (mm)
 
-    inline auto floorDiv16(int32_t v) -> int32_t {
-        return (v >= 0) ? (v / kChunkSize) : -((-v + kChunkSize - 1) / kChunkSize);
+    inline auto floorDiv16(int32_t v) noexcept -> int32_t {
+        return v >> 4;
     }
 
-    inline auto mod16(int32_t v) -> int32_t {
-        return v - floorDiv16(v) * kChunkSize;
+    inline auto mod16(int32_t v) noexcept -> int32_t {
+        return v & 15;
     }
 
-    inline auto localVoxelIndex(int32_t lx, int32_t ly, int32_t lz) -> size_t {
-        return (static_cast<size_t>(lx) << 8U) | (static_cast<size_t>(ly) << 4U) | static_cast<size_t>(lz);
+    inline auto localColIndex(int32_t lx, int32_t ly) -> size_t {
+        return (static_cast<size_t>(lx) << 4U) | static_cast<size_t>(ly);
     }
 
     inline auto packXY(int32_t vx, int32_t vy) -> uint64_t {
@@ -45,12 +46,284 @@ namespace {
         return static_cast<int32_t>(key & 0xffffffffULL);
     }
 
+    inline auto packXYZ21(int32_t vx, int32_t vy, int32_t vz, uint64_t& out) -> bool {
+        constexpr int32_t kMin21 = -(1 << 20);
+        constexpr int32_t kMax21 = (1 << 20) - 1;
+        if (vx < kMin21 || vx > kMax21 || vy < kMin21 || vy > kMax21 || vz < kMin21 || vz > kMax21) {
+            return false;
+        }
+        constexpr uint64_t kMask21 = (1ULL << 21U) - 1ULL;
+        out = ((static_cast<uint64_t>(static_cast<uint32_t>(vx)) & kMask21) << 42U)
+            | ((static_cast<uint64_t>(static_cast<uint32_t>(vy)) & kMask21) << 21U)
+            | (static_cast<uint64_t>(static_cast<uint32_t>(vz)) & kMask21);
+        return true;
+    }
+
+    inline auto hashU64(uint64_t k) noexcept -> uint64_t {
+        k ^= (k >> 33U);
+        k *= 0xff51afd7ed558ccdULL;
+        k ^= (k >> 33U);
+        k *= 0xc4ceb9fe1a85ec53ULL;
+        k ^= (k >> 33U);
+        return k;
+    }
+
     inline auto toMillimeters(double z) -> int16_t {
         const long mm = std::lround(z * 1000.0);
         return static_cast<int16_t>(std::clamp(mm, -32000L, 32000L));
     }
 
+    inline auto setBit(std::vector<uint64_t>& bits, size_t idx) noexcept -> void {
+        bits[idx >> 6U] |= (1ULL << (idx & 63U));
+    }
+
+    inline auto testBit(const std::vector<uint64_t>& bits, size_t idx) noexcept -> bool {
+        const size_t w = idx >> 6U;
+        return w < bits.size() && ((bits[w] >> (idx & 63U)) & 1ULL) != 0ULL;
+    }
+
 } // namespace
+
+auto OnlineTerrainMapper::ZColumn::findIndex(int32_t vz) const noexcept -> int32_t {
+    if (size == 0U) {
+        return -1;
+    }
+    if (cap == 1U) {
+        return (store.inline_entry.vz == vz) ? 0 : -1;
+    }
+    const int32_t min_v = store.meta.min_vz;
+    const int32_t max_v = store.meta.max_vz;
+    if (vz < min_v || vz > max_v) {
+        return -1;
+    }
+    const uint64_t span = static_cast<uint64_t>(static_cast<int64_t>(max_v) - static_cast<int64_t>(min_v));
+    if (span < 64ULL) {
+        const uint32_t dz = static_cast<uint32_t>(vz - min_v);
+        const uint64_t m = store.meta.mask64();
+        if (((m >> dz) & 1ULL) == 0ULL) {
+            return -1;
+        }
+        return static_cast<int32_t>(std::popcount(m & ((1ULL << dz) - 1ULL)));
+    }
+    const ZEntry* p = heap.get();
+    uint16_t lo = 0;
+    uint16_t hi = size;
+    while (lo < hi) {
+        const uint16_t mid = static_cast<uint16_t>(lo + ((hi - lo) >> 1U));
+        if (p[mid].vz < vz) {
+            lo = static_cast<uint16_t>(mid + 1U);
+        } else {
+            hi = mid;
+        }
+    }
+    return (lo < size && p[lo].vz == vz) ? static_cast<int32_t>(lo) : -1;
+}
+
+auto OnlineTerrainMapper::ZColumn::find(int32_t vz) noexcept -> ZEntry* {
+    const int32_t idx = findIndex(vz);
+    return (idx >= 0) ? (data() + idx) : nullptr;
+}
+
+auto OnlineTerrainMapper::ZColumn::find(int32_t vz) const noexcept -> const ZEntry* {
+    const int32_t idx = findIndex(vz);
+    return (idx >= 0) ? (data() + idx) : nullptr;
+}
+
+auto OnlineTerrainMapper::ZColumn::findOrInsert(int32_t vz) -> ZEntry* {
+    if (size == 0U) {
+        store.inline_entry = ZEntry {};
+        store.inline_entry.vz = vz;
+        size = 1U;
+        return &store.inline_entry;
+    }
+    if (cap == 1U) {
+        if (store.inline_entry.vz == vz) {
+            return &store.inline_entry;
+        }
+        const ZEntry prev = store.inline_entry;
+        auto next_buf = std::make_unique<ZEntry[]>(4U);
+        uint16_t pos = 0;
+        if (vz < prev.vz) {
+            next_buf[0] = ZEntry {};
+            next_buf[0].vz = vz;
+            next_buf[1] = prev;
+            pos = 0;
+        } else {
+            next_buf[0] = prev;
+            next_buf[1] = ZEntry {};
+            next_buf[1].vz = vz;
+            pos = 1;
+        }
+        const int32_t min_v = next_buf[0].vz;
+        const int32_t max_v = next_buf[1].vz;
+        store.meta = HeapMeta {};
+        store.meta.min_vz = min_v;
+        store.meta.max_vz = max_v;
+        const uint64_t span = static_cast<uint64_t>(static_cast<int64_t>(max_v) - static_cast<int64_t>(min_v));
+        if (span < 64ULL) {
+            store.meta.setMask64(1ULL | (1ULL << span));
+        }
+        heap = std::move(next_buf);
+        cap = 4U;
+        size = 2U;
+        return heap.get() + pos;
+    }
+
+    ZEntry* p = heap.get();
+    const int32_t min_v = store.meta.min_vz;
+    const int32_t max_v = store.meta.max_vz;
+    const uint64_t cur_span = static_cast<uint64_t>(static_cast<int64_t>(max_v) - static_cast<int64_t>(min_v));
+
+    uint16_t pos = 0;
+    if (cur_span < 64ULL && vz >= min_v && vz <= max_v) {
+        const uint32_t dz = static_cast<uint32_t>(vz - min_v);
+        const uint64_t m = store.meta.mask64();
+        pos = static_cast<uint16_t>(std::popcount(m & ((1ULL << dz) - 1ULL)));
+        if (((m >> dz) & 1ULL) != 0ULL) {
+            return p + pos;
+        }
+    } else if (vz < min_v) {
+        pos = 0;
+    } else if (vz > max_v) {
+        pos = size;
+    } else {
+        uint16_t lo = 0;
+        uint16_t hi = size;
+        while (lo < hi) {
+            const uint16_t mid = static_cast<uint16_t>(lo + ((hi - lo) >> 1U));
+            if (p[mid].vz < vz) {
+                lo = static_cast<uint16_t>(mid + 1U);
+            } else {
+                hi = mid;
+            }
+        }
+        pos = lo;
+        if (pos < size && p[pos].vz == vz) {
+            return p + pos;
+        }
+    }
+
+    if (size == std::numeric_limits<uint16_t>::max()) {
+        return nullptr;
+    }
+    if (size == cap) {
+        const uint16_t next_cap = static_cast<uint16_t>(
+            std::min<uint32_t>(static_cast<uint32_t>(cap) * 2U, std::numeric_limits<uint16_t>::max())
+        );
+        auto next_buf = std::make_unique<ZEntry[]>(next_cap);
+        for (uint16_t i = 0; i < pos; ++i) {
+            next_buf[i] = p[i];
+        }
+        next_buf[pos] = ZEntry {};
+        next_buf[pos].vz = vz;
+        for (uint16_t i = pos; i < size; ++i) {
+            next_buf[i + 1U] = p[i];
+        }
+        heap = std::move(next_buf);
+        cap = next_cap;
+        p = heap.get();
+    } else {
+        for (uint16_t i = size; i > pos; --i) {
+            p[i] = p[i - 1U];
+        }
+        p[pos] = ZEntry {};
+        p[pos].vz = vz;
+    }
+    ++size;
+
+    const int32_t next_min = std::min(min_v, vz);
+    const int32_t next_max = std::max(max_v, vz);
+    const uint64_t next_span = static_cast<uint64_t>(static_cast<int64_t>(next_max) - static_cast<int64_t>(next_min));
+    if (next_span < 64ULL) {
+        uint64_t m = store.meta.mask64();
+        if (cur_span < 64ULL) {
+            if (next_min < min_v) {
+                m <<= static_cast<uint32_t>(min_v - next_min);
+            }
+            m |= (1ULL << static_cast<uint32_t>(vz - next_min));
+        } else {
+            m = 0ULL;
+            for (uint16_t i = 0; i < size; ++i) {
+                m |= (1ULL << static_cast<uint32_t>(p[i].vz - next_min));
+            }
+        }
+        store.meta.setMask64(m);
+    } else {
+        store.meta.setMask64(0ULL);
+    }
+    store.meta.min_vz = next_min;
+    store.meta.max_vz = next_max;
+    return p + pos;
+}
+
+auto OnlineTerrainMapper::FrameDedupTable::init(size_t min_pow2_cap) -> void {
+    size_t cap = 64;
+    while (cap < min_pow2_cap) {
+        cap <<= 1U;
+    }
+    slots.assign(cap, Slot {});
+    mask = static_cast<uint32_t>(cap - 1U);
+    count = 0;
+    cur_stamp = 0;
+}
+
+auto OnlineTerrainMapper::FrameDedupTable::clearStamps() -> void {
+    for (auto& s: slots) {
+        s.stamp = 0;
+    }
+    count = 0;
+    cur_stamp = 0;
+}
+
+auto OnlineTerrainMapper::FrameDedupTable::beginFrame() -> void {
+    if (slots.empty()) {
+        init(256);
+    }
+    ++cur_stamp;
+    if (cur_stamp == 0U) {
+        clearStamps();
+        cur_stamp = 1U;
+    }
+    count = 0;
+}
+
+auto OnlineTerrainMapper::FrameDedupTable::rehash(size_t new_cap) -> void {
+    std::vector<Slot> next(new_cap, Slot {});
+    const uint32_t next_mask = static_cast<uint32_t>(new_cap - 1U);
+    for (const auto& s: slots) {
+        if (s.stamp != cur_stamp) {
+            continue;
+        }
+        uint32_t idx = static_cast<uint32_t>(hashU64(s.key)) & next_mask;
+        while (next[idx].stamp == cur_stamp) {
+            idx = (idx + 1U) & next_mask;
+        }
+        next[idx] = s;
+    }
+    slots.swap(next);
+    mask = next_mask;
+}
+
+auto OnlineTerrainMapper::FrameDedupTable::insertOrGet(uint64_t key, uint32_t init_val) -> std::pair<bool, uint32_t*> {
+    if ((static_cast<size_t>(count) + 1U) * 4U >= slots.size() * 3U) {
+        rehash(slots.size() * 2U);
+    }
+    uint32_t idx = static_cast<uint32_t>(hashU64(key)) & mask;
+    while (true) {
+        Slot& s = slots[idx];
+        if (s.stamp != cur_stamp) {
+            s.key = key;
+            s.stamp = cur_stamp;
+            s.value = init_val;
+            ++count;
+            return {true, &s.value};
+        }
+        if (s.key == key) {
+            return {false, &s.value};
+        }
+        idx = (idx + 1U) & mask;
+    }
+}
 
 OnlineTerrainMapper::OnlineTerrainMapper() {
     setConfig(Config {});
@@ -69,18 +342,36 @@ auto OnlineTerrainMapper::setConfig(const Config& cfg) -> void {
     inv_res_ = 1.0 / cfg_.resolution;
     builder_.setConfig(cfg_.terrain);
     if (cfg_.max_clear_rays_per_frame > 0) {
-        clear_targets_scratch_.reserve(std::min<size_t>(static_cast<size_t>(cfg_.max_clear_rays_per_frame), 4096));
+        const size_t reserve_n = std::min<size_t>(static_cast<size_t>(cfg_.max_clear_rays_per_frame), 4096);
+        clear_targets_scratch_.reserve(reserve_n);
+        clear_target_r_sq_scratch_.reserve(reserve_n);
+        if (ray_target_dedup_.slots.size() < reserve_n * 2U) {
+            ray_target_dedup_.init(reserve_n * 2U);
+        }
     }
+    if (erased_col_dedup_.slots.empty()) {
+        erased_col_dedup_.init(256);
+    }
+    pending_preview_dirty_ = true;
 }
 
 auto OnlineTerrainMapper::reset() -> void {
     std::lock_guard<std::mutex> lock(mtx_);
-    chunks_.clear();
-    tile_max_cz_.clear();
+    tiles_.clear();
+    has_tiles_ = false;
+    min_tile_tx_ = 0;
+    max_tile_tx_ = 0;
+    min_tile_ty_ = 0;
+    max_tile_ty_ = 0;
     footprint_ground_.clear();
     clear_targets_scratch_.clear();
+    clear_target_r_sq_scratch_.clear();
     erased_cols_scratch_.clear();
+    z_check_scratch_.clear();
+    ray_target_dedup_.clearStamps();
+    erased_col_dedup_.clearStamps();
     frame_seq_ = 0;
+    pending_preview_dirty_ = true;
     has_prev_pose_ = false;
     prev_q_base_w_ = Eigen::Quaterniond::Identity();
     tilt_hold_left_ = 0;
@@ -88,60 +379,77 @@ auto OnlineTerrainMapper::reset() -> void {
     revision_.fetch_add(1, std::memory_order_release);
 }
 
-auto OnlineTerrainMapper::getOrCreateChunkLocked(const ChunkKey& key) -> Chunk* {
-    const auto it = chunks_.find(key);
-    if (it != chunks_.end()) {
+auto OnlineTerrainMapper::getOrCreateTileLocked(int32_t tx, int32_t ty) -> Tile* {
+    const uint64_t key = packXY(tx, ty);
+    const auto it = tiles_.find(key);
+    if (it != tiles_.end()) {
         return it->second.get();
     }
-    if (chunks_.size() >= cfg_.max_chunks) {
+    if (tiles_.size() >= cfg_.max_chunks) {
         if (!chunk_limit_warned_) {
             chunk_limit_warned_ = true;
             logger::warn(
                 logger::MaMap,
-                "[OnlineTerrainMapper] Sparse 3D chunk limit reached ({} chunks); refusing new chunks to bound memory.",
+                "[OnlineTerrainMapper] Sparse 2D tile limit reached ({} tiles); refusing new tiles to bound memory.",
                 cfg_.max_chunks
             );
         }
         return nullptr;
     }
-    auto chunk = std::make_unique<Chunk>();
-    Chunk* raw = chunk.get();
-    chunks_.emplace(key, std::move(chunk));
+    auto tile = std::make_unique<Tile>();
+    Tile* raw = tile.get();
+    tiles_.emplace(key, std::move(tile));
+    if (!has_tiles_) {
+        has_tiles_ = true;
+        min_tile_tx_ = max_tile_tx_ = tx;
+        min_tile_ty_ = max_tile_ty_ = ty;
+    } else {
+        min_tile_tx_ = std::min(min_tile_tx_, tx);
+        max_tile_tx_ = std::max(max_tile_tx_, tx);
+        min_tile_ty_ = std::min(min_tile_ty_, ty);
+        max_tile_ty_ = std::max(max_tile_ty_, ty);
+    }
     return raw;
 }
 
-auto OnlineTerrainMapper::findChunkLocked(const ChunkKey& key) const -> const Chunk* {
-    const auto it = chunks_.find(key);
-    return (it != chunks_.end()) ? it->second.get() : nullptr;
+auto OnlineTerrainMapper::findTileLocked(int32_t tx, int32_t ty) const -> const Tile* {
+    const auto it = tiles_.find(packXY(tx, ty));
+    return (it != tiles_.end()) ? it->second.get() : nullptr;
 }
 
-auto OnlineTerrainMapper::findChunkMutableLocked(const ChunkKey& key) -> Chunk* {
-    const auto it = chunks_.find(key);
-    return (it != chunks_.end()) ? it->second.get() : nullptr;
+auto OnlineTerrainMapper::findTileMutableLocked(int32_t tx, int32_t ty) -> Tile* {
+    const auto it = tiles_.find(packXY(tx, ty));
+    return (it != tiles_.end()) ? it->second.get() : nullptr;
 }
 
-auto OnlineTerrainMapper::isRawStaticOccupied(const VoxelCell& cell) const -> bool {
+auto OnlineTerrainMapper::tileHasBleedCandidateLocked(int32_t tx, int32_t ty) const -> bool {
+    const Tile* tile = findTileLocked(tx, ty);
+    return tile != nullptr && tile->has_bleed_candidate;
+}
+
+auto OnlineTerrainMapper::isRawStaticOccupied(const ZEntry& cell) const -> bool {
     return static_cast<int>(cell.hits) >= cfg_.static_min_hits
         && static_cast<float>(cell.clears) <= cfg_.static_clear_ratio * static_cast<float>(cell.hits)
         && cell.z_min_mm <= cell.z_max_mm;
 }
 
-auto OnlineTerrainMapper::findVoxelLocked(int32_t vx, int32_t vy, int32_t vz) const -> const VoxelCell* {
-    const ChunkKey ck {floorDiv16(vx), floorDiv16(vy), floorDiv16(vz)};
-    const Chunk* ch = findChunkLocked(ck);
-    if (ch == nullptr) {
+auto OnlineTerrainMapper::findColumnLocked(int32_t vx, int32_t vy) const -> const ZColumn* {
+    const Tile* tile = findTileLocked(floorDiv16(vx), floorDiv16(vy));
+    if (tile == nullptr) {
         return nullptr;
     }
-    return &ch->cells[localVoxelIndex(mod16(vx), mod16(vy), mod16(vz))];
+    const ZColumn& col = tile->cols[localColIndex(mod16(vx), mod16(vy))];
+    return col.empty() ? nullptr : &col;
 }
 
 auto OnlineTerrainMapper::isWallBleedLocked(
     int32_t vx,
     int32_t vy,
     int32_t vz,
-    const VoxelCell& cell,
-    const ChunkKey& ck,
-    const Chunk& chunk
+    const ZEntry& cell,
+    int32_t tx,
+    int32_t ty,
+    const Tile& tile
 ) const -> bool {
     if (static_cast<int>(cell.clears) < kWallBleedMinClears
         || static_cast<float>(cell.clears) < kWallBleedClearRatio * static_cast<float>(cell.hits))
@@ -150,45 +458,56 @@ auto OnlineTerrainMapper::isWallBleedLocked(
     }
 
     const int min_nb_hits = std::max(kWallBleedMinNeighborHits, (3 * static_cast<int>(cell.hits) + 1) / 2);
-    const int32_t base_x = ck.cx * kChunkSize;
-    const int32_t base_y = ck.cy * kChunkSize;
-    const int32_t base_z = ck.cz * kChunkSize;
-
-    auto fetchCell = [&](int32_t nx, int32_t ny, int32_t nz) -> const VoxelCell* {
-        const int32_t nlx = nx - base_x;
-        const int32_t nly = ny - base_y;
-        const int32_t nlz = nz - base_z;
-        if (nlx >= 0 && nlx < kChunkSize && nly >= 0 && nly < kChunkSize && nlz >= 0 && nlz < kChunkSize) {
-            return &chunk.cells[localVoxelIndex(nlx, nly, nlz)];
-        }
-        return findVoxelLocked(nx, ny, nz);
-    };
+    const int32_t base_x = tx * kTileSize;
+    const int32_t base_y = ty * kTileSize;
 
     constexpr int32_t kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
     for (const auto& d: kDirs) {
         const int32_t nvx = vx + d[0];
         const int32_t nvy = vy + d[1];
-        const VoxelCell* nb = fetchCell(nvx, nvy, vz);
-        if (nb == nullptr || static_cast<int>(nb->hits) < min_nb_hits
-            || static_cast<float>(nb->clears) > kWallBleedNeighborClearRatio * static_cast<float>(nb->hits)
-            || nb->z_min_mm > nb->z_max_mm)
+        const int32_t nlx = nvx - base_x;
+        const int32_t nly = nvy - base_y;
+        const ZColumn* nb_col = nullptr;
+        if (nlx >= 0 && nlx < kTileSize && nly >= 0 && nly < kTileSize) {
+            const ZColumn& local_col = tile.cols[localColIndex(nlx, nly)];
+            nb_col = local_col.empty() ? nullptr : &local_col;
+        } else {
+            nb_col = findColumnLocked(nvx, nvy);
+        }
+        if (nb_col == nullptr) {
+            continue;
+        }
+        const int32_t nb_idx = nb_col->findIndex(vz);
+        if (nb_idx < 0) {
+            continue;
+        }
+        const ZEntry* entries = nb_col->data();
+        const ZEntry& nb = entries[nb_idx];
+        if (static_cast<int>(nb.hits) < min_nb_hits
+            || static_cast<float>(nb.clears) > kWallBleedNeighborClearRatio * static_cast<float>(nb.hits)
+            || nb.z_min_mm > nb.z_max_mm)
         {
             continue;
         }
+        // 有序 Z 列中 vz+1 与 vz-1 必然紧邻 nb_idx，无需额外哈希查找
         // 要求邻格沿竖直方向延续至少 6.5 cm，确认真实竖墙而非跨体素 Z 边界的平地/斜坡
-        const VoxelCell* nb_up = fetchCell(nvx, nvy, vz + 1);
-        if (nb_up != nullptr && isRawStaticOccupied(*nb_up)
-            && (static_cast<int32_t>(nb_up->z_max_mm) - static_cast<int32_t>(nb->z_min_mm))
-                >= kWallBleedMinNeighborVertSpanMm)
-        {
-            return true;
+        if (nb_idx + 1 < static_cast<int32_t>(nb_col->size)) {
+            const ZEntry& nb_up = entries[nb_idx + 1];
+            if (nb_up.vz == vz + 1 && isRawStaticOccupied(nb_up)
+                && (static_cast<int32_t>(nb_up.z_max_mm) - static_cast<int32_t>(nb.z_min_mm))
+                    >= kWallBleedMinNeighborVertSpanMm)
+            {
+                return true;
+            }
         }
-        const VoxelCell* nb_dn = fetchCell(nvx, nvy, vz - 1);
-        if (nb_dn != nullptr && isRawStaticOccupied(*nb_dn)
-            && (static_cast<int32_t>(nb->z_max_mm) - static_cast<int32_t>(nb_dn->z_min_mm))
-                >= kWallBleedMinNeighborVertSpanMm)
-        {
-            return true;
+        if (nb_idx > 0) {
+            const ZEntry& nb_dn = entries[nb_idx - 1];
+            if (nb_dn.vz == vz - 1 && isRawStaticOccupied(nb_dn)
+                && (static_cast<int32_t>(nb.z_max_mm) - static_cast<int32_t>(nb_dn.z_min_mm))
+                    >= kWallBleedMinNeighborVertSpanMm)
+            {
+                return true;
+            }
         }
     }
     return false;
@@ -198,40 +517,29 @@ auto OnlineTerrainMapper::isStaticOccupiedLocked(
     int32_t vx,
     int32_t vy,
     int32_t vz,
-    const VoxelCell& cell,
-    const ChunkKey& ck,
-    const Chunk& chunk
+    const ZEntry& cell,
+    int32_t tx,
+    int32_t ty,
+    const Tile& tile
 ) const -> bool {
     if (!isRawStaticOccupied(cell)) {
         return false;
     }
-    return !isWallBleedLocked(vx, vy, vz, cell, ck, chunk);
+    return !isWallBleedLocked(vx, vy, vz, cell, tx, ty, tile);
 }
 
 auto OnlineTerrainMapper::columnHasStaticOccupiedLocked(int32_t vx, int32_t vy) const -> bool {
-    const int32_t cx = floorDiv16(vx);
-    const int32_t cy = floorDiv16(vy);
-    const auto max_it = tile_max_cz_.find(packXY(cx, cy));
-    if (max_it == tile_max_cz_.end()) {
+    const int32_t tx = floorDiv16(vx);
+    const int32_t ty = floorDiv16(vy);
+    const Tile* tile = findTileLocked(tx, ty);
+    if (tile == nullptr) {
         return false;
     }
-    const double min_z_bound = std::min(cfg_.min_z, static_cast<double>(cfg_.terrain.min_ground_height));
-    const int32_t min_cz = floorDiv16(static_cast<int32_t>(std::floor(min_z_bound * inv_res_))) - 1;
-    const int32_t max_cz = max_it->second;
-    const int32_t lx = mod16(vx);
-    const int32_t ly = mod16(vy);
-    for (int32_t cz = min_cz; cz <= max_cz; ++cz) {
-        const ChunkKey ck {cx, cy, cz};
-        const Chunk* ch = findChunkLocked(ck);
-        if (ch == nullptr) {
-            continue;
-        }
-        const int32_t base_z = cz * kChunkSize;
-        for (int32_t lz = 0; lz < kChunkSize; ++lz) {
-            const VoxelCell& cell = ch->cells[localVoxelIndex(lx, ly, lz)];
-            if (isStaticOccupiedLocked(vx, vy, base_z + lz, cell, ck, *ch)) {
-                return true;
-            }
+    const ZColumn& col = tile->cols[localColIndex(mod16(vx), mod16(vy))];
+    const ZEntry* entries = col.data();
+    for (uint16_t i = 0; i < col.size; ++i) {
+        if (isStaticOccupiedLocked(vx, vy, entries[i].vz, entries[i], tx, ty, *tile)) {
+            return true;
         }
     }
     return false;
@@ -241,7 +549,8 @@ auto OnlineTerrainMapper::castClearRayLocked(
     const Eigen::Vector3d& origin,
     const Eigen::Vector3d& target,
     uint32_t frame_seq,
-    std::vector<uint64_t>* erased_cols
+    bool track_erased,
+    bool& state_changed
 ) -> void {
     if (!origin.allFinite() || !target.allFinite() || !std::isfinite(cfg_.clear_range)
         || !std::isfinite(cfg_.clear_stop_margin) || !std::isfinite(cfg_.resolution))
@@ -265,7 +574,7 @@ auto OnlineTerrainMapper::castClearRayLocked(
     const bool downward_ray = (dir.z() < -1e-6);
     const double min_clear_z = target.z() + 0.03;
     const double trust_r_sq = cfg_.trust_range * cfg_.trust_range;
-    const double chunk_z_size = static_cast<double>(kChunkSize) * cfg_.resolution;
+    const double min_ground_h = static_cast<double>(cfg_.terrain.min_ground_height);
 
     const Eigen::Vector3d p_start = origin + dir * start_dist;
     int32_t vx = static_cast<int32_t>(std::floor(p_start.x() * inv_res_));
@@ -294,80 +603,124 @@ auto OnlineTerrainMapper::castClearRayLocked(
     double t_max_z = nextBoundary(vz, step_z, p_start.z(), dir.z());
 
     const double travel_budget = max_dist - start_dist;
+    const double t_z_limit = downward_ray ? ((min_clear_z - p_start.z()) / dir.z()) : kInf;
+    if (t_z_limit <= 0.0 || !has_tiles_) {
+        return;
+    }
     double t_curr = 0.0;
 
     bool has_cached = false;
-    ChunkKey cached_ck {};
-    Chunk* cached_chunk = nullptr;
+    int32_t cached_tx = 0;
+    int32_t cached_ty = 0;
+    Tile* cached_tile = nullptr;
 
     const int max_steps = static_cast<int>(travel_budget * inv_res_ * 3.0) + 8;
     for (int step = 0; step < max_steps && t_curr <= travel_budget; ++step) {
         const double t_next = std::min({t_max_x, t_max_y, t_max_z, travel_budget});
         const double t_mid = 0.5 * (t_curr + t_next);
-        const double z_ray = p_start.z() + dir.z() * t_mid;
 
-        if (downward_ray && z_ray < min_clear_z) {
+        if (t_mid > t_z_limit) {
             break;
         }
 
-        const ChunkKey ck {floorDiv16(vx), floorDiv16(vy), floorDiv16(vz)};
-        if (!has_cached || !(ck == cached_ck)) {
-            cached_ck = ck;
-            cached_chunk = findChunkMutableLocked(ck);
-            if (cached_chunk == nullptr
-                && static_cast<double>(ck.cz + 1) * chunk_z_size > static_cast<double>(cfg_.terrain.min_ground_height))
-            {
-                const double rx = p_start.x() + dir.x() * t_mid - origin.x();
-                const double ry = p_start.y() + dir.y() * t_mid - origin.y();
-                if (rx * rx + ry * ry <= trust_r_sq) {
-                    const auto max_it = tile_max_cz_.find(packXY(ck.cx, ck.cy));
-                    if (max_it != tile_max_cz_.end() && ck.cz < max_it->second) {
-                        cached_chunk = getOrCreateChunkLocked(ck);
-                    }
-                }
+        const int32_t tx = floorDiv16(vx);
+        const int32_t ty = floorDiv16(vy);
+        if (!has_cached || tx != cached_tx || ty != cached_ty) {
+            cached_tx = tx;
+            cached_ty = ty;
+            if (tx < min_tile_tx_ || tx > max_tile_tx_ || ty < min_tile_ty_ || ty > max_tile_ty_) {
+                cached_tile = nullptr;
+            } else {
+                cached_tile = findTileMutableLocked(tx, ty);
             }
             has_cached = true;
         }
 
-        if (cached_chunk != nullptr) {
-            VoxelCell& cell = cached_chunk->cells[localVoxelIndex(mod16(vx), mod16(vy), mod16(vz))];
-            if (cell.last_hit_frame != frame_seq && cell.last_clear_frame != frame_seq) {
-                bool allow_clear = true;
-                if (cell.hits > 0) {
-                    const double cell_z_lo = static_cast<double>(cell.z_min_mm) * 0.001;
-                    const double cell_z_hi = static_cast<double>(cell.z_max_mm) * 0.001;
-                    // 若射线完全从已建表面上方或下方掠过，不误伤表面体素
-                    if (z_ray < cell_z_lo - 0.015 || z_ray > cell_z_hi + 0.015) {
-                        allow_clear = false;
+        if (cached_tile != nullptr) {
+            const int32_t lx = mod16(vx);
+            const int32_t ly = mod16(vy);
+            ZColumn& col = cached_tile->cols[localColIndex(lx, ly)];
+            // 仅当该列存在体素且 vz 不高于列顶（L1 直接读 maxVz，零 heap 解引用）时才继续
+            if (!col.empty() && vz <= col.maxVz()) {
+                ZEntry* cell = col.find(vz);
+                if (cell == nullptr && vz < col.maxVz() && static_cast<double>(vz + 1) * cfg_.resolution > min_ground_h)
+                {
+                    const double rx = p_start.x() + dir.x() * t_mid - origin.x();
+                    const double ry = p_start.y() + dir.y() * t_mid - origin.y();
+                    if (rx * rx + ry * ry <= trust_r_sq) {
+                        // 该列正上方已有命中（悬空结构）且在信任半径与地面下限内，按需插入净空槽位
+                        cell = col.findOrInsert(vz);
                     }
                 }
-                if (allow_clear) {
-                    const uint16_t prev_clears = cell.clears;
-                    if (cell.clears < std::numeric_limits<uint16_t>::max()) {
-                        ++cell.clears;
-                    }
-                    cell.last_clear_frame = frame_seq;
-                    if (erased_cols != nullptr && static_cast<int>(cell.hits) >= cfg_.static_min_hits
-                        && cell.z_min_mm <= cell.z_max_mm)
-                    {
-                        const float max_clr = cfg_.static_clear_ratio * static_cast<float>(cell.hits);
-                        const bool crossed_ratio =
-                            (static_cast<float>(prev_clears) <= max_clr) && (static_cast<float>(cell.clears) > max_clr);
-                        bool crossed_wall_bleed = false;
-                        if (!crossed_ratio && static_cast<float>(cell.clears) <= max_clr) {
-                            const float wb_thr = kWallBleedClearRatio * static_cast<float>(cell.hits);
-                            const bool was_wb_cand = (static_cast<int>(prev_clears) >= kWallBleedMinClears)
-                                && (static_cast<float>(prev_clears) >= wb_thr);
-                            const bool now_wb_cand = (static_cast<int>(cell.clears) >= kWallBleedMinClears)
-                                && (static_cast<float>(cell.clears) >= wb_thr);
-                            if (!was_wb_cand && now_wb_cand
-                                && isWallBleedLocked(vx, vy, vz, cell, cached_ck, *cached_chunk))
-                            {
-                                crossed_wall_bleed = true;
-                            }
+                if (cell != nullptr && cell->last_hit_frame != frame_seq && cell->last_clear_frame != frame_seq) {
+                    bool allow_clear = true;
+                    if (cell->hits > 0) {
+                        const double z_ray = p_start.z() + dir.z() * t_mid;
+                        const double cell_z_lo = static_cast<double>(cell->z_min_mm) * 0.001;
+                        const double cell_z_hi = static_cast<double>(cell->z_max_mm) * 0.001;
+                        // 若射线完全从已建表面上方或下方掠过，不误伤表面体素
+                        if (z_ray < cell_z_lo - 0.015 || z_ray > cell_z_hi + 0.015) {
+                            allow_clear = false;
                         }
-                        if (crossed_ratio || crossed_wall_bleed) {
-                            erased_cols->push_back(packXY(vx, vy));
+                    }
+                    if (allow_clear) {
+                        const uint16_t prev_clears = cell->clears;
+                        if (cell->clears < std::numeric_limits<uint16_t>::max()) {
+                            ++cell->clears;
+                        }
+                        cell->last_clear_frame = frame_seq;
+
+                        if (static_cast<int>(prev_clears) < cfg_.ray_clear_min_clears
+                            && static_cast<int>(cell->clears) >= cfg_.ray_clear_min_clears)
+                        {
+                            state_changed = true;
+                        }
+                        if (static_cast<int>(cell->hits) >= cfg_.static_min_hits && cell->z_min_mm <= cell->z_max_mm) {
+                            if (static_cast<int>(cell->clears) >= kWallBleedMinClears) {
+                                cached_tile->has_bleed_candidate = true;
+                            }
+                            const float max_clr = cfg_.static_clear_ratio * static_cast<float>(cell->hits);
+                            const bool crossed_ratio = (static_cast<float>(prev_clears) <= max_clr)
+                                && (static_cast<float>(cell->clears) > max_clr);
+                            bool crossed_wall_bleed = false;
+                            if (!crossed_ratio && static_cast<float>(cell->clears) <= max_clr) {
+                                const float wb_thr = kWallBleedClearRatio * static_cast<float>(cell->hits);
+                                const bool was_wb_cand = (static_cast<int>(prev_clears) >= kWallBleedMinClears)
+                                    && (static_cast<float>(prev_clears) >= wb_thr);
+                                const bool now_wb_cand = (static_cast<int>(cell->clears) >= kWallBleedMinClears)
+                                    && (static_cast<float>(cell->clears) >= wb_thr);
+                                if (!was_wb_cand && now_wb_cand
+                                    && isWallBleedLocked(vx, vy, vz, *cell, cached_tx, cached_ty, *cached_tile))
+                                {
+                                    crossed_wall_bleed = true;
+                                }
+                            }
+                            if (!crossed_ratio && !crossed_wall_bleed && !state_changed) {
+                                const float nb_thr = kWallBleedNeighborClearRatio * static_cast<float>(cell->hits);
+                                if (static_cast<float>(prev_clears) <= nb_thr
+                                    && static_cast<float>(cell->clears) > nb_thr)
+                                {
+                                    if (cached_tile->has_bleed_candidate
+                                        || (lx == 0 && tileHasBleedCandidateLocked(cached_tx - 1, cached_ty))
+                                        || (lx == kTileSize - 1 && tileHasBleedCandidateLocked(cached_tx + 1, cached_ty)
+                                        )
+                                        || (ly == 0 && tileHasBleedCandidateLocked(cached_tx, cached_ty - 1))
+                                        || (ly == kTileSize - 1 && tileHasBleedCandidateLocked(cached_tx, cached_ty + 1)
+                                        ))
+                                    {
+                                        state_changed = true;
+                                    }
+                                }
+                            }
+                            if (crossed_ratio || crossed_wall_bleed) {
+                                state_changed = true;
+                                if (track_erased) {
+                                    const uint64_t col_key = packXY(vx, vy);
+                                    if (erased_col_dedup_.insertOrGet(col_key, 1U).first) {
+                                        erased_cols_scratch_.push_back(col_key);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -395,10 +748,10 @@ auto OnlineTerrainMapper::extractColumnGridLocked(
     int32_t max_vx,
     int32_t min_vy,
     int32_t max_vy,
-    std::vector<uint8_t>* erased_cols
+    std::vector<uint64_t>* erased_bits
 ) const -> StaticTerrainBuilder::VoxelColumnGrid {
-    if (erased_cols != nullptr) {
-        erased_cols->clear();
+    if (erased_bits != nullptr) {
+        erased_bits->clear();
     }
     if (max_vx < min_vx || max_vy < min_vy) {
         return {};
@@ -417,44 +770,56 @@ auto OnlineTerrainMapper::extractColumnGridLocked(
     }
 
     auto grid = StaticTerrainBuilder::VoxelColumnGrid::create(geom, /*solid_mesh=*/false, /*ray_clearing=*/true);
-    if (erased_cols != nullptr) {
-        erased_cols->assign(static_cast<size_t>(nx) * static_cast<size_t>(ny), 0);
+    const size_t total_cols = static_cast<size_t>(nx) * static_cast<size_t>(ny);
+    if (erased_bits != nullptr) {
+        erased_bits->assign((total_cols + 63U) >> 6U, 0ULL);
     }
     const float res_f = static_cast<float>(cfg_.resolution);
 
-    auto processChunk = [&](const ChunkKey& ck, const Chunk& chunk) {
-        const int32_t base_x = ck.cx * kChunkSize;
-        const int32_t base_y = ck.cy * kChunkSize;
-        const int32_t base_z = ck.cz * kChunkSize;
+    auto processTile = [&](int32_t tx, int32_t ty, const Tile& tile) {
+        const int32_t base_x = tx * kTileSize;
+        const int32_t base_y = ty * kTileSize;
 
         const int32_t x_lo = std::max(base_x, min_vx);
-        const int32_t x_hi = std::min(base_x + kChunkSize - 1, max_vx);
+        const int32_t x_hi = std::min(base_x + kTileSize - 1, max_vx);
         const int32_t y_lo = std::max(base_y, min_vy);
-        const int32_t y_hi = std::min(base_y + kChunkSize - 1, max_vy);
+        const int32_t y_hi = std::min(base_y + kTileSize - 1, max_vy);
+
+        const uint32_t ly_lo = static_cast<uint32_t>(y_lo - base_y);
+        const uint32_t ly_hi = static_cast<uint32_t>(y_hi - base_y);
+        const uint32_t y_clip_mask = (((1U << (ly_hi - ly_lo + 1U)) - 1U) << ly_lo) & 0xFFFFU;
 
         for (int32_t vx = x_lo; vx <= x_hi; ++vx) {
             const int32_t lx = vx - base_x;
+            uint32_t row_mask =
+                static_cast<uint32_t>((tile.non_empty_mask[lx >> 2] >> ((lx & 3) << 4)) & 0xFFFFU) & y_clip_mask;
+            if (row_mask == 0U) {
+                continue;
+            }
             const size_t row_off = static_cast<size_t>(vx - min_vx) * static_cast<size_t>(ny);
-            for (int32_t vy = y_lo; vy <= y_hi; ++vy) {
-                const int32_t ly = vy - base_y;
+            while (row_mask != 0U) {
+                const int32_t ly = static_cast<int32_t>(std::countr_zero(row_mask));
+                row_mask &= (row_mask - 1U);
+                const int32_t vy = base_y + ly;
                 const size_t col_idx = row_off + static_cast<size_t>(vy - min_vy);
-                for (int32_t lz = 0; lz < kChunkSize; ++lz) {
-                    const VoxelCell& cell = chunk.cells[localVoxelIndex(lx, ly, lz)];
-                    if (cell.hits == 0 && cell.clears == 0) {
-                        continue;
-                    }
-                    if (isStaticOccupiedLocked(vx, vy, base_z + lz, cell, ck, chunk)) {
-                        grid.occ_spans[col_idx].push_back(StaticTerrainBuilder::ZSpan {
+                const ZColumn& col = tile.cols[localColIndex(lx, ly)];
+                const ZEntry* entries = col.data();
+                auto& occ_vec = grid.occ_spans[col_idx];
+                auto& clr_vec = grid.cleared_spans[col_idx];
+                for (uint16_t i = 0; i < col.size; ++i) {
+                    const ZEntry& cell = entries[i];
+                    if (isStaticOccupiedLocked(vx, vy, cell.vz, cell, tx, ty, tile)) {
+                        occ_vec.push_back(StaticTerrainBuilder::ZSpan {
                             static_cast<float>(cell.z_min_mm) * 0.001f,
                             static_cast<float>(cell.z_max_mm) * 0.001f,
                         });
                     } else {
-                        if (erased_cols != nullptr && static_cast<int>(cell.hits) >= cfg_.static_min_hits) {
-                            (*erased_cols)[col_idx] = 1;
+                        if (erased_bits != nullptr && static_cast<int>(cell.hits) >= cfg_.static_min_hits) {
+                            setBit(*erased_bits, col_idx);
                         }
                         if (static_cast<int>(cell.clears) >= cfg_.ray_clear_min_clears) {
-                            const float vz_lo = static_cast<float>(base_z + lz) * res_f;
-                            grid.cleared_spans[col_idx].push_back(StaticTerrainBuilder::ZSpan {vz_lo, vz_lo + res_f});
+                            const float vz_lo = static_cast<float>(cell.vz) * res_f;
+                            clr_vec.push_back(StaticTerrainBuilder::ZSpan {vz_lo, vz_lo + res_f});
                         }
                     }
                 }
@@ -462,48 +827,37 @@ auto OnlineTerrainMapper::extractColumnGridLocked(
         }
     };
 
-    const int32_t min_cx = floorDiv16(min_vx);
-    const int32_t max_cx = floorDiv16(max_vx);
-    const int32_t min_cy = floorDiv16(min_vy);
-    const int32_t max_cy = floorDiv16(max_vy);
-    const int64_t tile_span = static_cast<int64_t>(max_cx - min_cx + 1) * static_cast<int64_t>(max_cy - min_cy + 1);
-    const double min_z_bound = std::min(cfg_.min_z, static_cast<double>(cfg_.terrain.min_ground_height));
-    const int32_t min_cz = floorDiv16(static_cast<int32_t>(std::floor(min_z_bound * inv_res_))) - 1;
+    const int32_t min_tx = floorDiv16(min_vx);
+    const int32_t max_tx = floorDiv16(max_vx);
+    const int32_t min_ty = floorDiv16(min_vy);
+    const int32_t max_ty = floorDiv16(max_vy);
+    const int64_t tile_span = static_cast<int64_t>(max_tx - min_tx + 1) * static_cast<int64_t>(max_ty - min_ty + 1);
 
-    // 极小局部补丁走 tile_max_cz_ 定向查询，避免在大地图中为单个补丁遍历全量 chunks_
-    if (tile_span <= 4 && chunks_.size() > 32) {
-        for (int32_t cx = min_cx; cx <= max_cx; ++cx) {
-            for (int32_t cy = min_cy; cy <= max_cy; ++cy) {
-                const auto max_it = tile_max_cz_.find(packXY(cx, cy));
-                if (max_it == tile_max_cz_.end()) {
-                    continue;
-                }
-                const int32_t max_cz = max_it->second;
-                for (int32_t cz = min_cz; cz <= max_cz; ++cz) {
-                    const ChunkKey ck {cx, cy, cz};
-                    const Chunk* ch = findChunkLocked(ck);
-                    if (ch != nullptr) {
-                        processChunk(ck, *ch);
-                    }
+    // 窗口内 2D 瓦片数小于已分配总数时直接按坐标定向探测，否则线性遍历瓦片做 AABB 裁剪
+    if (tile_span <= static_cast<int64_t>(tiles_.size())) {
+        for (int32_t tx = min_tx; tx <= max_tx; ++tx) {
+            for (int32_t ty = min_ty; ty <= max_ty; ++ty) {
+                const Tile* tile = findTileLocked(tx, ty);
+                if (tile != nullptr) {
+                    processTile(tx, ty, *tile);
                 }
             }
         }
     } else {
-        for (const auto& kv: chunks_) {
-            const ChunkKey& ck = kv.first;
-            const int32_t base_x = ck.cx * kChunkSize;
-            const int32_t base_y = ck.cy * kChunkSize;
-            // 先做 chunk 级 AABB 拒绝，完全跳过 preview bbox 外的稀疏块（不做任何逐格计算）。
-            if (base_x + kChunkSize - 1 < min_vx || base_x > max_vx || base_y + kChunkSize - 1 < min_vy
+        for (const auto& kv: tiles_) {
+            const int32_t tx = unpackX(kv.first);
+            const int32_t ty = unpackY(kv.first);
+            const int32_t base_x = tx * kTileSize;
+            const int32_t base_y = ty * kTileSize;
+            if (base_x + kTileSize - 1 < min_vx || base_x > max_vx || base_y + kTileSize - 1 < min_vy
                 || base_y > max_vy)
             {
                 continue;
             }
-            processChunk(ck, *kv.second);
+            processTile(tx, ty, *kv.second);
         }
     }
 
-    const size_t total_cols = static_cast<size_t>(nx) * static_cast<size_t>(ny);
     if (total_cols <= 256 && footprint_ground_.size() > total_cols) {
         for (int32_t vx = min_vx; vx <= max_vx; ++vx) {
             const size_t row_off = static_cast<size_t>(vx - min_vx) * static_cast<size_t>(ny);
@@ -557,7 +911,7 @@ auto OnlineTerrainMapper::integrateFrame(
         int center_ix = 0;
         int center_iy = 0;
     };
-    std::vector<uint8_t> local_erased_cols;
+    std::vector<uint64_t> local_erased_bits;
     std::vector<std::pair<int32_t, int32_t>> outside_cleared_cols;
     std::vector<OutsidePatch> outside_patches;
     int emit_halo = 0;
@@ -585,6 +939,7 @@ auto OnlineTerrainMapper::integrateFrame(
             frame_seq_ = 1;
         }
         const uint32_t cur_frame = frame_seq_;
+        bool terrain_state_changed = false;
 
         // 2. 更新车底脚印地面高度（弥合 Mid-360 上仰安装导致的车底盲区）
         const float fp_z = static_cast<float>(pose.p_base_w.z() - cfg_.footprint_ground_offset);
@@ -608,16 +963,21 @@ auto OnlineTerrainMapper::integrateFrame(
                     const auto it = footprint_ground_.find(key);
                     if (it == footprint_ground_.end()) {
                         footprint_ground_.emplace(key, fp_z);
-                    } else if (std::abs(fp_z - it->second) > 0.15f) {
-                        it->second = fp_z;
+                        terrain_state_changed = true;
                     } else {
-                        it->second = 0.7f * it->second + 0.3f * fp_z;
+                        const float prev_fp = it->second;
+                        const float next_fp =
+                            (std::abs(fp_z - prev_fp) > 0.15f) ? fp_z : (0.7f * prev_fp + 0.3f * fp_z);
+                        it->second = next_fp;
+                        if (std::abs(next_fp - prev_fp) > 1e-4f) {
+                            terrain_state_changed = true;
+                        }
                     }
                 }
             }
         }
 
-        // 3. 写入静态占据命中（严格截断在 trust_range 内）并均匀采样扫空射线端点（最远到 clear_range）
+        // 3. 写入静态占据命中（严格截断在 trust_range 内）并收集按目标体素去重后的扫空射线端点（最远到 clear_range）
         const double trust_r_sq = cfg_.trust_range * cfg_.trust_range;
         const double min_r_sq = sensor.config().min_range * sensor.config().min_range;
         const double clear_r_sq = cfg_.clear_range * cfg_.clear_range;
@@ -626,13 +986,17 @@ auto OnlineTerrainMapper::integrateFrame(
             : pts_world.size() + 1;
 
         clear_targets_scratch_.clear();
+        clear_target_r_sq_scratch_.clear();
+        z_check_scratch_.clear();
         std::vector<Eigen::Vector3d>& clear_targets = clear_targets_scratch_;
         if (cfg_.max_clear_rays_per_frame > 0) {
             const size_t desired =
                 std::min<size_t>(pts_world.size(), static_cast<size_t>(cfg_.max_clear_rays_per_frame) + 1);
             if (desired > clear_targets.capacity()) {
                 clear_targets.reserve(desired);
+                clear_target_r_sq_scratch_.reserve(desired);
             }
+            ray_target_dedup_.beginFrame();
         }
 
         const bool collect_filtered = (filtered_cloud != nullptr);
@@ -641,8 +1005,9 @@ auto OnlineTerrainMapper::integrateFrame(
         }
 
         bool has_cached = false;
-        ChunkKey cached_ck {};
-        Chunk* cached_chunk = nullptr;
+        int32_t cached_tx = 0;
+        int32_t cached_ty = 0;
+        Tile* cached_tile = nullptr;
 
         for (size_t i = 0; i < pts_world.size(); ++i) {
             const Eigen::Vector3d& pw = pts_world[i];
@@ -658,12 +1023,41 @@ auto OnlineTerrainMapper::integrateFrame(
                 continue;
             }
 
-            if (ray_stride <= pts_world.size() && (i % ray_stride == 0) && r_sq <= clear_r_sq) {
-                clear_targets.push_back(pw);
+            const bool want_ray = (ray_stride <= pts_world.size() && (i % ray_stride == 0) && r_sq <= clear_r_sq);
+            const double r_xy_sq = d.x() * d.x() + d.y() * d.y();
+            const bool want_hit = (r_xy_sq <= trust_r_sq);
+            if (!want_ray && !want_hit) {
+                continue;
             }
 
-            const double r_xy_sq = d.x() * d.x() + d.y() * d.y();
-            if (r_xy_sq > trust_r_sq) {
+            const int32_t vx = static_cast<int32_t>(std::floor(pw.x() * inv_res_));
+            const int32_t vy = static_cast<int32_t>(std::floor(pw.y() * inv_res_));
+            const int32_t vz = static_cast<int32_t>(std::floor(pw.z() * inv_res_));
+
+            if (want_ray) {
+                uint64_t ray_key = 0;
+                if (packXYZ21(vx, vy, vz, ray_key)) {
+                    const auto [inserted, slot_idx_ptr] =
+                        ray_target_dedup_.insertOrGet(ray_key, static_cast<uint32_t>(clear_targets.size()));
+                    if (inserted) {
+                        clear_targets.push_back(pw);
+                        clear_target_r_sq_scratch_.push_back(r_sq);
+                    } else {
+                        const size_t tidx = static_cast<size_t>(*slot_idx_ptr);
+                        const bool prefer_new = (d.z() < -1e-6) ? (pw.z() < clear_targets[tidx].z())
+                                                                : (r_sq > clear_target_r_sq_scratch_[tidx]);
+                        if (prefer_new) {
+                            clear_targets[tidx] = pw;
+                            clear_target_r_sq_scratch_[tidx] = r_sq;
+                        }
+                    }
+                } else {
+                    clear_targets.push_back(pw);
+                    clear_target_r_sq_scratch_.push_back(r_sq);
+                }
+            }
+
+            if (!want_hit) {
                 continue;
             }
 
@@ -672,28 +1066,37 @@ auto OnlineTerrainMapper::integrateFrame(
                     ->emplace_back(static_cast<float>(pw.x()), static_cast<float>(pw.y()), static_cast<float>(pw.z()));
             }
 
-            const int32_t vx = static_cast<int32_t>(std::floor(pw.x() * inv_res_));
-            const int32_t vy = static_cast<int32_t>(std::floor(pw.y() * inv_res_));
-            const int32_t vz = static_cast<int32_t>(std::floor(pw.z() * inv_res_));
-
-            const ChunkKey ck {floorDiv16(vx), floorDiv16(vy), floorDiv16(vz)};
-            if (!has_cached || !(ck == cached_ck)) {
-                cached_ck = ck;
-                cached_chunk = getOrCreateChunkLocked(ck);
+            const int32_t tx = floorDiv16(vx);
+            const int32_t ty = floorDiv16(vy);
+            if (!has_cached || tx != cached_tx || ty != cached_ty) {
+                cached_tx = tx;
+                cached_ty = ty;
+                cached_tile = getOrCreateTileLocked(tx, ty);
                 has_cached = true;
-                if (cached_chunk != nullptr) {
-                    const uint64_t tile_key = packXY(ck.cx, ck.cy);
-                    const auto [it, inserted] = tile_max_cz_.emplace(tile_key, ck.cz);
-                    if (!inserted && ck.cz > it->second) {
-                        it->second = ck.cz;
-                    }
-                }
             }
-            if (cached_chunk == nullptr) {
+            if (cached_tile == nullptr) {
                 continue;
             }
 
-            VoxelCell& cell = cached_chunk->cells[localVoxelIndex(mod16(vx), mod16(vy), mod16(vz))];
+            const int32_t lx = mod16(vx);
+            const int32_t ly = mod16(vy);
+            const size_t lcol = localColIndex(lx, ly);
+            ZColumn& col = cached_tile->cols[lcol];
+            const bool was_empty_col = col.empty();
+            ZEntry* cell_ptr = col.findOrInsert(vz);
+            if (cell_ptr == nullptr) {
+                continue;
+            }
+            if (was_empty_col) {
+                cached_tile->non_empty_mask[lcol >> 6U] |= (1ULL << (lcol & 63U));
+            }
+            ZEntry& cell = *cell_ptr;
+
+            const bool first_hit_this_frame = (cell.last_hit_frame != cur_frame);
+            const bool was_raw_occ = isRawStaticOccupied(cell);
+            const int16_t prev_z_min = cell.z_min_mm;
+            const int16_t prev_z_max = cell.z_max_mm;
+
             const int16_t z_mm = toMillimeters(pw.z());
             if (cell.hits == 0) {
                 cell.z_min_mm = z_mm;
@@ -716,28 +1119,73 @@ auto OnlineTerrainMapper::integrateFrame(
                 }
                 cell.z_max_mm = std::max(cell.z_max_mm, z_mm);
             }
-            if (cell.last_hit_frame != cur_frame) {
+
+            bool hit_incremented = false;
+            if (first_hit_this_frame) {
                 if (cell.hits < std::numeric_limits<uint16_t>::max()) {
                     ++cell.hits;
+                    hit_incremented = true;
                 }
                 cell.last_hit_frame = cur_frame;
             }
+
+            if (!terrain_state_changed) {
+                const bool now_raw_occ = isRawStaticOccupied(cell);
+                if (now_raw_occ != was_raw_occ) {
+                    terrain_state_changed = true;
+                } else if (now_raw_occ) {
+                    if (first_hit_this_frame) {
+                        z_check_scratch_.push_back(
+                            ZRangeCheck {cached_tile, static_cast<uint16_t>(lcol), vz, prev_z_min, prev_z_max}
+                        );
+                    }
+                    if (hit_incremented) {
+                        if (static_cast<int>(cell.clears) >= kWallBleedMinClears || cached_tile->has_bleed_candidate) {
+                            terrain_state_changed = true;
+                        } else if (lx == 0 || lx == kTileSize - 1 || ly == 0 || ly == kTileSize - 1) {
+                            if ((lx == 0 && tileHasBleedCandidateLocked(tx - 1, ty))
+                                || (lx == kTileSize - 1 && tileHasBleedCandidateLocked(tx + 1, ty))
+                                || (ly == 0 && tileHasBleedCandidateLocked(tx, ty - 1))
+                                || (ly == kTileSize - 1 && tileHasBleedCandidateLocked(tx, ty + 1)))
+                            {
+                                terrain_state_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        // 4. 3D DDA 射线扫空（仅遍历已分配 chunk，清除穿过信任区的动态过客并积累悬空下沿净空证据）
+        // 延迟核验已静态体素在整帧结束后的 z_min_mm / z_max_mm 净变化（屏蔽帧内多点分位往复震荡的伪脏触发）
+        if (!terrain_state_changed && !z_check_scratch_.empty()) {
+            for (const auto& zc: z_check_scratch_) {
+                const ZEntry* cur = zc.tile->cols[zc.lcol].find(zc.vz);
+                if (cur != nullptr && (cur->z_min_mm != zc.prev_z_min || cur->z_max_mm != zc.prev_z_max)) {
+                    terrain_state_changed = true;
+                    break;
+                }
+            }
+        }
+
+        // 4. 3D DDA 射线扫空（Hit 覆盖 Miss：同帧命中的体素自动豁免扫空；仅访问存在命中列的瓦片与列顶以下槽位）
         const bool track_erased = build_local_preview && cfg_.preview_radius > 0.0;
         if (track_erased) {
             erased_cols_scratch_.clear();
+            erased_col_dedup_.beginFrame();
         }
-        std::vector<uint64_t>* erased_sink = track_erased ? &erased_cols_scratch_ : nullptr;
         for (const auto& target: clear_targets) {
-            castClearRayLocked(pose.p_lidar_w, target, cur_frame, erased_sink);
+            castClearRayLocked(pose.p_lidar_w, target, cur_frame, track_erased, terrain_state_changed);
         }
 
+        if (terrain_state_changed) {
+            pending_preview_dirty_ = true;
+        }
         revision_.fetch_add(1, std::memory_order_release);
 
-        // 5. 若需要实时 2D 预览，短锁提取车周 preview_radius 内的稀疏列后在锁外运行 StaticTerrainBuilder
-        if (build_local_preview && cfg_.preview_radius > 0.0) {
+        // 5. 若存在尚未反映到 2D 预览的状态跳变（或调用方显式请求 preview_cloud），短锁提取车周预览列后在锁外运行 StaticTerrainBuilder
+        const bool need_preview =
+            build_local_preview && cfg_.preview_radius > 0.0 && (pending_preview_dirty_ || preview_cloud != nullptr);
+        if (need_preview) {
             const int32_t min_vx =
                 static_cast<int32_t>(std::floor((pose.p_base_w.x() - cfg_.preview_radius) * inv_res_));
             const int32_t max_vx =
@@ -746,9 +1194,10 @@ auto OnlineTerrainMapper::integrateFrame(
                 static_cast<int32_t>(std::floor((pose.p_base_w.y() - cfg_.preview_radius) * inv_res_));
             const int32_t max_vy =
                 static_cast<int32_t>(std::floor((pose.p_base_w.y() + cfg_.preview_radius) * inv_res_));
-            local_grid = extractColumnGridLocked(min_vx, max_vx, min_vy, max_vy, &local_erased_cols);
+            local_grid = extractColumnGridLocked(min_vx, max_vx, min_vy, max_vy, &local_erased_bits);
             run_preview = local_grid.geometry.isValid();
             if (run_preview) {
+                pending_preview_dirty_ = false;
                 const int nx = local_grid.geometry.voxel_num.x();
                 const int ny = local_grid.geometry.voxel_num.y();
                 const double margin_m = cfg_.preview_radius - cfg_.trust_range;
@@ -759,13 +1208,8 @@ auto OnlineTerrainMapper::integrateFrame(
                     emit_halo = std::min({kPreviewEmitHalo, max_halo_by_margin, max_halo_by_size});
                 }
 
-                // 将本帧被射线擦除且落在发射窗口之外（含 halo 外缘与 preview_radius..clear_range）的列同步到 2D
+                // 将本帧被射线擦除且落在发射窗口之外（含 halo 外缘与 preview_radius..clear_range）的去重列同步到 2D
                 if (!erased_cols_scratch_.empty()) {
-                    std::sort(erased_cols_scratch_.begin(), erased_cols_scratch_.end());
-                    erased_cols_scratch_.erase(
-                        std::unique(erased_cols_scratch_.begin(), erased_cols_scratch_.end()),
-                        erased_cols_scratch_.end()
-                    );
                     const int32_t emit_min_vx = min_vx + emit_halo;
                     const int32_t emit_max_vx = max_vx - emit_halo;
                     const int32_t emit_min_vy = min_vy + emit_halo;
@@ -832,7 +1276,7 @@ auto OnlineTerrainMapper::integrateFrame(
             const size_t idx = row_off + static_cast<size_t>(iy);
             const CellState st = built.cells[idx];
             if (st == CellState::UNKNOWN) {
-                if (idx < local_erased_cols.size() && local_erased_cols[idx] != 0) {
+                if (testBit(local_erased_bits, idx)) {
                     const Eigen::Vector2d wp = built.geometry.indexToPos(Eigen::Vector2i(ix, iy));
                     frame.cleared_cells.emplace_back(
                         static_cast<float>(wp.x()),
@@ -906,7 +1350,7 @@ auto OnlineTerrainMapper::extractStaticVoxelCloud(
 
     std::lock_guard<std::mutex> lock(mtx_);
     const uint64_t rev = revision_.load(std::memory_order_acquire);
-    if (chunks_.empty()) {
+    if (tiles_.empty()) {
         return rev;
     }
 
@@ -917,35 +1361,48 @@ auto OnlineTerrainMapper::extractStaticVoxelCloud(
     const int32_t min_vz = static_cast<int32_t>(std::floor(box_min.z() * inv_res_));
     const int32_t max_vz = static_cast<int32_t>(std::floor(box_max.z() * inv_res_));
 
-    for (const auto& kv: chunks_) {
-        const ChunkKey& ck = kv.first;
-        const int32_t base_x = ck.cx * kChunkSize;
-        const int32_t base_y = ck.cy * kChunkSize;
-        const int32_t base_z = ck.cz * kChunkSize;
-        if (base_x + kChunkSize - 1 < min_vx || base_x > max_vx || base_y + kChunkSize - 1 < min_vy || base_y > max_vy
-            || base_z + kChunkSize - 1 < min_vz || base_z > max_vz)
-        {
+    for (const auto& kv: tiles_) {
+        const int32_t tx = unpackX(kv.first);
+        const int32_t ty = unpackY(kv.first);
+        const int32_t base_x = tx * kTileSize;
+        const int32_t base_y = ty * kTileSize;
+        if (base_x + kTileSize - 1 < min_vx || base_x > max_vx || base_y + kTileSize - 1 < min_vy || base_y > max_vy) {
             continue;
         }
-
         const int32_t x_lo = std::max(base_x, min_vx);
-        const int32_t x_hi = std::min(base_x + kChunkSize - 1, max_vx);
+        const int32_t x_hi = std::min(base_x + kTileSize - 1, max_vx);
         const int32_t y_lo = std::max(base_y, min_vy);
-        const int32_t y_hi = std::min(base_y + kChunkSize - 1, max_vy);
-        const int32_t z_lo = std::max(base_z, min_vz);
-        const int32_t z_hi = std::min(base_z + kChunkSize - 1, max_vz);
+        const int32_t y_hi = std::min(base_y + kTileSize - 1, max_vy);
 
-        const Chunk& chunk = *kv.second;
+        const uint32_t ly_lo = static_cast<uint32_t>(y_lo - base_y);
+        const uint32_t ly_hi = static_cast<uint32_t>(y_hi - base_y);
+        const uint32_t y_clip_mask = (((1U << (ly_hi - ly_lo + 1U)) - 1U) << ly_lo) & 0xFFFFU;
+
+        const Tile& tile = *kv.second;
         for (int32_t vx = x_lo; vx <= x_hi; ++vx) {
             const int32_t lx = vx - base_x;
+            uint32_t row_mask =
+                static_cast<uint32_t>((tile.non_empty_mask[lx >> 2] >> ((lx & 3) << 4)) & 0xFFFFU) & y_clip_mask;
+            if (row_mask == 0U) {
+                continue;
+            }
             const float wx = static_cast<float>((static_cast<double>(vx) + 0.5) * cfg_.resolution);
-            for (int32_t vy = y_lo; vy <= y_hi; ++vy) {
-                const int32_t ly = vy - base_y;
+            while (row_mask != 0U) {
+                const int32_t ly = static_cast<int32_t>(std::countr_zero(row_mask));
+                row_mask &= (row_mask - 1U);
+                const int32_t vy = base_y + ly;
                 const float wy = static_cast<float>((static_cast<double>(vy) + 0.5) * cfg_.resolution);
-                for (int32_t vz = z_lo; vz <= z_hi; ++vz) {
-                    const int32_t lz = vz - base_z;
-                    const VoxelCell& cell = chunk.cells[localVoxelIndex(lx, ly, lz)];
-                    if (!isStaticOccupiedLocked(vx, vy, vz, cell, ck, chunk)) {
+                const ZColumn& col = tile.cols[localColIndex(lx, ly)];
+                const ZEntry* entries = col.data();
+                for (uint16_t i = 0; i < col.size; ++i) {
+                    const ZEntry& cell = entries[i];
+                    if (cell.vz < min_vz) {
+                        continue;
+                    }
+                    if (cell.vz > max_vz) {
+                        break;
+                    }
+                    if (!isStaticOccupiedLocked(vx, vy, cell.vz, cell, tx, ty, tile)) {
                         continue;
                     }
                     const float wz = 0.0005f
@@ -972,25 +1429,32 @@ auto OnlineTerrainMapper::buildGlobalStaticMap() const -> std::optional<StaticTe
         int32_t max_vy = std::numeric_limits<int32_t>::min();
         bool has_any = false;
 
-        for (const auto& kv: chunks_) {
-            const ChunkKey& ck = kv.first;
-            const int32_t base_x = ck.cx * kChunkSize;
-            const int32_t base_y = ck.cy * kChunkSize;
-            const int32_t base_z = ck.cz * kChunkSize;
-            const Chunk& chunk = *kv.second;
-            for (int32_t lx = 0; lx < kChunkSize; ++lx) {
-                for (int32_t ly = 0; ly < kChunkSize; ++ly) {
+        for (const auto& kv: tiles_) {
+            const int32_t tx = unpackX(kv.first);
+            const int32_t ty = unpackY(kv.first);
+            const int32_t base_x = tx * kTileSize;
+            const int32_t base_y = ty * kTileSize;
+            const Tile& tile = *kv.second;
+            for (size_t w = 0; w < 4U; ++w) {
+                uint64_t mask = tile.non_empty_mask[w];
+                while (mask != 0ULL) {
+                    const size_t bit = static_cast<size_t>(std::countr_zero(mask));
+                    mask &= (mask - 1ULL);
+                    const size_t lcol = (w << 6U) | bit;
+                    const int32_t lx = static_cast<int32_t>(lcol >> 4U);
+                    const int32_t ly = static_cast<int32_t>(lcol & 15U);
+                    const int32_t vx = base_x + lx;
+                    const int32_t vy = base_y + ly;
+                    const ZColumn& col = tile.cols[lcol];
+                    const ZEntry* entries = col.data();
                     bool col_static = false;
-                    for (int32_t lz = 0; lz < kChunkSize; ++lz) {
-                        const VoxelCell& cell = chunk.cells[localVoxelIndex(lx, ly, lz)];
-                        if (isStaticOccupiedLocked(base_x + lx, base_y + ly, base_z + lz, cell, ck, chunk)) {
+                    for (uint16_t i = 0; i < col.size; ++i) {
+                        if (isStaticOccupiedLocked(vx, vy, entries[i].vz, entries[i], tx, ty, tile)) {
                             col_static = true;
                             break;
                         }
                     }
                     if (col_static) {
-                        const int32_t vx = base_x + lx;
-                        const int32_t vy = base_y + ly;
                         min_vx = std::min(min_vx, vx);
                         max_vx = std::max(max_vx, vx);
                         min_vy = std::min(min_vy, vy);
@@ -1026,13 +1490,13 @@ auto OnlineTerrainMapper::buildGlobalStaticMap() const -> std::optional<StaticTe
 
 auto OnlineTerrainMapper::hasData() const -> bool {
     std::lock_guard<std::mutex> lock(mtx_);
-    return !chunks_.empty() || !footprint_ground_.empty();
+    return !tiles_.empty() || !footprint_ground_.empty();
 }
 
 auto OnlineTerrainMapper::stats() const -> Stats {
     std::lock_guard<std::mutex> lock(mtx_);
     Stats s;
-    s.chunk_count = chunks_.size();
+    s.chunk_count = tiles_.size();
     s.footprint_cells = footprint_ground_.size();
     s.frame_count = frame_seq_;
     s.chunk_limit_reached = chunk_limit_warned_;

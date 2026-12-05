@@ -99,7 +99,7 @@ def main():
         for path in paths:
             if not path.is_file() or path.suffix not in CPP_SUFFIXES or path.relative_to(ROOT).parts[0] != "src":
                 raise ValueError(f"format expects explicit src/ C++ files: {path}")
-            if any(part in {"3rd", "build", "install", "log"} for part in path.relative_to(ROOT).parts):
+            if any(part in {"3rd", "third_party", "build", "install", "log"} for part in path.relative_to(ROOT).parts):
                 raise ValueError(f"excluded format path: {path}")
         run([executable, "-i", *map(str, paths)])
         return 0

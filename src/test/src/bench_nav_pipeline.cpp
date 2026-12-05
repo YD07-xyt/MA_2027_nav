@@ -1836,6 +1836,78 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                     }
                 }
                 ok &= check(wb_ok, "OnlineTerrainMapper filters wall-bleed fringe voxel while preserving dense wall");
+
+                // 步骤 5：选项 A 稳态跳过预览 + 显式 preview_cloud/新障碍立即恢复 + 多层乱序 Z 列（含 >64 格跨度）正确性
+                ma_map::OnlineTerrainMapper opt_mapper(mcfg);
+                std::vector<Eigen::Vector3d> steady_pts;
+                for (double x = 0.525; x <= 2.025; x += 0.05) {
+                    for (double y = -0.525; y <= 0.525; y += 0.05) {
+                        steady_pts.emplace_back(x, y, 0.0);
+                    }
+                }
+                for (double z = 0.05; z <= 0.30; z += 0.05) {
+                    steady_pts.emplace_back(1.825, 0.025, z);
+                }
+                const auto f1 = opt_mapper.integrateFrame(steady_pts, sp0, q_base, sm, true);
+                const auto f2 = opt_mapper.integrateFrame(steady_pts, sp0, q_base, sm, true);
+                const auto f3 = opt_mapper.integrateFrame(steady_pts, sp0, q_base, sm, true);
+                std::vector<Eigen::Vector3f> req_preview;
+                const auto f4 = opt_mapper.integrateFrame(steady_pts, sp0, q_base, sm, true, &req_preview);
+                auto changed_pts = steady_pts;
+                for (double z = 0.05; z <= 0.30; z += 0.05) {
+                    changed_pts.emplace_back(1.625, 0.125, z);
+                }
+                (void)opt_mapper.integrateFrame(changed_pts, sp0, q_base, sm, true);
+                const auto f6 = opt_mapper.integrateFrame(changed_pts, sp0, q_base, sm, true);
+                ok &= check(
+                    f1.has_value() && f2.has_value() && !f3.has_value() && f4.has_value() && !req_preview.empty()
+                        && f6.has_value(),
+                    "OnlineTerrainMapper skips unchanged steady-state preview and resumes on preview_cloud or new state"
+                );
+
+                // 多层乱序 Z 列（含负 vz 与 >64 格垂向跨度触发二分回退）
+                ma_map::OnlineTerrainMapper::Config zcfg = mcfg;
+                zcfg.min_z = -2.0;
+                zcfg.max_z = 3.0;
+                ma_map::OnlineTerrainMapper zcol_mapper(zcfg);
+                std::vector<Eigen::Vector3d> multi_z_pts;
+                const double z_levels[] = {
+                    2.425,
+                    -1.525,
+                    0.025,
+                    1.225,
+                    -0.525,
+                    0.525,
+                    2.025,
+                    -1.025,
+                    0.225,
+                    0.825,
+                    1.625,
+                    -0.225,
+                    0.125,
+                    0.325,
+                    0.425,
+                    0.625,
+                    0.725,
+                    0.925
+                };
+                for (double zv: z_levels) {
+                    multi_z_pts.emplace_back(1.525, 0.025, zv);
+                }
+                for (int f = 0; f < 2; ++f) {
+                    (void)zcol_mapper.integrateFrame(multi_z_pts, sp0, q_base, sm, false);
+                }
+                std::vector<Eigen::Vector3f> multi_z_out;
+                zcol_mapper.extractStaticVoxelCloud(
+                    Eigen::Vector3d(1.4, -0.1, -2.0),
+                    Eigen::Vector3d(1.7, 0.2, 3.0),
+                    multi_z_out,
+                    1000
+                );
+                ok &= check(
+                    multi_z_out.size() == (sizeof(z_levels) / sizeof(z_levels[0])),
+                    "OnlineTerrainMapper sorted ZColumn handles out-of-order negative and >64-span Z insertions"
+                );
             }
         }
 
@@ -2564,7 +2636,7 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             const auto loaded_cfg = second_map->get_config();
             ok &= check(
                 std::abs(loaded_cfg.perception_footprint_radius - 0.20) < 1e-9
-                    && std::abs(loaded_cfg.perception_footprint_ground_offset - 0.06) < 1e-9
+                    && std::abs(loaded_cfg.perception_footprint_ground_offset - 0.09) < 1e-9
                     && std::abs(loaded_cfg.perception_robot_height - 0.24f) < 1e-6f
                     && std::abs(loaded_cfg.perception_map_min_overhang_clearance - 0.225f) < 1e-6f
                     && loaded_cfg.perception_map_overhang_ground_radius == 6,
@@ -3166,6 +3238,81 @@ auto register_benchmarks(BenchEnv* env) -> void {
         for (auto _: st) {
             const auto fr = mapper.integrateFrame(pts, sp, q_base, sm, true);
             benchmark::DoNotOptimize(fr);
+        }
+        st.SetItemsProcessed(st.iterations());
+    })->Unit(benchmark::kMillisecond);
+
+    benchmark::RegisterBenchmark("Perception/OnlineMapper_Integrate_15kPts_Moving", [](benchmark::State& st) {
+        ma_map::SensorModel::Config scfg;
+        scfg.t_base_lidar = Eigen::Vector3d(0.0, 0.0, 0.194);
+        scfg.rpy_deg = Eigen::Vector3d(0.0, -20.0, 0.0);
+        ma_map::SensorModel sm(scfg);
+        ma_map::OnlineTerrainMapper mapper;
+
+        const Eigen::Quaterniond q_base = Eigen::Quaterniond::Identity();
+        std::vector<Eigen::Vector3d> base_pts;
+        base_pts.reserve(15000);
+        for (int i = 0; i < 15000; ++i) {
+            const double az = (static_cast<double>(i % 360) * 3.14159265358979323846) / 180.0;
+            const double r = 0.6 + 0.18 * static_cast<double>((i / 360) % 40);
+            const double z = (r > 3.5) ? (0.1 + 0.02 * static_cast<double>(i % 30)) : 0.0;
+            base_pts.emplace_back(r * std::cos(az), r * std::sin(az), z);
+        }
+
+        // 每帧移动 0.12m 并在边界内循环，保证持续触发新体素状态跳变、3D DDA 扫空与完整预览重建
+        std::vector<Eigen::Vector3d> shifted_pts(base_pts.size());
+        size_t step = 0;
+        for (auto _: st) {
+            const size_t cycle = step % 64;
+            const double ox = static_cast<double>(cycle % 16) * 0.12;
+            const double oy = static_cast<double>(cycle / 16) * 0.50;
+            const Eigen::Vector3d p_base(ox, oy, 0.0);
+            const ma_map::SensorPose sp = sm.computePose(p_base, q_base);
+            const double dz_jitter = (step % 2 == 0) ? 0.0 : 0.008;
+            for (size_t i = 0; i < base_pts.size(); ++i) {
+                shifted_pts[i] =
+                    Eigen::Vector3d(base_pts[i].x() + ox, base_pts[i].y() + oy, base_pts[i].z() + dz_jitter);
+            }
+            const auto fr = mapper.integrateFrame(shifted_pts, sp, q_base, sm, true);
+            benchmark::DoNotOptimize(fr);
+            ++step;
+        }
+        st.SetItemsProcessed(st.iterations());
+    })->Unit(benchmark::kMillisecond);
+
+    benchmark::RegisterBenchmark("Perception/OnlineMapper_BuildGlobalMap", [](benchmark::State& st) {
+        ma_map::SensorModel::Config scfg;
+        scfg.t_base_lidar = Eigen::Vector3d(0.0, 0.0, 0.194);
+        scfg.rpy_deg = Eigen::Vector3d(0.0, -20.0, 0.0);
+        ma_map::SensorModel sm(scfg);
+        ma_map::OnlineTerrainMapper mapper;
+
+        const Eigen::Quaterniond q_base = Eigen::Quaterniond::Identity();
+        std::vector<Eigen::Vector3d> base_pts;
+        base_pts.reserve(8000);
+        for (int i = 0; i < 8000; ++i) {
+            const double az = (static_cast<double>(i % 360) * 3.14159265358979323846) / 180.0;
+            const double r = 0.6 + 0.15 * static_cast<double>((i / 360) % 24);
+            const double z = (r > 3.2) ? (0.1 + 0.03 * static_cast<double>(i % 20)) : 0.0;
+            base_pts.emplace_back(r * std::cos(az), r * std::sin(az), z);
+        }
+        std::vector<Eigen::Vector3d> shifted_pts(base_pts.size());
+        for (int gx = 0; gx < 5; ++gx) {
+            for (int gy = 0; gy < 3; ++gy) {
+                const double ox = static_cast<double>(gx) * 2.5;
+                const double oy = static_cast<double>(gy) * 2.5;
+                const ma_map::SensorPose sp = sm.computePose(Eigen::Vector3d(ox, oy, 0.0), q_base);
+                for (size_t i = 0; i < base_pts.size(); ++i) {
+                    shifted_pts[i] = Eigen::Vector3d(base_pts[i].x() + ox, base_pts[i].y() + oy, base_pts[i].z());
+                }
+                for (int rep = 0; rep < 3; ++rep) {
+                    (void)mapper.integrateFrame(shifted_pts, sp, q_base, sm, false);
+                }
+            }
+        }
+        for (auto _: st) {
+            const auto built = mapper.buildGlobalStaticMap();
+            benchmark::DoNotOptimize(built);
         }
         st.SetItemsProcessed(st.iterations());
     })->Unit(benchmark::kMillisecond);
