@@ -216,17 +216,13 @@ auto detectMode(const CliOptions& opt) -> std::string {
     return "";
 }
 
-auto compactColumnSpans(std::vector<ma_map::StaticTerrainBuilder::ZSpan>& spans, float merge_gap) -> void {
+auto compactColumnSpans(ma_map::StaticTerrainBuilder::SpanList& spans, float merge_gap) -> void {
     if (spans.size() <= 1) {
         return;
     }
-    std::sort(
-        spans.begin(),
-        spans.end(),
-        [](const auto& a, const auto& b) {
-            return (a.z_lo < b.z_lo) || (a.z_lo == b.z_lo && a.z_hi < b.z_hi);
-        }
-    );
+    std::sort(spans.begin(), spans.end(), [](const auto& a, const auto& b) {
+        return (a.z_lo < b.z_lo) || (a.z_lo == b.z_lo && a.z_hi < b.z_hi);
+    });
     size_t write = 0;
     for (size_t i = 1; i < spans.size(); ++i) {
         if (spans[i].z_lo <= spans[write].z_hi + merge_gap) {
@@ -342,7 +338,7 @@ auto buildFromStl(const CliOptions& opt) -> ma_map::StaticTerrainBuilder::BuildR
         std::sort(hits.begin(), hits.end(), [](const Crossing& x, const Crossing& y) { return x.z < y.z; });
         int winding = 0;
         bool invalid = false;
-        std::vector<ma_map::StaticTerrainBuilder::ZSpan> solid_spans;
+        ma_map::StaticTerrainBuilder::SpanList solid_spans;
         double enter_z = 0.0;
         for (size_t i = 0; i < hits.size();) {
             size_t j = i + 1;

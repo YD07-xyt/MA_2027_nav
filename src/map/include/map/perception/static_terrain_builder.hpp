@@ -4,6 +4,8 @@
 #include "map/core/map_io.hpp"
 #include "map/core/static_terrain_prior.hpp"
 
+#include <ankerl/svector.h>
+
 #include <limits>
 #include <vector>
 
@@ -17,6 +19,11 @@ public:
         float z_lo = 0.0f;
         float z_hi = 0.0f;
     };
+    using SpanList = ankerl::svector<ZSpan, 2>;
+    static_assert(
+        sizeof(SpanList) == 24,
+        "SpanList must stay 24 bytes (inline capacity 2, zero overhead vs std::vector)"
+    );
 
     struct Config {
         float robot_height = 0.24f; // 机器人高度 (m)
@@ -36,8 +43,8 @@ public:
 
     struct VoxelColumnGrid {
         grid_map::GridGeometry geometry;
-        std::vector<std::vector<ZSpan>> occ_spans; // 行主序 ix * ny + iy
-        std::vector<std::vector<ZSpan>> cleared_spans; // 可选：射线扫空 Z 区间（行主序，可为空 vector）
+        std::vector<SpanList> occ_spans; // 行主序 ix * ny + iy
+        std::vector<SpanList> cleared_spans; // 可选：射线扫空 Z 区间（行主序，可为空 SpanList）
         std::vector<float> footprint_ground_z; // 可选：车底脚印已知地面 Z（NaN 表示无，可为空 vector）
         bool is_solid_mesh = false; // true: STL 实体网格；false: 点云表面观测
         bool has_ray_clearing = false; // true: cleared_spans 含有效 3D 射线扫空证据

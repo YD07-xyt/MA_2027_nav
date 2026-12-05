@@ -201,7 +201,7 @@ auto StaticTerrainBuilder::build(const VoxelColumnGrid& grid) const -> BuildResu
             continue;
         }
 
-        merged_occ = src_occ;
+        merged_occ.assign(src_occ.begin(), src_occ.end());
         mergeSpans(merged_occ, cfg_.gap_fill_distance);
 
         // 过滤低于 min_ground_height 的地下杂点段
@@ -231,7 +231,7 @@ auto StaticTerrainBuilder::build(const VoxelColumnGrid& grid) const -> BuildResu
         // 检查射线扫空证据（是否存在明显位于最低占据段下方的净空）
         bool has_merged_clr = false;
         if (has_cleared && !grid.cleared_spans[idx].empty()) {
-            merged_clr = grid.cleared_spans[idx];
+            merged_clr.assign(grid.cleared_spans[idx].begin(), grid.cleared_spans[idx].end());
             mergeSpans(merged_clr, 0.01f);
             has_merged_clr = true;
             const float clr_below = clearedCoverage(merged_clr, cfg_.min_ground_height, first_z_lo - 0.02f);
@@ -700,7 +700,7 @@ auto StaticTerrainBuilder::build(const VoxelColumnGrid& grid) const -> BuildResu
                     if (ray_confirmed_overhang) {
                         // 进一步核验射线确实扫空了 [ref_g + 0.03, z_lo - 0.02] 这段真实净空，避免误将地下噪声当扫空；
                         // 超出基础搜索半径时额外校验扫空带下沿贴近 ref_g（<= 0.15 m），防止高台矮杆错借台外低地。
-                        merged_clr = grid.cleared_spans[idx];
+                        merged_clr.assign(grid.cleared_spans[idx].begin(), grid.cleared_spans[idx].end());
                         mergeSpans(merged_clr, 0.01f);
                         const float real_clr = clearedCoverage(merged_clr, ref_g + 0.03f, z_lo - 0.02f);
                         bool low_clr_ok = true;
@@ -764,7 +764,7 @@ auto StaticTerrainBuilder::build(const VoxelColumnGrid& grid) const -> BuildResu
                         if (!std::isfinite(z_lo) || (z_lo - ref_g < cfg_.min_overhang_clearance)) {
                             continue;
                         }
-                        merged_clr = grid.cleared_spans[v];
+                        merged_clr.assign(grid.cleared_spans[v].begin(), grid.cleared_spans[v].end());
                         mergeSpans(merged_clr, 0.01f);
                         const float real_clr = clearedCoverage(merged_clr, ref_g + 0.03f, z_lo - 0.02f);
                         if (real_clr >= cfg_.min_cleared_overhang_span) {
@@ -840,7 +840,7 @@ auto StaticTerrainBuilder::build(const VoxelColumnGrid& grid) const -> BuildResu
                         if (du > 0) {
                             float real_clr = 0.0f;
                             if (!grid.cleared_spans[v].empty()) {
-                                merged_clr = grid.cleared_spans[v];
+                                merged_clr.assign(grid.cleared_spans[v].begin(), grid.cleared_spans[v].end());
                                 mergeSpans(merged_clr, 0.01f);
                                 real_clr = clearedCoverage(merged_clr, ref_g + 0.03f, z_lo - 0.02f);
                             }
