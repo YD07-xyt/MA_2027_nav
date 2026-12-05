@@ -193,7 +193,7 @@ public:
     void pub_callback();
     void load_global_map(const std::string& map_path);
     void save_global_map(const std::string& map_dir); // 目录路径，自动生成 .pgm + .yaml
-    void save_clicked_regions(const std::string& yaml_path);
+    bool save_clicked_regions(const std::string& yaml_path, std::string* error_msg = nullptr);
     void load_clicked_regions(const std::string& yaml_path);
     void publish_clicked_regions();
 };

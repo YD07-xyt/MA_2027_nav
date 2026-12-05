@@ -8,10 +8,13 @@
 #include <Eigen/Geometry>
 #include <Eigen/src/Core/Matrix.h>
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <exception>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -191,9 +194,14 @@ GlobalPlanner2d::GlobalPlanner2d(rclcpp::Node::SharedPtr nh_, std::string params
     save_tunnel_regions_srv_ = nh->create_service<std_srvs::srv::Trigger>(
         config.save_tunnel_regions_srv_topic,
         [this](const std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr res) {
-            save_clicked_regions(config.tunnel_regions_path);
-            res->success = true;
-            res->message = "Tunnel regions saved to " + config.tunnel_regions_path;
+            std::string err;
+            if (save_clicked_regions(config.tunnel_regions_path, &err)) {
+                res->success = true;
+                res->message = "Tunnel regions saved to " + config.tunnel_regions_path;
+            } else {
+                res->success = false;
+                res->message = err.empty() ? ("Failed to save tunnel regions: " + config.tunnel_regions_path) : err;
+            }
         }
     );
     ma_map_->set_mapping_model(config.mapping_model);
@@ -1022,7 +1030,37 @@ void GlobalPlanner2d::save_global_map(const std::string& map_dir) {
     );
 }
 
-void GlobalPlanner2d::save_clicked_regions(const std::string& yaml_path) {
+bool GlobalPlanner2d::save_clicked_regions(const std::string& yaml_path, std::string* error_msg) {
+    if (yaml_path.empty()) {
+        const std::string reason = "Failed to save tunnel regions: empty tunnel_regions_path";
+        logger::error(logger::ros2, "{}", reason);
+        if (error_msg != nullptr) {
+            *error_msg = reason;
+        }
+        return false;
+    }
+
+    const std::filesystem::path target_path(yaml_path);
+    std::error_code abs_ec;
+    const std::filesystem::path abs_path = std::filesystem::absolute(target_path, abs_ec);
+    const std::string resolved =
+        (!abs_ec && !abs_path.empty()) ? abs_path.lexically_normal().string() : target_path.string();
+
+    const std::filesystem::path parent = target_path.parent_path();
+    if (!parent.empty()) {
+        std::error_code dir_ec;
+        std::filesystem::create_directories(parent, dir_ec);
+        if (dir_ec) {
+            const std::string reason =
+                "Failed to create directory for tunnel regions (" + resolved + "): " + dir_ec.message();
+            logger::error(logger::ros2, "{}", reason);
+            if (error_msg != nullptr) {
+                *error_msg = reason;
+            }
+            return false;
+        }
+    }
+
     YAML::Emitter out;
 
     out << YAML::BeginMap;
@@ -1046,16 +1084,35 @@ void GlobalPlanner2d::save_clicked_regions(const std::string& yaml_path) {
     out << YAML::EndSeq;
     out << YAML::EndMap;
 
-    std::ofstream f(yaml_path);
+    errno = 0;
+    std::ofstream f(target_path);
     if (!f.is_open()) {
-        logger::error(logger::ros2, "Failed to save tunnel regions: {}", yaml_path);
-        return;
+        const int err_no = errno;
+        const std::string err_str = (err_no != 0) ? std::strerror(err_no) : "unable to open file";
+        const std::string reason = "Failed to save tunnel regions (" + resolved + "): " + err_str;
+        logger::error(logger::ros2, "{}", reason);
+        if (error_msg != nullptr) {
+            *error_msg = reason;
+        }
+        return false;
     }
 
     f << out.c_str();
+    f.flush();
+    if (!f.good()) {
+        const int err_no = errno;
+        const std::string err_str = (err_no != 0) ? std::strerror(err_no) : "stream write failed";
+        const std::string reason = "Failed to write tunnel regions (" + resolved + "): " + err_str;
+        logger::error(logger::ros2, "{}", reason);
+        if (error_msg != nullptr) {
+            *error_msg = reason;
+        }
+        return false;
+    }
     f.close();
 
-    logger::info(logger::ros2, "Saved {} tunnel regions to {}", clicked_region_polygons_.size(), yaml_path);
+    logger::info(logger::ros2, "Saved {} tunnel regions to {}", clicked_region_polygons_.size(), resolved);
+    return true;
 }
 void GlobalPlanner2d::load_clicked_regions(const std::string& yaml_path) {
     YAML::Node root;

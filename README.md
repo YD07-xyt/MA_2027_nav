@@ -32,6 +32,10 @@ python3 scripts/compare_bench.py .cache/bench/before.json .cache/bench/after.jso
 
 ## env
 
+### 
+```sh
+sudo apt update && sudo apt install -y libmimalloc-dev
+```
 
 ```sh
     sudo apt update
