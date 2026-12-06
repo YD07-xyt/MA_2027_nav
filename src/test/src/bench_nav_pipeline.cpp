@@ -38,12 +38,12 @@
 #include "traj_optimize/ma_spline_opt/optimizer_config.h"
 #include "traj_optimize/ma_spline_opt/traj_optimizer.h"
 #include "utils/logger.hpp"
+#include "utils/planner_yaml_config.hpp"
 #include "utils/type_utils.hpp"
 
 #include <Eigen/Core>
 #include <benchmark/benchmark.h>
 #include <spdlog/spdlog.h>
-#include <yaml-cpp/yaml.h>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -54,6 +54,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -107,182 +108,21 @@ auto make_robot_state(const Eigen::Vector2d& xy) -> utils::RobotState {
     return st;
 }
 
-// ---------------- 参数读取（键名与 src/ros2/include/ros2/config.hpp 一致；不链接 ros2） ----------------
-
-auto load_vector2d(const YAML::Node& node) -> Eigen::Matrix<double, 2, 1> {
-    Eigen::Matrix<double, 2, 1> vec = Eigen::Matrix<double, 2, 1>::Zero();
-    if (!node.IsDefined() || !node.IsSequence() || node.size() != 2) {
-        return vec;
-    }
-    vec(0) = node[0].as<double>();
-    vec(1) = node[1].as<double>();
-    return vec;
-}
-
-auto load_vector3d(const YAML::Node& node) -> Eigen::Vector3d {
-    if (!node.IsDefined() || !node.IsSequence() || node.size() != 3) {
-        return Eigen::Vector3d::Zero();
-    }
-    return Eigen::Vector3d(node[0].as<double>(), node[1].as<double>(), node[2].as<double>());
-}
-
-auto load_vector4d(const YAML::Node& node) -> Eigen::Matrix<double, 4, 1> {
-    Eigen::Matrix<double, 4, 1> vec = Eigen::Matrix<double, 4, 1>::Zero();
-    if (!node.IsDefined() || !node.IsSequence() || node.size() != 4) {
-        return vec;
-    }
-    for (int i = 0; i < 4; ++i) {
-        vec(i) = node[i].as<double>();
-    }
-    return vec;
-}
-
-auto load_matrix2d(const YAML::Node& node) -> Eigen::Matrix<double, 2, 2> {
-    Eigen::Matrix<double, 2, 2> mat = Eigen::Matrix<double, 2, 2>::Zero();
-    if (!node.IsDefined() || !node.IsSequence()) return mat;
-    if (node.size() == 4) {
-        for (int i = 0; i < 2; ++i) {
-            for (int j = 0; j < 2; ++j) {
-                mat(i, j) = node[i * 2 + j].as<double>();
-            }
-        }
-    } else if (node.size() == 2) {
-        const bool nested = node[0].IsSequence() && node[0].size() == 2 && node[1].IsSequence() && node[1].size() == 2;
-        if (nested) {
-            for (int i = 0; i < 2; ++i) {
-                for (int j = 0; j < 2; ++j) {
-                    mat(i, j) = node[i][j].as<double>();
-                }
-            }
-        } else {
-            for (int i = 0; i < 2; ++i) {
-                mat(i, i) = node[i].as<double>();
-            }
-        }
-    }
-    return mat;
-}
-
-auto load_matrix4d(const YAML::Node& node) -> Eigen::Matrix<double, 4, 4> {
-    Eigen::Matrix<double, 4, 4> mat = Eigen::Matrix<double, 4, 4>::Zero();
-    if (!node.IsDefined() || !node.IsSequence()) return mat;
-    if (node.size() == 16) {
-        for (int i = 0; i < 4; ++i) {
-            for (int j = 0; j < 4; ++j) {
-                mat(i, j) = node[i * 4 + j].as<double>();
-            }
-        }
-    } else if (node.size() == 4) {
-        bool nested = true;
-        for (int i = 0; i < 4; ++i) {
-            if (!node[i].IsSequence() || node[i].size() != 4) {
-                nested = false;
-                break;
-            }
-        }
-        if (nested) {
-            for (int i = 0; i < 4; ++i) {
-                for (int j = 0; j < 4; ++j) {
-                    mat(i, j) = node[i][j].as<double>();
-                }
-            }
-        } else {
-            for (int i = 0; i < 4; ++i) {
-                mat(i, i) = node[i].as<double>();
-            }
-        }
-    }
-    return mat;
-}
-
-auto load_stage_config(const YAML::Node& node, ma_spline_opt::StageOptimizerConfig& stage) -> void {
-    if (!node) return;
-    if (node["rho_energy"]) stage.rho_energy = node["rho_energy"].as<double>();
-    if (node["weight_time"]) stage.weight_time = node["weight_time"].as<double>();
-    if (node["weight_mean_time"]) stage.weight_mean_time = node["weight_mean_time"].as<double>();
-    if (node["mean_lower"]) stage.mean_lower = node["mean_lower"].as<double>();
-    if (node["mean_upper"]) stage.mean_upper = node["mean_upper"].as<double>();
-    if (node["min_time"]) stage.min_time = node["min_time"].as<double>();
-    if (node["weight_min_time"]) stage.weight_min_time = node["weight_min_time"].as<double>();
-    if (node["weight_obstacle"]) stage.weight_obstacle = node["weight_obstacle"].as<double>();
-    if (node["weight_vel"]) stage.weight_vel = node["weight_vel"].as<double>();
-    if (node["weight_acc"]) stage.weight_acc = node["weight_acc"].as<double>();
-    if (node["max_iterations"]) stage.max_iterations = node["max_iterations"].as<int>();
-    if (node["g_epsilon"]) stage.g_epsilon = node["g_epsilon"].as<double>();
-    if (node["lbfgs_mem_size"]) stage.lbfgs_mem_size = node["lbfgs_mem_size"].as<int>();
-    if (node["lbfgs_delta"]) stage.lbfgs_delta = node["lbfgs_delta"].as<double>();
-}
+// ---------------- 参数读取（复用 utils/planner_yaml_config.hpp，与 ros2/config.hpp 共享唯一实现） ----------------
 
 auto load_planner_config(const YAML::Node& root) -> replan::FsmReplan::PlannerConfig {
     const YAML::Node pc = root["planner_config"];
     if (!pc) throw std::runtime_error("planner_config not found in " + kPlannerConfigPath);
-
     replan::FsmReplan::PlannerConfig cfg {};
-    if (const YAML::Node pp = pc["path_planning_params"]) {
-        auto& p = cfg.path_planning_params;
-        if (pp["use_jps"]) p.use_jps = pp["use_jps"].as<bool>();
-        if (pp["search_timeout_ms"]) p.search_timeout_ms = pp["search_timeout_ms"].as<int>();
-        if (pp["jps_start_snap_radius"]) p.jps_start_snap_radius = pp["jps_start_snap_radius"].as<double>();
-        if (pp["safe_threshold"]) p.safe_threshold = pp["safe_threshold"].as<double>();
-        if (pp["max_vel"]) p.max_vel = pp["max_vel"].as<double>();
-        if (pp["max_acc"]) p.max_acc = pp["max_acc"].as<double>();
-        if (pp["time_resolution"]) p.time_resolution = pp["time_resolution"].as<double>();
-        if (pp["min_traj_num"]) p.min_traj_num = pp["min_traj_num"].as<int>();
-        if (pp["max_traj_num"]) p.max_traj_num = pp["max_traj_num"].as<int>();
-        if (pp["dense_sample_resolution"]) p.dense_sample_resolution = pp["dense_sample_resolution"].as<double>();
-        if (pp["rotation_penalty_weight"]) p.rotation_penalty_weight = pp["rotation_penalty_weight"].as<double>();
-    }
-    if (const YAML::Node opt = pc["ma_spline_opt_params"]) {
-        auto& o = cfg.ma_spline_opt_params;
-        if (opt["safe_distance"]) o.safe_distance = opt["safe_distance"].as<double>();
-        if (opt["v_max"]) o.v_max = opt["v_max"].as<double>();
-        if (opt["a_max"]) o.a_max = opt["a_max"].as<double>();
-        if (opt["integral_num_steps"]) o.integral_num_steps = opt["integral_num_steps"].as<int>();
-        if (opt["via_point_weight"]) o.via_point_weight = opt["via_point_weight"].as<double>();
-        if (opt["weight_yaw_vel"]) o.weight_yaw_vel = opt["weight_yaw_vel"].as<double>();
-        if (opt["weight_yaw_acc"]) o.weight_yaw_acc = opt["weight_yaw_acc"].as<double>();
-        if (opt["yaw_rate_max"]) o.yaw_rate_max = opt["yaw_rate_max"].as<double>();
-        if (opt["yaw_acc_max"]) o.yaw_acc_max = opt["yaw_acc_max"].as<double>();
-        if (opt["stage1"]) load_stage_config(opt["stage1"], o.stage1);
-        if (opt["stage2"]) load_stage_config(opt["stage2"], o.stage2);
-    }
-    if (const YAML::Node rp = pc["replan_params"]) {
-        auto& r = cfg.replan_params;
-        if (rp["goal_deviation"]) r.goal_deviation = load_vector3d(rp["goal_deviation"]);
-        if (rp["replan_lateral_dev"]) r.replan_lateral_dev = rp["replan_lateral_dev"].as<double>();
-        if (rp["goal_reached_radius"]) r.goal_reached_radius = rp["goal_reached_radius"].as<double>();
-        if (rp["hard_clearance"]) r.hard_clearance = rp["hard_clearance"].as<double>();
-        if (rp["projection_search_resolution"]) {
-            r.projection_search_resolution = rp["projection_search_resolution"].as<double>();
-        }
-        if (rp["brake_acc"]) r.brake_acc = rp["brake_acc"].as<double>();
-        if (rp["brake_acc_max"]) r.brake_acc_max = rp["brake_acc_max"].as<double>();
-        if (rp["start_oob_recover_dist"]) r.start_oob_recover_dist = rp["start_oob_recover_dist"].as<double>();
-        if (rp["via_pass_radius"]) r.via_pass_radius = rp["via_pass_radius"].as<double>();
-        if (rp["via_opt_radius"]) r.via_opt_radius = rp["via_opt_radius"].as<double>();
-        if (rp["via_time_pass_hysteresis"]) r.via_time_pass_hysteresis = rp["via_time_pass_hysteresis"].as<double>();
-        if (rp["via_min_spacing"]) r.via_min_spacing = rp["via_min_spacing"].as<double>();
-        if (rp["horizon_length"]) r.horizon_length = rp["horizon_length"].as<double>();
-        if (rp["horizon_replan_dist"]) r.horizon_replan_dist = rp["horizon_replan_dist"].as<double>();
-        if (rp["max_waypoints"]) r.max_waypoints = rp["max_waypoints"].as<int>();
-    }
+    utils::yaml_config::load_planner_config(pc, cfg);
     return cfg;
 }
 
 auto load_mpc_param(const YAML::Node& root) -> control::MpcParam {
-    control::MpcParam param {};
     const YAML::Node node = root["mpc_param"];
     if (!node) throw std::runtime_error("mpc_param not found in " + kPlannerConfigPath);
-    if (node["N"]) param.N = node["N"].as<int>();
-    if (node["dt"]) param.dt = node["dt"].as<double>();
-    if (node["Q"]) param.Q = load_matrix4d(node["Q"]);
-    if (node["QN"]) param.QN = load_matrix4d(node["QN"]);
-    if (node["R"]) param.R = load_matrix2d(node["R"]);
-    if (node["Rd"]) param.Rd = load_matrix2d(node["Rd"]);
-    if (node["x_min"]) param.x_min = load_vector4d(node["x_min"]);
-    if (node["x_max"]) param.x_max = load_vector4d(node["x_max"]);
-    if (node["u_min"]) param.u_min = load_vector2d(node["u_min"]);
-    if (node["u_max"]) param.u_max = load_vector2d(node["u_max"]);
+    control::MpcParam param {};
+    utils::yaml_config::load_mpc_param(node, param);
     return param;
 }
 
@@ -527,6 +367,229 @@ auto check(bool cond, const char* msg) -> bool {
     return true;
 }
 
+// ---------------- 共享测试辅助：障碍图构造 / 轨迹采样断言 / 点云与体素输入拼装 ----------------
+
+auto fill_occ_rect(grid_map::RowMatrixXi& occ, int x0, int x1, int y0, int y1, int val = 1) -> void {
+    for (int x = x0; x <= x1; ++x) {
+        for (int y = y0; y <= y1; ++y) {
+            occ(x, y) = val;
+        }
+    }
+}
+
+auto make_grid_map(
+    const grid_map::GridGeometry& geom,
+    grid_map::OutOfBoundsPolicy policy,
+    const grid_map::RowMatrixXi& occ,
+    bool* esdf_ok = nullptr
+) -> grid_map::GridMap {
+    grid_map::GridMap gm;
+    gm.init(geom, policy);
+    const bool ok = gm.overwriteMapAndUpdateEsdf(occ);
+    if (esdf_ok) *esdf_ok = ok;
+    return gm;
+}
+
+auto make_grid_map_ptr(
+    double xl,
+    double xr,
+    double yl,
+    double yr,
+    double res,
+    grid_map::OutOfBoundsPolicy policy,
+    const std::function<void(grid_map::RowMatrixXi&)>& fill = {},
+    bool* esdf_ok = nullptr
+) -> std::shared_ptr<grid_map::GridMap> {
+    auto gm = std::make_shared<grid_map::GridMap>();
+    gm->init(xl, xr, yl, yr, res, policy);
+    const Eigen::Vector2i n = gm->getVoxelNum();
+    grid_map::RowMatrixXi occ = grid_map::RowMatrixXi::Zero(n.x(), n.y());
+    if (fill) fill(occ);
+    const bool ok = gm->overwriteMapAndUpdateEsdf(occ);
+    if (esdf_ok) *esdf_ok = ok;
+    return gm;
+}
+
+auto cell_center(const grid_map::GridMap& gm, int x, int y) -> Eigen::Vector2d {
+    Eigen::Vector2d p = Eigen::Vector2d::Zero();
+    gm.indexToPos(Eigen::Vector2i(x, y), p);
+    return p;
+}
+
+template<typename Pred>
+auto esdf_all_match(const grid_map::GridMap& gm, Pred&& pred) -> bool {
+    for (const double v: gm.esdfData()) {
+        if (!pred(v)) return false;
+    }
+    return true;
+}
+
+auto check_wall_dist_and_normal(
+    const grid_map::GridMap& gm,
+    const Eigen::Vector2d& pt,
+    double expected_d,
+    const Eigen::Vector2d& expected_normal,
+    const char* msg
+) -> bool {
+    double d = 0.0;
+    Eigen::Vector2d g = Eigen::Vector2d::Zero();
+    return check(
+        gm.getDistanceAndGradient(pt, d, g) && std::abs(d - expected_d) < 1e-6 && (g - expected_normal).norm() < 1e-6,
+        msg
+    );
+}
+
+auto trajectory_min_esdf(const ma_spline_opt::MAsplineOutput& out, const minco_opt::GridMapESDF& esdf, double dt = 0.05)
+    -> double {
+    const double dur = ma_spline_opt::total_duration(out);
+    double min_esdf = std::numeric_limits<double>::max();
+    const int steps = std::max(1, static_cast<int>(std::ceil(dur / dt)));
+    for (int k = 0; k <= steps; ++k) {
+        const double t = std::min(dur, k * dt);
+        Eigen::Vector2d p, v, a;
+        ma_spline_opt::sample_xy(out, t, p, v, a);
+        if (esdf.isInside(p.x(), p.y())) {
+            min_esdf = std::min(min_esdf, esdf.getDistance(p.x(), p.y()));
+        }
+    }
+    return min_esdf;
+}
+
+auto trajectory_all_inside(const SplineTrajectory::PPolyND<3, 6>& tr, const grid_map::GridMap& gm, double dt = 0.05)
+    -> bool {
+    for (double t = tr.startTime(); t <= tr.endTime(); t += dt) {
+        if (!gm.isInsideMap(tr.evaluate(t, 0).head<2>())) return false;
+    }
+    return gm.isInsideMap(tr.evaluate(tr.endTime(), 0).head<2>());
+}
+
+auto sample_xy_pos_vel(const ma_spline_opt::MAsplineOutput& out, double t)
+    -> std::pair<Eigen::Vector2d, Eigen::Vector2d> {
+    Eigen::Vector2d p, v, a;
+    ma_spline_opt::sample_xy(out, t, p, v, a);
+    return {p, v};
+}
+
+template<typename PlanRes>
+auto check_plan_new(const PlanRes& res, const char* msg) -> bool {
+    return check(res.has_value() && res->is_new_trajectory && res->ma_spline_traj.success, msg);
+}
+
+template<typename PlanRes>
+auto check_plan_monitor(const PlanRes& res, const char* msg) -> bool {
+    return check(res.has_value() && !res->is_new_trajectory, msg);
+}
+
+template<typename PlanRes>
+auto check_plan_failed(const PlanRes& res, const char* msg) -> bool {
+    return check(!res.has_value() && res.error() == replan::FsmReplan::PathError::PLANNING_FAILED, msg);
+}
+
+auto make_mid360_sensor(
+    const Eigen::Vector3d& t_base_lidar = Eigen::Vector3d(0.0, 0.0, 0.194),
+    const Eigen::Vector3d& rpy_deg = Eigen::Vector3d(0.0, -20.0, 0.0)
+) -> ma_map::SensorModel {
+    ma_map::SensorModel::Config scfg;
+    scfg.t_base_lidar = t_base_lidar;
+    scfg.rpy_deg = rpy_deg;
+    return ma_map::SensorModel(scfg);
+}
+
+auto append_plane_xy(
+    std::vector<Eigen::Vector3d>& pts,
+    double x0,
+    double x1,
+    double y0,
+    double y1,
+    double z,
+    double step = 0.05
+) -> void {
+    for (double x = x0; x <= x1; x += step) {
+        for (double y = y0; y <= y1; y += step) {
+            pts.emplace_back(x, y, z);
+        }
+    }
+}
+
+auto append_box_xyz(
+    std::vector<Eigen::Vector3d>& pts,
+    double x0,
+    double x1,
+    double y0,
+    double y1,
+    double z0,
+    double z1,
+    double step_xy = 0.05,
+    double step_z = 0.05
+) -> void {
+    for (double x = x0; x <= x1; x += step_xy) {
+        for (double y = y0; y <= y1; y += step_xy) {
+            for (double z = z0; z <= z1; z += step_z) {
+                pts.emplace_back(x, y, z);
+            }
+        }
+    }
+}
+
+auto integrate_frames(
+    ma_map::OnlineTerrainMapper& mapper,
+    const std::vector<Eigen::Vector3d>& pts,
+    const ma_map::SensorPose& sp,
+    const Eigen::Quaterniond& q_base,
+    const ma_map::SensorModel& sm,
+    int n_frames,
+    bool preview = false
+) -> void {
+    for (int f = 0; f < n_frames; ++f) {
+        (void)mapper.integrateFrame(pts, sp, q_base, sm, preview);
+    }
+}
+
+auto make_ramp_grid(const grid_map::GridGeometry& geom, float deg) -> ma_map::StaticTerrainBuilder::VoxelColumnGrid {
+    auto grid = ma_map::StaticTerrainBuilder::VoxelColumnGrid::create(geom, true, false);
+    const float slope = std::tan(deg * 3.14159265f / 180.0f);
+    const int nx = geom.voxel_num.x();
+    const int ny = geom.voxel_num.y();
+    const float res = static_cast<float>(geom.resolution);
+    for (int ix = 0; ix < nx; ++ix) {
+        const float z = static_cast<float>(ix) * res * slope;
+        for (int iy = 0; iy < ny; ++iy) {
+            grid.occ_spans[static_cast<size_t>(ix * ny + iy)].push_back({z - 0.10f, z});
+        }
+    }
+    return grid;
+}
+
+auto lookup_built_cell(
+    const std::optional<ma_map::StaticTerrainBuilder::BuildResult>& built,
+    const Eigen::Vector2d& xy,
+    ma_map::CellState* state_out = nullptr,
+    float* ground_z_out = nullptr,
+    float* overhang_z_out = nullptr
+) -> bool {
+    if (!built || !built->geometry.isValid()) return false;
+    const auto idx = built->geometry.posToIndex(xy);
+    if (!built->geometry.isInside(idx)) return false;
+    const size_t addr = static_cast<size_t>(built->geometry.toAddress(idx));
+    if (state_out) *state_out = built->cells[addr];
+    if (ground_z_out) *ground_z_out = built->terrain_prior.ground_z[addr];
+    if (overhang_z_out) *overhang_z_out = built->terrain_prior.overhang_min_z[addr];
+    return true;
+}
+
+auto make_ring_cloud(int count, int ring_mod, double r_step, double z_thresh, double z_scale, int z_mod)
+    -> std::vector<Eigen::Vector3d> {
+    std::vector<Eigen::Vector3d> pts;
+    pts.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        const double az = (static_cast<double>(i % 360) * 3.14159265358979323846) / 180.0;
+        const double r = 0.6 + r_step * static_cast<double>((i / 360) % ring_mod);
+        const double z = (r > z_thresh) ? (0.1 + z_scale * static_cast<double>(i % z_mod)) : 0.0;
+        pts.emplace_back(r * std::cos(az), r * std::sin(az), z);
+    }
+    return pts;
+}
+
 auto run_sanity_checks(BenchEnv& env) -> bool {
     bool ok = true;
 
@@ -645,17 +708,8 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             const double dur = ma_spline_opt::total_duration(out);
             ok &= check(dur > 0.0, "TrajOptimize positive duration");
             if (ok) {
-                double min_esdf = std::numeric_limits<double>::max();
-                const int steps = std::max(1, static_cast<int>(std::ceil(dur / 0.05)));
-                for (int k = 0; k <= steps; ++k) {
-                    const double t = std::min(dur, k * 0.05);
-                    Eigen::Vector2d p, v, a;
-                    ma_spline_opt::sample_xy(out, t, p, v, a);
-                    if (env.esdf->isInside(p.x(), p.y())) {
-                        min_esdf = std::min(min_esdf, env.esdf->getDistance(p.x(), p.y()));
-                    }
-                }
-                ok &= check(min_esdf >= -1e-3, "TrajOptimize collision-free (min_esdf >= 0)");
+                ok &=
+                    check(trajectory_min_esdf(out, *env.esdf) >= -1e-3, "TrajOptimize collision-free (min_esdf >= 0)");
             }
             if (!ok) break;
         }
@@ -665,47 +719,28 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
     {
         replan::FsmReplan fsm(env.planner_cfg);
 
-        const auto null_init = fsm.plan(env.fsm_goal_a, env.fsm_start, nullptr);
-        ok &= check(
-            !null_init.has_value() && null_init.error() == replan::FsmReplan::PathError::PLANNING_FAILED,
+        ok &= check_plan_failed(
+            fsm.plan(env.fsm_goal_a, env.fsm_start, nullptr),
             "FsmReplan returns PLANNING_FAILED on null snapshot"
         );
-
-        const auto first = fsm.plan(env.fsm_goal_a, env.fsm_start, env.gm_a);
-        ok &= check(
-            first.has_value() && first->is_new_trajectory && first->ma_spline_traj.success,
+        ok &= check_plan_new(
+            fsm.plan(env.fsm_goal_a, env.fsm_start, env.gm_a),
             "FsmReplan initial plan produces new trajectory"
         );
-
-        const auto monitor = fsm.plan(env.fsm_goal_a, env.fsm_start, env.gm_a);
-        ok &= check(
-            monitor.has_value() && !monitor->is_new_trajectory,
+        ok &= check_plan_monitor(
+            fsm.plan(env.fsm_goal_a, env.fsm_start, env.gm_a),
             "FsmReplan steady state hits monitoring fast path"
         );
-
-        const auto null_after = fsm.plan(env.fsm_goal_a, env.fsm_start, nullptr);
-        ok &= check(
-            !null_after.has_value() && null_after.error() == replan::FsmReplan::PathError::PLANNING_FAILED,
+        ok &= check_plan_failed(
+            fsm.plan(env.fsm_goal_a, env.fsm_start, nullptr),
             "FsmReplan rejects null snapshot after valid plan"
         );
-
-        const auto still_monitor = fsm.plan(env.fsm_goal_a, env.fsm_start, env.gm_a);
-        ok &= check(
-            still_monitor.has_value() && !still_monitor->is_new_trajectory,
+        ok &= check_plan_monitor(
+            fsm.plan(env.fsm_goal_a, env.fsm_start, env.gm_a),
             "FsmReplan preserves committed trajectory after null failure"
         );
-
-        const auto replan_b = fsm.plan(env.fsm_goal_b, env.fsm_start, env.gm_a);
-        ok &= check(
-            replan_b.has_value() && replan_b->is_new_trajectory && replan_b->ma_spline_traj.success,
-            "FsmReplan replans on goal_b"
-        );
-
-        const auto replan_a = fsm.plan(env.fsm_goal_a, env.fsm_start, env.gm_a);
-        ok &= check(
-            replan_a.has_value() && replan_a->is_new_trajectory && replan_a->ma_spline_traj.success,
-            "FsmReplan replans back on goal_a"
-        );
+        ok &= check_plan_new(fsm.plan(env.fsm_goal_b, env.fsm_start, env.gm_a), "FsmReplan replans on goal_b");
+        ok &= check_plan_new(fsm.plan(env.fsm_goal_a, env.fsm_start, env.gm_a), "FsmReplan replans back on goal_a");
     }
 
     // 6. Controller: 线性 MPC 求解成功且控制量有限、在限幅内
@@ -757,44 +792,56 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
         ok &= check(vwall.esdf_revision() != rev_free, "GridMap setOutOfBoundsPolicy bumps esdf_revision");
 
         // 图内四边界虚拟墙距离与向内单位法向
-        double d_edge = 0.0;
-        Eigen::Vector2d g_edge = Eigen::Vector2d::Zero();
-        ok &= check(
-            vwall.getDistanceAndGradient(Eigen::Vector2d(-1.85, 0.0), d_edge, g_edge) && std::abs(d_edge - 0.15) < 1e-6
-                && (g_edge - Eigen::Vector2d(1.0, 0.0)).norm() < 1e-6,
+        ok &= check_wall_dist_and_normal(
+            vwall,
+            Eigen::Vector2d(-1.85, 0.0),
+            0.15,
+            Eigen::Vector2d(1.0, 0.0),
             "GridMap OCCUPIED left virtual wall distance & normal"
         );
-        ok &= check(
-            vwall.getDistanceAndGradient(Eigen::Vector2d(1.85, 0.0), d_edge, g_edge) && std::abs(d_edge - 0.15) < 1e-6
-                && (g_edge - Eigen::Vector2d(-1.0, 0.0)).norm() < 1e-6,
+        ok &= check_wall_dist_and_normal(
+            vwall,
+            Eigen::Vector2d(1.85, 0.0),
+            0.15,
+            Eigen::Vector2d(-1.0, 0.0),
             "GridMap OCCUPIED right virtual wall distance & normal"
         );
-        ok &= check(
-            vwall.getDistanceAndGradient(Eigen::Vector2d(0.0, -1.85), d_edge, g_edge) && std::abs(d_edge - 0.15) < 1e-6
-                && (g_edge - Eigen::Vector2d(0.0, 1.0)).norm() < 1e-6,
+        ok &= check_wall_dist_and_normal(
+            vwall,
+            Eigen::Vector2d(0.0, -1.85),
+            0.15,
+            Eigen::Vector2d(0.0, 1.0),
             "GridMap OCCUPIED bottom virtual wall distance & normal"
         );
-        ok &= check(
-            vwall.getDistanceAndGradient(Eigen::Vector2d(0.0, 1.85), d_edge, g_edge) && std::abs(d_edge - 0.15) < 1e-6
-                && (g_edge - Eigen::Vector2d(0.0, -1.0)).norm() < 1e-6,
+        ok &= check_wall_dist_and_normal(
+            vwall,
+            Eigen::Vector2d(0.0, 1.85),
+            0.15,
+            Eigen::Vector2d(0.0, -1.0),
             "GridMap OCCUPIED top virtual wall distance & normal"
         );
 
         // 图外（边外、角外、精确上边界）负距离与向内单位法向
         ok &= check(vwall.isCollision(Eigen::Vector2d(2.3, 0.0), 0.3), "GridMap OCCUPIED OOB collision");
-        ok &= check(
-            vwall.getDistanceAndGradient(Eigen::Vector2d(2.3, 0.0), d_edge, g_edge) && std::abs(d_edge - (-0.3)) < 1e-6
-                && (g_edge - Eigen::Vector2d(-1.0, 0.0)).norm() < 1e-6,
+        ok &= check_wall_dist_and_normal(
+            vwall,
+            Eigen::Vector2d(2.3, 0.0),
+            -0.3,
+            Eigen::Vector2d(-1.0, 0.0),
             "GridMap OCCUPIED edge OOB negative distance & inward normal"
         );
-        ok &= check(
-            vwall.getDistanceAndGradient(Eigen::Vector2d(2.3, 2.4), d_edge, g_edge) && std::abs(d_edge - (-0.5)) < 1e-6
-                && (g_edge - Eigen::Vector2d(-0.6, -0.8)).norm() < 1e-6,
+        ok &= check_wall_dist_and_normal(
+            vwall,
+            Eigen::Vector2d(2.3, 2.4),
+            -0.5,
+            Eigen::Vector2d(-0.6, -0.8),
             "GridMap OCCUPIED corner OOB negative distance & inward normal"
         );
-        ok &= check(
-            vwall.getDistanceAndGradient(Eigen::Vector2d(2.0, 0.0), d_edge, g_edge) && std::abs(d_edge) < 1e-6
-                && (g_edge - Eigen::Vector2d(-1.0, 0.0)).norm() < 1e-6,
+        ok &= check_wall_dist_and_normal(
+            vwall,
+            Eigen::Vector2d(2.0, 0.0),
+            0.0,
+            Eigen::Vector2d(-1.0, 0.0),
             "GridMap OCCUPIED exact max_boundary distance=0 & inward normal"
         );
 
@@ -1061,16 +1108,18 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
         }
 
         // 7d. 导航模式越界闭环：A*/JPS/PostProc/GridMapESDF/FsmReplan（OOB 目标拒收保旧轨 + 起点轻微越界向内恢复）
-        auto nav_gm = std::make_shared<grid_map::GridMap>();
-        nav_gm->init(3.0, 3.0, 3.0, 3.0, 0.05, grid_map::OutOfBoundsPolicy::OCCUPIED);
-        grid_map::RowMatrixXi nav_occ = grid_map::RowMatrixXi::Zero(120, 120);
-        // 在中心放一块障碍，四周保留开阔走廊
-        for (int x = 55; x <= 64; ++x) {
-            for (int y = 55; y <= 64; ++y) {
-                nav_occ(x, y) = 1;
-            }
-        }
-        ok &= check(nav_gm->overwriteMapAndUpdateEsdf(nav_occ), "Nav test GridMap ESDF init");
+        bool nav_esdf_ok = false;
+        auto nav_gm = make_grid_map_ptr(
+            3.0,
+            3.0,
+            3.0,
+            3.0,
+            0.05,
+            grid_map::OutOfBoundsPolicy::OCCUPIED,
+            [](grid_map::RowMatrixXi& occ) { fill_occ_rect(occ, 55, 64, 55, 64); },
+            &nav_esdf_ok
+        );
+        ok &= check(nav_esdf_ok, "Nav test GridMap ESDF init");
 
         path_planning::JPS nav_jps;
         nav_jps.set_safe_threshold(0.35);
@@ -1094,47 +1143,28 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
         const utils::RobotState nav_start_far_oob = make_robot_state(Eigen::Vector2d(-3.8, 0.0));
         const utils::RobotState nav_start_near_oob = make_robot_state(Eigen::Vector2d(-3.12, -1.5));
 
-        const auto nav_init = nav_fsm.plan(nav_goal_in, nav_start, nav_gm);
-        ok &= check(
-            nav_init.has_value() && nav_init->is_new_trajectory && nav_init->ma_spline_traj.success,
+        ok &= check_plan_new(
+            nav_fsm.plan(nav_goal_in, nav_start, nav_gm),
             "FsmReplan nav mode initial interior plan succeeds"
         );
-
-        const auto nav_rej_goal = nav_fsm.plan(nav_goal_oob, nav_start, nav_gm);
-        ok &= check(
-            !nav_rej_goal.has_value() && nav_rej_goal.error() == replan::FsmReplan::PathError::PLANNING_FAILED,
-            "FsmReplan nav mode rejects OOB goal"
-        );
-        const auto nav_keep_mon = nav_fsm.plan(nav_goal_in, nav_start, nav_gm);
-        ok &= check(
-            nav_keep_mon.has_value() && !nav_keep_mon->is_new_trajectory,
+        ok &= check_plan_failed(nav_fsm.plan(nav_goal_oob, nav_start, nav_gm), "FsmReplan nav mode rejects OOB goal");
+        ok &= check_plan_monitor(
+            nav_fsm.plan(nav_goal_in, nav_start, nav_gm),
             "FsmReplan nav mode preserves committed trajectory after OOB goal rejection"
         );
-
-        const auto nav_rej_start = nav_fsm.plan(nav_goal_in, nav_start_far_oob, nav_gm);
-        ok &= check(
-            !nav_rej_start.has_value() && nav_rej_start.error() == replan::FsmReplan::PathError::PLANNING_FAILED,
+        ok &= check_plan_failed(
+            nav_fsm.plan(nav_goal_in, nav_start_far_oob, nav_gm),
             "FsmReplan nav mode rejects start beyond start_oob_recover_dist"
         );
 
         replan::FsmReplan recover_fsm(env.planner_cfg);
         const auto nav_rec = recover_fsm.plan(nav_goal_in, nav_start_near_oob, nav_gm);
-        ok &= check(
-            nav_rec.has_value() && nav_rec->is_new_trajectory && nav_rec->ma_spline_traj.success,
-            "FsmReplan nav mode recovers slightly OOB start within start_oob_recover_dist"
-        );
+        ok &= check_plan_new(nav_rec, "FsmReplan nav mode recovers slightly OOB start within start_oob_recover_dist");
         if (nav_rec.has_value() && nav_rec->ma_spline_traj.trajectory.isValid()) {
-            const auto& tr = nav_rec->ma_spline_traj.trajectory;
-            bool all_inside = true;
-            for (double t = tr.startTime(); t <= tr.endTime(); t += 0.05) {
-                const Eigen::Vector2d pt = tr.evaluate(t, 0).head<2>();
-                if (!nav_gm->isInsideMap(pt)) {
-                    all_inside = false;
-                    break;
-                }
-            }
-            all_inside &= nav_gm->isInsideMap(tr.evaluate(tr.endTime(), 0).head<2>());
-            ok &= check(all_inside, "FsmReplan nav recovered trajectory stays strictly inside map");
+            ok &= check(
+                trajectory_all_inside(nav_rec->ma_spline_traj.trajectory, *nav_gm),
+                "FsmReplan nav recovered trajectory stays strictly inside map"
+            );
         }
     }
 
@@ -1262,28 +1292,11 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 grid_map::GridGeometry::fromOriginAndSize(Eigen::Vector2d(0.0, 0.0), Eigen::Vector2i(40, 20), 0.05);
             ma_map::StaticTerrainBuilder builder;
 
-            // 20° 缓坡（应全 FREE）
-            auto ramp20 = ma_map::StaticTerrainBuilder::VoxelColumnGrid::create(t_geom, true, false);
-            const float tan20 = std::tan(20.0f * 3.14159265f / 180.0f);
-            for (int ix = 0; ix < 40; ++ix) {
-                const float z = static_cast<float>(ix) * 0.05f * tan20;
-                for (int iy = 0; iy < 20; ++iy) {
-                    ramp20.occ_spans[static_cast<size_t>(ix * 20 + iy)].push_back({z - 0.10f, z});
-                }
-            }
-            const auto r20 = builder.build(ramp20);
+            // 20° 缓坡（应全 FREE）与 40° 陡坡（内部应判 OCCUPIED）
+            const auto r20 = builder.build(make_ramp_grid(t_geom, 20.0f));
             ok &= check(r20.occupied_count == 0 && r20.free_count == 800, "StaticTerrainBuilder 20deg ramp all FREE");
 
-            // 40° 陡坡（内部应判 OCCUPIED）
-            auto ramp40 = ma_map::StaticTerrainBuilder::VoxelColumnGrid::create(t_geom, true, false);
-            const float tan40 = std::tan(40.0f * 3.14159265f / 180.0f);
-            for (int ix = 0; ix < 40; ++ix) {
-                const float z = static_cast<float>(ix) * 0.05f * tan40;
-                for (int iy = 0; iy < 20; ++iy) {
-                    ramp40.occ_spans[static_cast<size_t>(ix * 20 + iy)].push_back({z - 0.10f, z});
-                }
-            }
-            const auto r40 = builder.build(ramp40);
+            const auto r40 = builder.build(make_ramp_grid(t_geom, 40.0f));
             ok &= check(
                 r40.cells[static_cast<size_t>(20 * 20 + 10)] == ma_map::CellState::OCCUPIED,
                 "StaticTerrainBuilder 40deg steep slope OCCUPIED"
@@ -1517,10 +1530,7 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
 
         // 8d. OnlineTerrainMapper: 零先验建图 + 信任半径截断远距噪点 + 3D 射线清除动态过客 + 坐标严格对齐
         {
-            ma_map::SensorModel::Config scfg;
-            scfg.t_base_lidar = Eigen::Vector3d(0.0, 0.0, 0.194);
-            scfg.rpy_deg = Eigen::Vector3d(0.0, -20.0, 0.0);
-            ma_map::SensorModel sm(scfg);
+            const ma_map::SensorModel sm = make_mid360_sensor();
 
             ma_map::OnlineTerrainMapper::Config mcfg;
             mcfg.resolution = 0.05;
@@ -1535,24 +1545,9 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
 
             auto makeFrame = [](bool with_dynamic) {
                 std::vector<Eigen::Vector3d> pts;
-                // 地面 [0.5, 3.2] x [-1.2, 1.2], z = 0
-                for (double x = 0.525; x <= 3.175; x += 0.05) {
-                    for (double y = -1.175; y <= 1.175; y += 0.05) {
-                        pts.emplace_back(x, y, 0.0);
-                    }
-                }
-                // 静态墙体 x = 3.025, y in [-1.0, 1.0], z in [0.02, 0.72]
-                for (double y = -0.975; y <= 0.975; y += 0.05) {
-                    for (double z = 0.025; z <= 0.725; z += 0.05) {
-                        pts.emplace_back(3.025, y, z);
-                    }
-                }
-                // 动态过客在 (1.525, 0.025, 0.25..0.55)
-                if (with_dynamic) {
-                    for (double z = 0.225; z <= 0.525; z += 0.05) {
-                        pts.emplace_back(1.525, 0.025, z);
-                    }
-                }
+                append_plane_xy(pts, 0.525, 3.175, -1.175, 1.175, 0.0);
+                append_box_xyz(pts, 3.025, 3.025, -0.975, 0.975, 0.025, 0.725);
+                if (with_dynamic) append_box_xyz(pts, 1.525, 1.525, 0.025, 0.025, 0.225, 0.525);
                 // 远距噪点在 (6.525, 0.025, 0.30)（超过 trust_range=4.0m，必须被拒收）
                 for (int k = 0; k < 5; ++k) {
                     pts.emplace_back(6.525, 0.025, 0.25 + 0.05 * k);
@@ -1560,31 +1555,22 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 return pts;
             };
 
-            const auto pts_dyn = makeFrame(true);
-            const auto pts_clean = makeFrame(false);
-            for (int f = 0; f < 2; ++f) {
-                (void)mapper.integrateFrame(pts_dyn, sp, q_base, sm, false);
-            }
-            for (int f = 0; f < 6; ++f) {
-                (void)mapper.integrateFrame(pts_clean, sp, q_base, sm, false);
-            }
+            integrate_frames(mapper, makeFrame(true), sp, q_base, sm, 2);
+            integrate_frames(mapper, makeFrame(false), sp, q_base, sm, 6);
 
             const auto built = mapper.buildGlobalStaticMap();
             ok &= check(built.has_value() && built->geometry.isValid(), "OnlineTerrainMapper builds global static map");
             if (built) {
-                const auto wall_idx = built->geometry.posToIndex(Eigen::Vector2d(3.025, 0.025));
-                const auto dyn_idx = built->geometry.posToIndex(Eigen::Vector2d(1.525, 0.025));
-                const auto flr_idx = built->geometry.posToIndex(Eigen::Vector2d(1.025, 0.525));
+                ma_map::CellState wall_st {}, dyn_st {}, flr_st {};
+                float flr_gz = 0.0f;
                 ok &= check(
-                    built->geometry.isInside(wall_idx)
-                        && built->cells[static_cast<size_t>(built->geometry.toAddress(wall_idx))]
-                            == ma_map::CellState::OCCUPIED,
+                    lookup_built_cell(built, Eigen::Vector2d(3.025, 0.025), &wall_st)
+                        && wall_st == ma_map::CellState::OCCUPIED,
                     "OnlineTerrainMapper preserves static wall at exact world coordinate"
                 );
                 ok &= check(
-                    built->geometry.isInside(dyn_idx)
-                        && built->cells[static_cast<size_t>(built->geometry.toAddress(dyn_idx))]
-                            == ma_map::CellState::FREE,
+                    lookup_built_cell(built, Eigen::Vector2d(1.525, 0.025), &dyn_st)
+                        && dyn_st == ma_map::CellState::FREE,
                     "OnlineTerrainMapper clears transient dynamic obstacle via 3D ray clearing"
                 );
                 ok &= check(
@@ -1592,12 +1578,8 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                     "OnlineTerrainMapper rejects distant noise beyond trust_range"
                 );
                 ok &= check(
-                    built->geometry.isInside(flr_idx)
-                        && built->cells[static_cast<size_t>(built->geometry.toAddress(flr_idx))]
-                            == ma_map::CellState::FREE
-                        && std::abs(
-                               built->terrain_prior.ground_z[static_cast<size_t>(built->geometry.toAddress(flr_idx))]
-                           ) < 0.03f,
+                    lookup_built_cell(built, Eigen::Vector2d(1.025, 0.525), &flr_st, &flr_gz)
+                        && flr_st == ma_map::CellState::FREE && std::abs(flr_gz) < 0.03f,
                     "OnlineTerrainMapper recovers accurate ground_z"
                 );
             }
@@ -1609,78 +1591,39 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 ma_map::OnlineTerrainMapper graze_mapper(mcfg2);
 
                 std::vector<Eigen::Vector3d> graze_only;
-                for (double y = -0.475; y <= 0.475; y += 0.05) {
-                    // origin.z=0.194 -> target.z=0.150（落差 0.044 < 0.05），浅向下掠射经过 x=1.525, z=0.172
-                    graze_only.emplace_back(3.025, y, 0.15);
-                }
+                // origin.z=0.194 -> target.z=0.150（落差 0.044 < 0.05），浅向下掠射经过 x=1.525, z=0.172
+                append_plane_xy(graze_only, 3.025, 3.025, -0.475, 0.475, 0.15);
                 std::vector<Eigen::Vector3d> graze_with_plat = graze_only;
-                for (double x = 1.025; x <= 2.175; x += 0.05) {
-                    for (double y = -0.475; y <= 0.475; y += 0.05) {
-                        graze_with_plat.emplace_back(x, y, 0.17);
-                    }
-                }
-                for (int f = 0; f < 6; ++f) {
-                    (void)graze_mapper.integrateFrame(graze_only, sp, q_base, sm, false);
-                }
-                for (int f = 0; f < 3; ++f) {
-                    (void)graze_mapper.integrateFrame(graze_with_plat, sp, q_base, sm, false);
-                }
+                append_plane_xy(graze_with_plat, 1.025, 2.175, -0.475, 0.475, 0.17);
+                integrate_frames(graze_mapper, graze_only, sp, q_base, sm, 6);
+                integrate_frames(graze_mapper, graze_with_plat, sp, q_base, sm, 3);
                 const auto g_built = graze_mapper.buildGlobalStaticMap();
-                bool graze_ok = false;
-                if (g_built && g_built->geometry.isValid()) {
-                    const auto pi = g_built->geometry.posToIndex(Eigen::Vector2d(1.525, 0.025));
-                    if (g_built->geometry.isInside(pi)) {
-                        const size_t pa = static_cast<size_t>(g_built->geometry.toAddress(pi));
-                        graze_ok = (g_built->cells[pa] == ma_map::CellState::FREE)
-                            && std::abs(g_built->terrain_prior.ground_z[pa] - 0.17f) < 0.03f;
-                    }
-                }
-                ok &= check(graze_ok, "OnlineTerrainMapper preserves platform top under shallow downward grazing rays");
+                ma_map::CellState g_st {};
+                float g_gz = 0.0f;
+                ok &= check(
+                    lookup_built_cell(g_built, Eigen::Vector2d(1.525, 0.025), &g_st, &g_gz)
+                        && g_st == ma_map::CellState::FREE && std::abs(g_gz - 0.17f) < 0.03f,
+                    "OnlineTerrainMapper preserves platform top under shallow downward grazing rays"
+                );
 
                 ma_map::OnlineTerrainMapper overhang_mapper(mcfg2);
                 std::vector<Eigen::Vector3d> ov_pts;
                 // 前后地面 z=0，中间 x in [1.60, 2.40) 无地面（对应整个 chunk cx=2, cz=0 零命中）
-                for (double x = 0.525; x <= 1.525; x += 0.05) {
-                    for (double y = -0.675; y <= 0.675; y += 0.05) {
-                        ov_pts.emplace_back(x, y, 0.0);
-                    }
-                }
-                for (double x = 2.425; x <= 3.175; x += 0.05) {
-                    for (double y = -0.675; y <= 0.675; y += 0.05) {
-                        ov_pts.emplace_back(x, y, 0.0);
-                    }
-                }
+                append_plane_xy(ov_pts, 0.525, 1.525, -0.675, 0.675, 0.0);
+                append_plane_xy(ov_pts, 2.425, 3.175, -0.675, 0.675, 0.0);
                 // 无地面厚顶棚位于 cz=1 (z in [0.85, 1.00], 厚度 0.15 > 0.11)，下方 cz=0 仅靠扫空射线按需分配
-                for (double x = 1.625; x <= 2.375; x += 0.05) {
-                    for (double y = -0.575; y <= 0.575; y += 0.05) {
-                        for (double z = 0.85; z <= 1.001; z += 0.05) {
-                            ov_pts.emplace_back(x, y, z);
-                        }
-                    }
-                }
+                append_box_xyz(ov_pts, 1.625, 2.375, -0.575, 0.575, 0.85, 1.001);
                 // 远端背景墙：让穿洞射线穿过 chunk (cx=2, cz=0) 并记录净空
-                for (double y = -0.675; y <= 0.675; y += 0.05) {
-                    for (double z = 0.025; z <= 0.675; z += 0.05) {
-                        ov_pts.emplace_back(3.025, y, z);
-                    }
-                }
-                for (int f = 0; f < 4; ++f) {
-                    (void)overhang_mapper.integrateFrame(ov_pts, sp, q_base, sm, false);
-                }
+                append_box_xyz(ov_pts, 3.025, 3.025, -0.675, 0.675, 0.025, 0.675);
+                integrate_frames(overhang_mapper, ov_pts, sp, q_base, sm, 4);
                 const auto ov_built = overhang_mapper.buildGlobalStaticMap();
-                bool ov_ok = false;
-                if (ov_built && ov_built->geometry.isValid()) {
-                    const auto oi = ov_built->geometry.posToIndex(Eigen::Vector2d(2.025, 0.025));
-                    if (ov_built->geometry.isInside(oi)) {
-                        const size_t oa = static_cast<size_t>(ov_built->geometry.toAddress(oi));
-                        ov_ok = (ov_built->cells[oa] == ma_map::CellState::FREE)
-                            && std::abs(ov_built->terrain_prior.ground_z[oa]) < 0.03f
-                            && std::isfinite(ov_built->terrain_prior.overhang_min_z[oa])
-                            && ov_built->terrain_prior.overhang_min_z[oa] >= 0.80f;
-                    }
-                }
+                ma_map::CellState ov_st {};
+                float ov_gz = 0.0f;
+                float ov_oz = 0.0f;
                 ok &= check(
-                    ov_ok,
+                    lookup_built_cell(ov_built, Eigen::Vector2d(2.025, 0.025), &ov_st, &ov_gz, &ov_oz)
+                        && ov_st == ma_map::CellState::FREE && std::abs(ov_gz) < 0.03f && std::isfinite(ov_oz)
+                        && ov_oz >= 0.80f,
                     "OnlineTerrainMapper allocates lower clear chunk and filters groundless cross-chunk thick overhang"
                 );
             }
@@ -1729,27 +1672,20 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 // 发射穿过 (1.525, 0.025, 0.205..0.405) 命中 x=4.0 远墙的射线 6 帧，验证 2D 旧障碍被同步清除
                 const ma_map::SensorPose sp_far = sm.computePose(Eigen::Vector3d(-1.5, 0.0, 0.0), q_base);
                 std::vector<Eigen::Vector3d> far_clear_pts;
-                for (double z = 0.20; z <= 0.62; z += 0.02) {
-                    far_clear_pts.emplace_back(4.0, 0.025, z);
-                }
+                append_box_xyz(far_clear_pts, 4.0, 4.0, 0.025, 0.025, 0.20, 0.62, 0.05, 0.02);
                 for (int f = 0; f < 6; ++f) {
-                    const auto fr = r12_mapper.integrateFrame(far_clear_pts, sp_far, q_base, sm, true);
-                    if (fr.has_value()) {
+                    if (const auto fr = r12_mapper.integrateFrame(far_clear_pts, sp_far, q_base, sm, true);
+                        fr.has_value())
+                    {
                         sync_lm.updateFromPerception(*fr);
                     }
                 }
                 auto snap_after = sync_lm.getSnapshot();
                 snap_after->posToIndex(Eigen::Vector2d(1.525, 0.025), id_dyn_sync);
-                const auto r12_global = r12_mapper.buildGlobalStaticMap();
-                bool global_cleared = false;
-                if (r12_global && r12_global->geometry.isValid()) {
-                    const auto gi = r12_global->geometry.posToIndex(Eigen::Vector2d(1.525, 0.025));
-                    if (r12_global->geometry.isInside(gi)) {
-                        global_cleared =
-                            (r12_global->cells[static_cast<size_t>(r12_global->geometry.toAddress(gi))]
-                             == ma_map::CellState::FREE);
-                    }
-                }
+                ma_map::CellState r12_st {};
+                const bool global_cleared =
+                    lookup_built_cell(r12_mapper.buildGlobalStaticMap(), Eigen::Vector2d(1.525, 0.025), &r12_st)
+                    && r12_st == ma_map::CellState::FREE;
                 ok &= check(
                     dyn_written_2d,
                     "OnlineTerrainMapper local preview writes blocking obstacle to 2D LayeredMap"
@@ -1763,91 +1699,59 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 // 步骤 3：R2b 验证单个向下漂移离群点 (0.050m) 不会永久锁死高处体素 z_min_mm，经后续 0.085m 命中可恢复
                 ma_map::OnlineTerrainMapper q_mapper(mcfg);
                 std::vector<Eigen::Vector3d> base_floor;
-                for (double x = 0.525; x <= 2.525; x += 0.05) {
-                    for (double y = -0.525; y <= 0.525; y += 0.05) {
-                        base_floor.emplace_back(x, y, -0.15);
-                    }
-                }
+                append_plane_xy(base_floor, 0.525, 2.525, -0.525, 0.525, -0.15);
                 // 第 1 帧在悬空杆处落入 1 个 0.052m 向下离群点（相对 z=-0.15 仅 0.202m < 0.225m）
                 auto f_outlier = base_floor;
                 f_outlier.emplace_back(1.525, 0.025, 0.052);
-                (void)q_mapper.integrateFrame(f_outlier, sp0, q_base, sm, false);
+                integrate_frames(q_mapper, f_outlier, sp0, q_base, sm, 1);
                 // 随后 40 帧在 0.088m（相对 z=-0.15 净空 0.238m >= 0.225m）稳定命中
                 auto f_bar = base_floor;
                 f_bar.emplace_back(1.525, 0.025, 0.088);
-                for (int f = 0; f < 40; ++f) {
-                    (void)q_mapper.integrateFrame(f_bar, sp0, q_base, sm, false);
-                }
-                const auto q_built = q_mapper.buildGlobalStaticMap();
-                bool q_ok = false;
-                if (q_built && q_built->geometry.isValid()) {
-                    const auto qi = q_built->geometry.posToIndex(Eigen::Vector2d(1.525, 0.025));
-                    if (q_built->geometry.isInside(qi)) {
-                        const size_t qa = static_cast<size_t>(q_built->geometry.toAddress(qi));
-                        q_ok = (q_built->cells[qa] == ma_map::CellState::FREE)
-                            && std::isfinite(q_built->terrain_prior.overhang_min_z[qa])
-                            && q_built->terrain_prior.overhang_min_z[qa] >= 0.080f;
-                    }
-                }
+                integrate_frames(q_mapper, f_bar, sp0, q_base, sm, 40);
+                ma_map::CellState q_st {};
+                float q_oz = 0.0f;
                 ok &= check(
-                    q_ok,
+                    lookup_built_cell(
+                        q_mapper.buildGlobalStaticMap(),
+                        Eigen::Vector2d(1.525, 0.025),
+                        &q_st,
+                        nullptr,
+                        &q_oz
+                    ) && q_st == ma_map::CellState::FREE
+                        && std::isfinite(q_oz) && q_oz >= 0.080f,
                     "OnlineTerrainMapper z_min_mm asymmetric quantile recovers from single downward outlier"
                 );
 
                 // 步骤 4：R2a 墙沿单格虚影过滤（hits=4, clears=5 仍在 static_clear_ratio=2.0 内，紧邻稠密竖墙时应滤除，真墙保留）
                 ma_map::OnlineTerrainMapper wb_mapper(mcfg);
                 std::vector<Eigen::Vector3d> wb_base;
-                for (double x = 0.525; x <= 2.975; x += 0.05) {
-                    for (double y = -0.325; y <= 0.325; y += 0.05) {
-                        wb_base.emplace_back(x, y, 0.0);
-                    }
-                }
+                append_plane_xy(wb_base, 0.525, 2.975, -0.325, 0.325, 0.0);
                 // 沿 y=0.225 的稠密竖墙（x in [1.025, 2.525], z in [0.025, 0.525]）
-                for (double x = 1.025; x <= 2.525; x += 0.05) {
-                    for (double z = 0.025; z <= 0.525; z += 0.05) {
-                        wb_base.emplace_back(x, 0.225, z);
-                    }
-                }
+                append_box_xyz(wb_base, 1.025, 2.525, 0.225, 0.225, 0.025, 0.525);
                 // 先在紧邻墙面 1 格处 (1.525, 0.175, 0.225) 写入 4 帧墙沿虚影
                 const ma_map::SensorPose sp_wb = sm.computePose(Eigen::Vector3d(0.0, 0.175, 0.0), q_base);
                 auto wb_with_ghost = wb_base;
                 wb_with_ghost.emplace_back(1.525, 0.175, 0.225);
-                for (int f = 0; f < 4; ++f) {
-                    (void)wb_mapper.integrateFrame(wb_with_ghost, sp_wb, q_base, sm, false);
-                }
+                integrate_frames(wb_mapper, wb_with_ghost, sp_wb, q_base, sm, 4);
                 // 再由穿过 (1.525, 0.175, 0.225) 命中远端 x=3.050 的射线穿透 5 帧，同时继续累积真墙至 12 帧
                 auto wb_with_ray = wb_base;
                 wb_with_ray.emplace_back(3.050, 0.175, 0.256);
-                for (int f = 0; f < 5; ++f) {
-                    (void)wb_mapper.integrateFrame(wb_with_ray, sp_wb, q_base, sm, false);
-                }
-                for (int f = 0; f < 3; ++f) {
-                    (void)wb_mapper.integrateFrame(wb_base, sp_wb, q_base, sm, false);
-                }
+                integrate_frames(wb_mapper, wb_with_ray, sp_wb, q_base, sm, 5);
+                integrate_frames(wb_mapper, wb_base, sp_wb, q_base, sm, 3);
                 const auto wb_built = wb_mapper.buildGlobalStaticMap();
-                bool wb_ok = false;
-                if (wb_built && wb_built->geometry.isValid()) {
-                    const auto gi = wb_built->geometry.posToIndex(Eigen::Vector2d(1.525, 0.175));
-                    const auto wi = wb_built->geometry.posToIndex(Eigen::Vector2d(1.525, 0.225));
-                    if (wb_built->geometry.isInside(gi) && wb_built->geometry.isInside(wi)) {
-                        const auto gst = wb_built->cells[static_cast<size_t>(wb_built->geometry.toAddress(gi))];
-                        const auto wst = wb_built->cells[static_cast<size_t>(wb_built->geometry.toAddress(wi))];
-                        wb_ok = (gst == ma_map::CellState::FREE) && (wst == ma_map::CellState::OCCUPIED);
-                    }
-                }
-                ok &= check(wb_ok, "OnlineTerrainMapper filters wall-bleed fringe voxel while preserving dense wall");
+                ma_map::CellState gst {}, wst {};
+                ok &= check(
+                    lookup_built_cell(wb_built, Eigen::Vector2d(1.525, 0.175), &gst)
+                        && lookup_built_cell(wb_built, Eigen::Vector2d(1.525, 0.225), &wst)
+                        && gst == ma_map::CellState::FREE && wst == ma_map::CellState::OCCUPIED,
+                    "OnlineTerrainMapper filters wall-bleed fringe voxel while preserving dense wall"
+                );
 
                 // 步骤 5：选项 A 稳态跳过预览 + 显式 preview_cloud/新障碍立即恢复 + 多层乱序 Z 列（含 >64 格跨度）正确性
                 ma_map::OnlineTerrainMapper opt_mapper(mcfg);
                 std::vector<Eigen::Vector3d> steady_pts;
-                for (double x = 0.525; x <= 2.025; x += 0.05) {
-                    for (double y = -0.525; y <= 0.525; y += 0.05) {
-                        steady_pts.emplace_back(x, y, 0.0);
-                    }
-                }
-                for (double z = 0.05; z <= 0.30; z += 0.05) {
-                    steady_pts.emplace_back(1.825, 0.025, z);
-                }
+                append_plane_xy(steady_pts, 0.525, 2.025, -0.525, 0.525, 0.0);
+                append_box_xyz(steady_pts, 1.825, 1.825, 0.025, 0.025, 0.05, 0.30);
                 const auto f1 = opt_mapper.integrateFrame(steady_pts, sp0, q_base, sm, true);
                 const auto f2 = opt_mapper.integrateFrame(steady_pts, sp0, q_base, sm, true);
                 const auto f3 = opt_mapper.integrateFrame(steady_pts, sp0, q_base, sm, true);
@@ -2181,17 +2085,14 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
         {
             const auto g_geom =
                 grid_map::GridGeometry::fromOriginAndSize(Eigen::Vector2d(0.0, 0.0), Eigen::Vector2i(21, 21), 0.1);
-            grid_map::GridMap surf;
-            surf.init(g_geom, grid_map::OutOfBoundsPolicy::FREE);
             grid_map::RowMatrixXi occ = grid_map::RowMatrixXi::Zero(21, 21);
             occ(10, 10) = 1;
-            ok &=
-                check(surf.overwriteMapAndUpdateEsdf(occ), "GridMap single-obstacle ESDF for collision boundary test");
+            bool surf_ok = false;
+            const auto surf = make_grid_map(g_geom, grid_map::OutOfBoundsPolicy::FREE, occ, &surf_ok);
+            ok &= check(surf_ok, "GridMap single-obstacle ESDF for collision boundary test");
 
-            Eigen::Vector2d p_occ;
-            Eigen::Vector2d p_free;
-            surf.indexToPos(Eigen::Vector2i(10, 10), p_occ);
-            surf.indexToPos(Eigen::Vector2i(11, 10), p_free);
+            const Eigen::Vector2d p_occ = cell_center(surf, 10, 10);
+            const Eigen::Vector2d p_free = cell_center(surf, 11, 10);
             ok &= check(
                 std::abs(surf.getDistance(p_occ)) < 1e-12 && surf.isCollision(p_occ, 0.0)
                     && surf.isCollision(p_occ, -1.0),
@@ -2205,17 +2106,14 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             // 地图边界格（采样走双线性分支）同样不得漏判
             const auto b_geom =
                 grid_map::GridGeometry::fromOriginAndSize(Eigen::Vector2d(0.0, 0.0), Eigen::Vector2i(11, 11), 0.1);
-            grid_map::GridMap border;
-            border.init(b_geom, grid_map::OutOfBoundsPolicy::FREE);
             grid_map::RowMatrixXi bocc = grid_map::RowMatrixXi::Zero(11, 11);
             bocc(0, 0) = 1;
-            ok &= check(border.overwriteMapAndUpdateEsdf(bocc), "GridMap border-obstacle ESDF");
-            Eigen::Vector2d b_occ;
-            Eigen::Vector2d b_free;
-            border.indexToPos(Eigen::Vector2i(0, 0), b_occ);
-            border.indexToPos(Eigen::Vector2i(1, 0), b_free);
+            bool border_ok = false;
+            const auto border = make_grid_map(b_geom, grid_map::OutOfBoundsPolicy::FREE, bocc, &border_ok);
+            ok &= check(border_ok, "GridMap border-obstacle ESDF");
             ok &= check(
-                border.isCollision(b_occ, 0.0) && !border.isCollision(b_free, 0.0),
+                border.isCollision(cell_center(border, 0, 0), 0.0)
+                    && !border.isCollision(cell_center(border, 1, 0), 0.0),
                 "GridMap border obstacle collision at threshold 0 without adjacent free false positive"
             );
         }
@@ -2224,73 +2122,60 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
         {
             const auto g_geom =
                 grid_map::GridGeometry::fromOriginAndSize(Eigen::Vector2d(0.0, 0.0), Eigen::Vector2i(21, 21), 0.1);
-            grid_map::GridMap line_map;
-            line_map.init(g_geom, grid_map::OutOfBoundsPolicy::FREE);
             grid_map::RowMatrixXi occ = grid_map::RowMatrixXi::Zero(21, 21);
             occ(10, 10) = 1;
-            ok &= check(line_map.overwriteMapAndUpdateEsdf(occ), "GridMap line-occupancy ESDF");
+            bool line_ok = false;
+            const auto line_map = make_grid_map(g_geom, grid_map::OutOfBoundsPolicy::FREE, occ, &line_ok);
+            ok &= check(line_ok, "GridMap line-occupancy ESDF");
 
-            Eigen::Vector2d l_a;
-            Eigen::Vector2d l_b;
-            line_map.indexToPos(Eigen::Vector2i(5, 10), l_a);
-            line_map.indexToPos(Eigen::Vector2i(10, 10), l_b);
-            ok &= check(line_map.isLineOccupancy(l_a, l_b), "GridMap isLineOccupancy checks exact endpoint p2");
-
-            Eigen::Vector2d d_a;
-            Eigen::Vector2d d_b;
-            line_map.indexToPos(Eigen::Vector2i(6, 6), d_a);
-            line_map.indexToPos(Eigen::Vector2i(14, 14), d_b);
-            ok &=
-                check(line_map.isLineOccupancy(d_a, d_b), "GridMap isLineOccupancy catches diagonal interior obstacle");
-
-            Eigen::Vector2d f_a;
-            Eigen::Vector2d f_b;
-            line_map.indexToPos(Eigen::Vector2i(5, 5), f_a);
-            line_map.indexToPos(Eigen::Vector2i(9, 9), f_b);
-            ok &= check(!line_map.isLineOccupancy(f_a, f_b), "GridMap isLineOccupancy free line remains clear");
+            ok &= check(
+                line_map.isLineOccupancy(cell_center(line_map, 5, 10), cell_center(line_map, 10, 10)),
+                "GridMap isLineOccupancy checks exact endpoint p2"
+            );
+            ok &= check(
+                line_map.isLineOccupancy(cell_center(line_map, 6, 6), cell_center(line_map, 14, 14)),
+                "GridMap isLineOccupancy catches diagonal interior obstacle"
+            );
+            ok &= check(
+                !line_map.isLineOccupancy(cell_center(line_map, 5, 5), cell_center(line_map, 9, 9)),
+                "GridMap isLineOccupancy free line remains clear"
+            );
         }
 
         // 9f. GridMap ESDF：混合图全有限且对角距离精确；全空闲/全占据退化仍有限
         {
             const auto g_geom =
                 grid_map::GridGeometry::fromOriginAndSize(Eigen::Vector2d(0.0, 0.0), Eigen::Vector2i(21, 21), 0.1);
-            grid_map::GridMap mixed;
-            mixed.init(g_geom, grid_map::OutOfBoundsPolicy::FREE);
             grid_map::RowMatrixXi occ = grid_map::RowMatrixXi::Zero(21, 21);
             occ(10, 10) = 1;
-            ok &= check(mixed.overwriteMapAndUpdateEsdf(occ), "GridMap mixed ESDF");
+            bool mixed_ok = false;
+            const auto mixed = make_grid_map(g_geom, grid_map::OutOfBoundsPolicy::FREE, occ, &mixed_ok);
+            ok &= check(mixed_ok, "GridMap mixed ESDF");
 
-            bool all_finite = true;
-            for (const double v: mixed.esdfData()) {
-                all_finite = all_finite && std::isfinite(v);
-            }
-            Eigen::Vector2d p00;
-            mixed.indexToPos(Eigen::Vector2i(0, 0), p00);
             const double expected = std::sqrt(200.0) * 0.1;
             ok &= check(
-                all_finite && std::abs(mixed.getDistance(p00) - expected) < 1e-4,
+                esdf_all_match(mixed, [](double v) { return std::isfinite(v); })
+                    && std::abs(mixed.getDistance(cell_center(mixed, 0, 0)) - expected) < 1e-4,
                 "GridMap fillESDF skips +inf sites without NaN and keeps exact diagonal distance"
             );
 
-            grid_map::GridMap deg_free;
-            deg_free.init(g_geom, grid_map::OutOfBoundsPolicy::FREE);
-            const grid_map::RowMatrixXi deg_free_occ = grid_map::RowMatrixXi::Zero(21, 21);
-            ok &= check(deg_free.overwriteMapAndUpdateEsdf(deg_free_occ), "GridMap all-free fillESDF guard");
-            bool free_finite = true;
-            for (const double v: deg_free.esdfData()) {
-                free_finite = free_finite && std::isfinite(v) && v > 0.0;
-            }
-            ok &= check(free_finite, "GridMap all-free ESDF is finite positive");
+            bool free_ok = false;
+            const auto deg_free =
+                make_grid_map(g_geom, grid_map::OutOfBoundsPolicy::FREE, grid_map::RowMatrixXi::Zero(21, 21), &free_ok);
+            ok &= check(free_ok, "GridMap all-free fillESDF guard");
+            ok &= check(
+                esdf_all_match(deg_free, [](double v) { return std::isfinite(v) && v > 0.0; }),
+                "GridMap all-free ESDF is finite positive"
+            );
 
-            grid_map::GridMap deg_occ;
-            deg_occ.init(g_geom, grid_map::OutOfBoundsPolicy::FREE);
-            const grid_map::RowMatrixXi deg_occ_grid = grid_map::RowMatrixXi::Ones(21, 21);
-            ok &= check(deg_occ.overwriteMapAndUpdateEsdf(deg_occ_grid), "GridMap all-occupied fillESDF guard");
-            bool occ_finite = true;
-            for (const double v: deg_occ.esdfData()) {
-                occ_finite = occ_finite && std::isfinite(v) && v < 0.0;
-            }
-            ok &= check(occ_finite, "GridMap all-occupied ESDF is finite negative");
+            bool occ_ok = false;
+            const auto deg_occ =
+                make_grid_map(g_geom, grid_map::OutOfBoundsPolicy::FREE, grid_map::RowMatrixXi::Ones(21, 21), &occ_ok);
+            ok &= check(occ_ok, "GridMap all-occupied fillESDF guard");
+            ok &= check(
+                esdf_all_match(deg_occ, [](double v) { return std::isfinite(v) && v < 0.0; }),
+                "GridMap all-occupied ESDF is finite negative"
+            );
         }
 
         // 9g. SensorModel::setConfig：NaN / 倒置边界净化后仍可安全计算
@@ -2668,10 +2553,10 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
 
         // 9k. control::FoldGuard：闭环云台折叠状态机、2D 隧道距离场、洞口虚拟门禁与出洞滞回/去抖
         {
-            auto fg_map = std::make_shared<grid_map::GridMap>();
-            fg_map->init(6.0, 6.0, 2.0, 2.0, 0.05, grid_map::OutOfBoundsPolicy::OCCUPIED);
-            grid_map::RowMatrixXi fg_occ = grid_map::RowMatrixXi::Zero(240, 80);
-            ok &= check(fg_map->overwriteMapAndUpdateEsdf(fg_occ), "FoldGuard test GridMap init");
+            bool fg_ok = false;
+            auto fg_map =
+                make_grid_map_ptr(6.0, 6.0, 2.0, 2.0, 0.05, grid_map::OutOfBoundsPolicy::OCCUPIED, {}, &fg_ok);
+            ok &= check(fg_ok, "FoldGuard test GridMap init");
             const std::vector<Eigen::Vector2d> fg_tunnel = {
                 Eigen::Vector2d(1.0, -1.0),
                 Eigen::Vector2d(2.5, -1.0),
@@ -2690,8 +2575,7 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 fg_map
             );
             ok &= check(
-                fg_plan.has_value() && fg_plan->ma_spline_traj.success
-                    && fg_plan->ma_spline_traj.trajectory.isValid(),
+                fg_plan.has_value() && fg_plan->ma_spline_traj.success && fg_plan->ma_spline_traj.trajectory.isValid(),
                 "FoldGuard test trajectory through tunnel planned"
             );
             if (fg_plan.has_value() && fg_plan->ma_spline_traj.success) {
@@ -2776,10 +2660,10 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
 
         // 9l. FsmReplan：前向执行轨迹碰撞监控（不误检身后、物理硬净空生效）与 utils::Clock 刹车段计时
         {
-            auto mon_gm = std::make_shared<grid_map::GridMap>();
-            mon_gm->init(6.0, 6.0, 2.0, 2.0, 0.05, grid_map::OutOfBoundsPolicy::OCCUPIED);
-            grid_map::RowMatrixXi mon_occ = grid_map::RowMatrixXi::Zero(240, 80);
-            ok &= check(mon_gm->overwriteMapAndUpdateEsdf(mon_occ), "FsmReplan monitor test GridMap init");
+            bool mon_ok = false;
+            auto mon_gm =
+                make_grid_map_ptr(6.0, 6.0, 2.0, 2.0, 0.05, grid_map::OutOfBoundsPolicy::OCCUPIED, {}, &mon_ok);
+            ok &= check(mon_ok, "FsmReplan monitor test GridMap init");
 
             replan::FsmReplan mon_fsm(env.planner_cfg);
             utils::ManualClock mon_clk;
@@ -2790,37 +2674,44 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             const auto st_mid = make_robot_state(Eigen::Vector2d(0.0, 0.0));
             const auto st_goal = make_robot_state(Eigen::Vector2d(4.0, 0.0));
 
-            const auto r_init = mon_fsm.plan(st_goal, st_start, mon_gm);
-            ok &= check(
-                r_init.has_value() && r_init->is_new_trajectory && r_init->ma_spline_traj.success,
+            ok &= check_plan_new(
+                mon_fsm.plan(st_goal, st_start, mon_gm),
                 "FsmReplan monitor test initial trajectory planned"
             );
 
             // 身后已走过路段 (-2.0, 0.0) 出现障碍：不得误触发重规划
-            auto mon_gm_behind = std::make_shared<grid_map::GridMap>();
-            mon_gm_behind->init(6.0, 6.0, 2.0, 2.0, 0.05, grid_map::OutOfBoundsPolicy::OCCUPIED);
-            grid_map::RowMatrixXi occ_behind = grid_map::RowMatrixXi::Zero(240, 80);
-            for (int ix = 79; ix <= 81; ++ix) {
-                for (int iy = 39; iy <= 41; ++iy) {
-                    occ_behind(ix, iy) = 1;
-                }
-            }
-            ok &= check(mon_gm_behind->overwriteMapAndUpdateEsdf(occ_behind), "FsmReplan behind obstacle map init");
-            const auto r_behind = mon_fsm.plan(st_goal, st_mid, mon_gm_behind);
-            ok &= check(
-                r_behind.has_value() && !r_behind->is_new_trajectory,
+            bool behind_ok = false;
+            auto mon_gm_behind = make_grid_map_ptr(
+                6.0,
+                6.0,
+                2.0,
+                2.0,
+                0.05,
+                grid_map::OutOfBoundsPolicy::OCCUPIED,
+                [](grid_map::RowMatrixXi& occ) { fill_occ_rect(occ, 79, 81, 39, 41); },
+                &behind_ok
+            );
+            ok &= check(behind_ok, "FsmReplan behind obstacle map init");
+            ok &= check_plan_monitor(
+                mon_fsm.plan(st_goal, st_mid, mon_gm_behind),
                 "FsmReplan ignores obstacle on already-traversed behind segment"
             );
 
             // 前方路段 (2.025, 0.125) 出现净空 0.125m 障碍（0.06 < 0.125 < hard_clearance=0.20）：必须触发重规划
-            auto mon_gm_ahead = std::make_shared<grid_map::GridMap>();
-            mon_gm_ahead->init(6.0, 6.0, 2.0, 2.0, 0.05, grid_map::OutOfBoundsPolicy::OCCUPIED);
-            grid_map::RowMatrixXi occ_ahead = grid_map::RowMatrixXi::Zero(240, 80);
-            occ_ahead(160, 42) = 1;
-            ok &= check(mon_gm_ahead->overwriteMapAndUpdateEsdf(occ_ahead), "FsmReplan ahead obstacle map init");
-            const auto r_ahead = mon_fsm.plan(st_goal, st_mid, mon_gm_ahead);
-            ok &= check(
-                r_ahead.has_value() && r_ahead->is_new_trajectory && r_ahead->ma_spline_traj.success,
+            bool ahead_ok = false;
+            auto mon_gm_ahead = make_grid_map_ptr(
+                6.0,
+                6.0,
+                2.0,
+                2.0,
+                0.05,
+                grid_map::OutOfBoundsPolicy::OCCUPIED,
+                [](grid_map::RowMatrixXi& occ) { occ(160, 42) = 1; },
+                &ahead_ok
+            );
+            ok &= check(ahead_ok, "FsmReplan ahead obstacle map init");
+            ok &= check_plan_new(
+                mon_fsm.plan(st_goal, st_mid, mon_gm_ahead),
                 "FsmReplan replans when forward spline violates physical hard_clearance"
             );
 
@@ -2836,11 +2727,10 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             if (has_brake) {
                 const double half_brake = 0.5 * r_rev->ma_spline_traj.brake.duration;
                 mon_clk.advanceSec(half_brake);
-                Eigen::Vector2d bp, bv, ba;
-                ma_spline_opt::sample_xy(r_rev->ma_spline_traj, half_brake, bp, bv, ba);
-                const auto r_brake_mon = brake_fsm.plan(st_start, make_robot_state(bp), mon_gm);
-                ok &= check(
-                    r_brake_mon.has_value() && !r_brake_mon->is_new_trajectory,
+                const auto [bp, bv] = sample_xy_pos_vel(r_rev->ma_spline_traj, half_brake);
+                (void)bv;
+                ok &= check_plan_monitor(
+                    brake_fsm.plan(st_start, make_robot_state(bp), mon_gm),
                     "FsmReplan tracks brake segment elapsed time via injected utils::Clock"
                 );
             }
@@ -2848,10 +2738,10 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
 
         // 多点途经规划自检：中间不减速、锚点进度推进不触发重规划、绕障时间越过推进、滑动视野滚动延伸与非法输入拒收
         {
-            auto wp_gm = std::make_shared<grid_map::GridMap>();
-            wp_gm->init(10.0, 10.0, 4.0, 4.0, 0.05, grid_map::OutOfBoundsPolicy::OCCUPIED);
-            grid_map::RowMatrixXi wp_occ = grid_map::RowMatrixXi::Zero(400, 160);
-            ok &= check(wp_gm->overwriteMapAndUpdateEsdf(wp_occ), "Multi-waypoint open GridMap ESDF init");
+            bool wp_ok = false;
+            auto wp_gm =
+                make_grid_map_ptr(10.0, 10.0, 4.0, 4.0, 0.05, grid_map::OutOfBoundsPolicy::OCCUPIED, {}, &wp_ok);
+            ok &= check(wp_ok, "Multi-waypoint open GridMap ESDF init");
 
             replan::FsmReplan wp_fsm(env.planner_cfg);
             utils::ManualClock wp_clk;
@@ -2866,9 +2756,8 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             };
 
             // 非法空列表拒收
-            const auto r_empty = wp_fsm.plan(std::vector<utils::RobotState> {}, wp_start, wp_gm);
-            ok &= check(
-                !r_empty.has_value() && r_empty.error() == replan::FsmReplan::PathError::PLANNING_FAILED,
+            ok &= check_plan_failed(
+                wp_fsm.plan(std::vector<utils::RobotState> {}, wp_start, wp_gm),
                 "FsmReplan rejects empty multi-waypoint goal list"
             );
 
@@ -2881,8 +2770,7 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             );
             if (r_wp0.has_value() && !r_wp0->ma_spline_traj.via_anchor_times.empty()) {
                 const double t_via0 = r_wp0->ma_spline_traj.via_anchor_times[0];
-                Eigen::Vector2d p_via, v_via, a_via;
-                ma_spline_opt::sample_xy(r_wp0->ma_spline_traj, t_via0, p_via, v_via, a_via);
+                const auto [p_via, v_via] = sample_xy_pos_vel(r_wp0->ma_spline_traj, t_via0);
                 ok &= check(
                     v_via.norm() > 0.8
                         && (p_via - Eigen::Vector2d(-3.0, 0.0)).norm()
@@ -2892,8 +2780,8 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
 
                 // 通过第一个途径点仅推进进度，不触发重规划
                 wp_clk.advanceSec(t_via0 + 0.25);
-                Eigen::Vector2d p_past, v_past, a_past;
-                ma_spline_opt::sample_xy(r_wp0->ma_spline_traj, t_via0 + 0.25, p_past, v_past, a_past);
+                const auto [p_past, v_past] = sample_xy_pos_vel(r_wp0->ma_spline_traj, t_via0 + 0.25);
+                (void)v_past;
                 const auto r_wp1 = wp_fsm.plan(wp_goals, make_robot_state(p_past), wp_gm);
                 ok &= check(
                     r_wp1.has_value() && !r_wp1->is_new_trajectory && r_wp1->active_goal_index >= 1
@@ -3175,10 +3063,7 @@ auto register_benchmarks(BenchEnv* env) -> void {
 
     // ---- Perception (新感知后端 15k 点实测单帧延迟) ----
     benchmark::RegisterBenchmark("Perception/DynamicStvl_Update_15kPts", [env](benchmark::State& st) {
-        ma_map::SensorModel::Config scfg;
-        scfg.t_base_lidar = Eigen::Vector3d(0.0, 0.0, 0.194);
-        scfg.rpy_deg = Eigen::Vector3d(0.0, -20.0, 0.0);
-        ma_map::SensorModel sm(scfg);
+        const ma_map::SensorModel sm = make_mid360_sensor();
         ma_map::DynamicStvlLayer stvl;
 
         const auto snap = env->gm_a;
@@ -3214,24 +3099,12 @@ auto register_benchmarks(BenchEnv* env) -> void {
     })->Unit(benchmark::kMillisecond);
 
     benchmark::RegisterBenchmark("Perception/OnlineMapper_Integrate_15kPts", [](benchmark::State& st) {
-        ma_map::SensorModel::Config scfg;
-        scfg.t_base_lidar = Eigen::Vector3d(0.0, 0.0, 0.194);
-        scfg.rpy_deg = Eigen::Vector3d(0.0, -20.0, 0.0);
-        ma_map::SensorModel sm(scfg);
+        const ma_map::SensorModel sm = make_mid360_sensor();
         ma_map::OnlineTerrainMapper mapper;
 
-        const Eigen::Vector3d p_base(0.0, 0.0, 0.0);
         const Eigen::Quaterniond q_base = Eigen::Quaterniond::Identity();
-        const ma_map::SensorPose sp = sm.computePose(p_base, q_base);
-
-        std::vector<Eigen::Vector3d> pts;
-        pts.reserve(15000);
-        for (int i = 0; i < 15000; ++i) {
-            const double az = (static_cast<double>(i % 360) * 3.14159265358979323846) / 180.0;
-            const double r = 0.6 + 0.18 * static_cast<double>((i / 360) % 40);
-            const double z = (r > 3.5) ? (0.1 + 0.02 * static_cast<double>(i % 30)) : 0.0;
-            pts.emplace_back(r * std::cos(az), r * std::sin(az), z);
-        }
+        const ma_map::SensorPose sp = sm.computePose(Eigen::Vector3d::Zero(), q_base);
+        const auto pts = make_ring_cloud(15000, 40, 0.18, 3.5, 0.02, 30);
 
         // 预热分配一次稀疏块，测稳态单帧集成 + 3D DDA 扫空 + 局部预览耗时
         (void)mapper.integrateFrame(pts, sp, q_base, sm, true);
@@ -3243,21 +3116,11 @@ auto register_benchmarks(BenchEnv* env) -> void {
     })->Unit(benchmark::kMillisecond);
 
     benchmark::RegisterBenchmark("Perception/OnlineMapper_Integrate_15kPts_Moving", [](benchmark::State& st) {
-        ma_map::SensorModel::Config scfg;
-        scfg.t_base_lidar = Eigen::Vector3d(0.0, 0.0, 0.194);
-        scfg.rpy_deg = Eigen::Vector3d(0.0, -20.0, 0.0);
-        ma_map::SensorModel sm(scfg);
+        const ma_map::SensorModel sm = make_mid360_sensor();
         ma_map::OnlineTerrainMapper mapper;
 
         const Eigen::Quaterniond q_base = Eigen::Quaterniond::Identity();
-        std::vector<Eigen::Vector3d> base_pts;
-        base_pts.reserve(15000);
-        for (int i = 0; i < 15000; ++i) {
-            const double az = (static_cast<double>(i % 360) * 3.14159265358979323846) / 180.0;
-            const double r = 0.6 + 0.18 * static_cast<double>((i / 360) % 40);
-            const double z = (r > 3.5) ? (0.1 + 0.02 * static_cast<double>(i % 30)) : 0.0;
-            base_pts.emplace_back(r * std::cos(az), r * std::sin(az), z);
-        }
+        const auto base_pts = make_ring_cloud(15000, 40, 0.18, 3.5, 0.02, 30);
 
         // 每帧移动 0.12m 并在边界内循环，保证持续触发新体素状态跳变、3D DDA 扫空与完整预览重建
         std::vector<Eigen::Vector3d> shifted_pts(base_pts.size());
@@ -3266,8 +3129,7 @@ auto register_benchmarks(BenchEnv* env) -> void {
             const size_t cycle = step % 64;
             const double ox = static_cast<double>(cycle % 16) * 0.12;
             const double oy = static_cast<double>(cycle / 16) * 0.50;
-            const Eigen::Vector3d p_base(ox, oy, 0.0);
-            const ma_map::SensorPose sp = sm.computePose(p_base, q_base);
+            const ma_map::SensorPose sp = sm.computePose(Eigen::Vector3d(ox, oy, 0.0), q_base);
             const double dz_jitter = (step % 2 == 0) ? 0.0 : 0.008;
             for (size_t i = 0; i < base_pts.size(); ++i) {
                 shifted_pts[i] =
@@ -3281,21 +3143,11 @@ auto register_benchmarks(BenchEnv* env) -> void {
     })->Unit(benchmark::kMillisecond);
 
     benchmark::RegisterBenchmark("Perception/OnlineMapper_BuildGlobalMap", [](benchmark::State& st) {
-        ma_map::SensorModel::Config scfg;
-        scfg.t_base_lidar = Eigen::Vector3d(0.0, 0.0, 0.194);
-        scfg.rpy_deg = Eigen::Vector3d(0.0, -20.0, 0.0);
-        ma_map::SensorModel sm(scfg);
+        const ma_map::SensorModel sm = make_mid360_sensor();
         ma_map::OnlineTerrainMapper mapper;
 
         const Eigen::Quaterniond q_base = Eigen::Quaterniond::Identity();
-        std::vector<Eigen::Vector3d> base_pts;
-        base_pts.reserve(8000);
-        for (int i = 0; i < 8000; ++i) {
-            const double az = (static_cast<double>(i % 360) * 3.14159265358979323846) / 180.0;
-            const double r = 0.6 + 0.15 * static_cast<double>((i / 360) % 24);
-            const double z = (r > 3.2) ? (0.1 + 0.03 * static_cast<double>(i % 20)) : 0.0;
-            base_pts.emplace_back(r * std::cos(az), r * std::sin(az), z);
-        }
+        const auto base_pts = make_ring_cloud(8000, 24, 0.15, 3.2, 0.03, 20);
         std::vector<Eigen::Vector3d> shifted_pts(base_pts.size());
         for (int gx = 0; gx < 5; ++gx) {
             for (int gy = 0; gy < 3; ++gy) {
@@ -3305,9 +3157,7 @@ auto register_benchmarks(BenchEnv* env) -> void {
                 for (size_t i = 0; i < base_pts.size(); ++i) {
                     shifted_pts[i] = Eigen::Vector3d(base_pts[i].x() + ox, base_pts[i].y() + oy, base_pts[i].z());
                 }
-                for (int rep = 0; rep < 3; ++rep) {
-                    (void)mapper.integrateFrame(shifted_pts, sp, q_base, sm, false);
-                }
+                integrate_frames(mapper, shifted_pts, sp, q_base, sm, 3);
             }
         }
         for (auto _: st) {

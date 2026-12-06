@@ -20,9 +20,9 @@
 #include "path_planning/post_processing.h"
 #include "path_planning/search/jps.h"
 #include "utils/logger.hpp"
+#include "utils/planner_yaml_config.hpp"
 
 #include <benchmark/benchmark.h>
-#include <yaml-cpp/yaml.h>
 
 #include <algorithm>
 #include <array>
@@ -95,7 +95,7 @@ struct Case {
     std::vector<Result> results;
 };
 
-// 读取与 ros2/config.hpp 的 load_path_post_processing_params 相同的键（测试不链接 ros2 库）
+// 复用纯 C++ 统一参数加载器（与 ros2/config.hpp 共享同一实现）
 auto load_params(const std::string& path) -> PostProc::PathPostProcessingParams {
     PostProc::PathPostProcessingParams p {};
     p.safe_threshold = 0.35;
@@ -107,26 +107,7 @@ auto load_params(const std::string& path) -> PostProc::PathPostProcessingParams 
     const YAML::Node root = YAML::LoadFile(path);
     const YAML::Node n = root["planner_config"]["path_planning_params"];
     if (!n) throw std::runtime_error("planner_config.path_planning_params not found");
-    auto rb = [&](const char* k, bool& v) {
-        if (n[k]) v = n[k].as<bool>();
-    };
-    auto rd = [&](const char* k, double& v) {
-        if (n[k]) v = n[k].as<double>();
-    };
-    auto ri = [&](const char* k, int& v) {
-        if (n[k]) v = n[k].as<int>();
-    };
-    rb("use_jps", p.use_jps);
-    ri("search_timeout_ms", p.search_timeout_ms);
-    rd("jps_start_snap_radius", p.jps_start_snap_radius);
-    rd("safe_threshold", p.safe_threshold);
-    rd("max_vel", p.max_vel);
-    rd("max_acc", p.max_acc);
-    rd("time_resolution", p.time_resolution);
-    ri("min_traj_num", p.min_traj_num);
-    ri("max_traj_num", p.max_traj_num);
-    rd("dense_sample_resolution", p.dense_sample_resolution);
-    rd("rotation_penalty_weight", p.rotation_penalty_weight);
+    utils::yaml_config::load_path_post_processing_params(n, p);
     p.start_vel = 0.0; // 静止起步、终点停车
     p.end_vel = 0.0;
     return p;

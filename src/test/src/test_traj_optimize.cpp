@@ -27,10 +27,10 @@
 #include "traj_optimize/grid_map_esdf.hpp"
 #include "traj_optimize/ma_spline_opt/traj_optimizer.h"
 #include "utils/logger.hpp"
+#include "utils/planner_yaml_config.hpp"
 
 #include <benchmark/benchmark.h>
 #include <spdlog/sinks/base_sink.h>
-#include <yaml-cpp/yaml.h>
 
 #include <algorithm>
 #include <array>
@@ -138,7 +138,7 @@ struct Case {
     std::array<std::vector<Run>, kNumModes> runs;
 };
 
-// ---------------- 参数读取（键与 ros2/config.hpp 一致；测试不链接 ros2 库） ----------------
+// ---------------- 参数读取（复用 utils/planner_yaml_config.hpp，与 ros2/config.hpp 一致） ----------------
 
 auto load_post_params(const YAML::Node& n) -> PostProc::PathPostProcessingParams {
     PostProc::PathPostProcessingParams p {};
@@ -148,69 +148,14 @@ auto load_post_params(const YAML::Node& n) -> PostProc::PathPostProcessingParams
     p.time_resolution = 0.4;
     p.min_traj_num = 5;
     if (!n) throw std::runtime_error("planner_config.path_planning_params not found");
-    auto rb = [&](const char* k, bool& v) {
-        if (n[k]) v = n[k].as<bool>();
-    };
-    auto rd = [&](const char* k, double& v) {
-        if (n[k]) v = n[k].as<double>();
-    };
-    auto ri = [&](const char* k, int& v) {
-        if (n[k]) v = n[k].as<int>();
-    };
-    rb("use_jps", p.use_jps);
-    ri("search_timeout_ms", p.search_timeout_ms);
-    rd("jps_start_snap_radius", p.jps_start_snap_radius);
-    rd("safe_threshold", p.safe_threshold);
-    rd("max_vel", p.max_vel);
-    rd("max_acc", p.max_acc);
-    rd("time_resolution", p.time_resolution);
-    ri("min_traj_num", p.min_traj_num);
-    ri("max_traj_num", p.max_traj_num);
-    rd("dense_sample_resolution", p.dense_sample_resolution);
-    rd("rotation_penalty_weight", p.rotation_penalty_weight);
+    utils::yaml_config::load_path_post_processing_params(n, p);
     return p;
-}
-
-auto load_stage(const YAML::Node& n, ma_spline_opt::StageOptimizerConfig& s) -> void {
-    if (!n) return;
-    auto rd = [&](const char* k, double& v) {
-        if (n[k]) v = n[k].as<double>();
-    };
-    auto ri = [&](const char* k, int& v) {
-        if (n[k]) v = n[k].as<int>();
-    };
-    rd("rho_energy", s.rho_energy);
-    rd("weight_time", s.weight_time);
-    rd("weight_mean_time", s.weight_mean_time);
-    rd("mean_lower", s.mean_lower);
-    rd("mean_upper", s.mean_upper);
-    rd("min_time", s.min_time);
-    rd("weight_min_time", s.weight_min_time);
-    rd("weight_obstacle", s.weight_obstacle);
-    rd("weight_vel", s.weight_vel);
-    rd("weight_acc", s.weight_acc);
-    ri("max_iterations", s.max_iterations);
-    rd("g_epsilon", s.g_epsilon);
-    ri("lbfgs_mem_size", s.lbfgs_mem_size);
-    rd("lbfgs_delta", s.lbfgs_delta);
 }
 
 auto load_opt_config(const YAML::Node& n) -> ma_spline_opt::MaSplineOptimizerConfig {
     ma_spline_opt::MaSplineOptimizerConfig c;
     if (!n) throw std::runtime_error("planner_config.ma_spline_opt_params not found");
-    auto rd = [&](const char* k, double& v) {
-        if (n[k]) v = n[k].as<double>();
-    };
-    rd("safe_distance", c.safe_distance);
-    rd("v_max", c.v_max);
-    rd("a_max", c.a_max);
-    if (n["integral_num_steps"]) c.integral_num_steps = n["integral_num_steps"].as<int>();
-    rd("weight_yaw_vel", c.weight_yaw_vel);
-    rd("weight_yaw_acc", c.weight_yaw_acc);
-    rd("yaw_rate_max", c.yaw_rate_max);
-    rd("yaw_acc_max", c.yaw_acc_max);
-    load_stage(n["stage1"], c.stage1);
-    load_stage(n["stage2"], c.stage2);
+    utils::yaml_config::load_ma_spline_opt_config(n, c);
     return c;
 }
 
