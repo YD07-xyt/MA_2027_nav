@@ -210,12 +210,21 @@ static auto project_on_trajectory(
     const double t_lo = std::max(brake_T, anchor - 0.2);
     const double t_hi = std::min(dur, anchor + 1.5);
 
+    const auto& traj = out.trajectory;
+    const double start_t = traj.startTime();
+    const double spline_dur = traj.duration();
+    auto sampler = traj.makeSampler<0>();
+    auto sample_spline_pos = [&](double t) -> Eigen::Vector2d {
+        const double ts = start_t + std::clamp(t - brake_T, 0.0, spline_dur);
+        return sampler.evaluate(ts).head<2>();
+    };
+
     double best_t = anchor;
-    double best_d2 = (sample_traj_pos(out, anchor) - pos).squaredNorm();
+    double best_d2 = (sample_spline_pos(anchor) - pos).squaredNorm();
     auto scan_range = [&](double lo, double hi) {
         double t = lo;
         while (true) {
-            const double d2 = (sample_traj_pos(out, t) - pos).squaredNorm();
+            const double d2 = (sample_spline_pos(t) - pos).squaredNorm();
             if (d2 < best_d2) {
                 best_d2 = d2;
                 best_t = t;
@@ -291,12 +300,25 @@ static auto remaining_arc_length(const ma_spline_opt::MAsplineOutput& out, doubl
         return 0.0;
     }
     constexpr double kDt = 0.05;
-    Eigen::Vector2d prev = sample_traj_pos(out, t_start);
+    const auto& b = out.brake;
+    const auto& traj = out.trajectory;
+    const double start_t = traj.startTime();
+    const double spline_dur = traj.duration();
+    auto sampler = traj.makeSampler<0>();
+    auto sample_pos = [&](double t_local) -> Eigen::Vector2d {
+        if (t_local < b.duration) {
+            return b.p0 + b.v0 * t_local + 0.5 * b.acc * t_local * t_local;
+        }
+        const double ts = start_t + std::clamp(t_local - b.duration, 0.0, spline_dur);
+        return sampler.evaluate(ts).head<2>();
+    };
+
+    Eigen::Vector2d prev = sample_pos(t_start);
     double length = 0.0;
     double t = t_start;
     while (t < dur - 1e-9) {
         t = std::min(t + kDt, dur);
-        const Eigen::Vector2d cur = sample_traj_pos(out, t);
+        const Eigen::Vector2d cur = sample_pos(t);
         length += (cur - prev).norm();
         prev = cur;
     }
@@ -794,20 +816,34 @@ auto FsmReplan::Impl::check_trajectory_collision(
     const double max_spatial_step = std::max(planner_config_.path_planning_params.dense_sample_resolution, 0.05);
     constexpr double kTimeStep = 0.05;
 
+    const auto& b = out.brake;
+    const auto& traj = out.trajectory;
+    const double start_t = traj.startTime();
+    const double spline_dur = traj.duration();
+    auto sampler = traj.makeSampler<0>();
+    auto sample_pos = [&](double t_local) -> Eigen::Vector2d {
+        const double t_pos = std::max(0.0, t_local);
+        if (t_pos < b.duration) {
+            return b.p0 + b.v0 * t_pos + 0.5 * b.acc * t_pos * t_pos;
+        }
+        const double ts = start_t + std::clamp(t_pos - b.duration, 0.0, spline_dur);
+        return sampler.evaluate(ts).head<2>();
+    };
+
     // 沿局部时间区间 [t_begin, t_end] 采样执行轨迹；相邻采样间距超过 max_spatial_step 时按线段细分，
     // 防止高速段漏检薄障碍物，同时保证区间起止端点精确受检。
     auto check_interval = [&](double t_begin, double t_end, double thr) -> bool {
         if (t_end < t_begin - 1e-9) {
             return false;
         }
-        Eigen::Vector2d prev_p = sample_traj_pos(out, t_begin);
+        Eigen::Vector2d prev_p = sample_pos(t_begin);
         if (grid_map.isCollision(prev_p, thr)) {
             return true;
         }
         double t = t_begin;
         while (t < t_end - 1e-9) {
             t = std::min(t + kTimeStep, t_end);
-            const Eigen::Vector2d cur_p = sample_traj_pos(out, t);
+            const Eigen::Vector2d cur_p = sample_pos(t);
             const double seg_len = (cur_p - prev_p).norm();
             if (seg_len > max_spatial_step) {
                 const int n = static_cast<int>(std::ceil(seg_len / max_spatial_step));

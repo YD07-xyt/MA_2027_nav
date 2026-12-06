@@ -134,9 +134,10 @@ inline void sample_xy(
     }
     const auto& traj = out.trajectory;
     const double ts = traj.startTime() + std::clamp(t - b.duration, 0.0, traj.duration());
-    p = traj.evaluate(ts, 0).head<2>();
-    v = traj.evaluate(ts, 1).head<2>();
-    a = traj.evaluate(ts, 2).head<2>();
+    const auto derivs = traj.evaluateDerivatives<2>(ts);
+    p = derivs[0].head<2>();
+    v = derivs[1].head<2>();
+    a = derivs[2].head<2>();
 }
 
 static double unwrap_yaw(double previous, double current) {

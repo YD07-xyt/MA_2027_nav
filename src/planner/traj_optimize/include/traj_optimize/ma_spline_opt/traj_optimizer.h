@@ -153,9 +153,10 @@ auto MaSplineTrajectoryOptimizer<ESDF>::check_trajectory_collision(
     if (!out.success || !out.trajectory.isValid()) return false;
 
     const auto& traj = out.trajectory;
+    auto sampler = traj.makeSampler<0>();
 
     for (double t = traj.startTime(); t <= traj.endTime() + 1e-6; t += 0.05) {
-        Eigen::Vector2d p = traj.evaluate(t, 0).head<2>();
+        Eigen::Vector2d p = sampler.evaluate(t).head<2>();
 
         if (esdf && esdf->isCollision(p.x(), p.y(), safe_distance)) {
             return false;
