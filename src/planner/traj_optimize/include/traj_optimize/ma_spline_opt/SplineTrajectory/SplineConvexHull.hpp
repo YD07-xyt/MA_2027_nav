@@ -37,7 +37,6 @@
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <stdexcept>
 #include <map>
 #include <array>
 #include <vector>
@@ -50,52 +49,43 @@ namespace SplineTrajectory
         MINVO
     };
 
-    /** @brief Topology-only conversion data, shared as const across dimensions and workspaces. */
-    struct ConvexHullKernel
-    {
-        ConvexHullBasis basis = ConvexHullBasis::Bezier;
-        int source_num_coeffs = 0;
-        int derivative_order = 0;
-        int degree = 0;
-        int subdivision_depth = 0;
-        int leaves_per_segment = 1;
-        Eigen::MatrixXd stacked_power_to_control;
-        Eigen::MatrixXd stacked_control_to_power_adjoint;
-        Eigen::VectorXd derivative_factors;
-        Eigen::VectorXd leaf_begin_fractions;
-
-        std::size_t memoryBytes() const
-        {
-            return sizeof(ConvexHullKernel) +
-                   static_cast<std::size_t>(
-                       stacked_power_to_control.size() +
-                       stacked_control_to_power_adjoint.size() +
-                       derivative_factors.size() +
-                       leaf_begin_fractions.size()) *
-                       sizeof(double);
-        }
-    };
-
-
     /** @brief Conversion basis, physical derivative order and binary subdivision depth. */
     struct HullOptions
     {
         ConvexHullBasis basis = ConvexHullBasis::Bezier;
-        int derivative_order = 0;
+        DerivativeOrder derivative_order = Deriv::Pos;
         int subdivision_depth = 0;
     };
 
     namespace detail
     {
+        /** @brief Topology-only conversion data, shared as const across dimensions and workspaces. */
+        struct ConvexHullKernel
+        {
+            ConvexHullBasis basis = ConvexHullBasis::Bezier;
+            int source_num_coeffs = 0;
+            int derivative_order = 0;
+            int degree = 0;
+            int subdivision_depth = 0;
+            int leaves_per_segment = 1;
+            Eigen::MatrixXd stacked_power_to_control;
+            Eigen::MatrixXd stacked_control_to_power_adjoint;
+            Eigen::VectorXd derivative_factors;
+            Eigen::VectorXd leaf_begin_fractions;
+        };
+
         struct HullKernelFactory
         {
+            /** @brief Build the configured basis transform from ascending powers.
+             * @param basis Supported Bezier or MINVO basis.
+             * @param degree Supported nonnegative degree with representable conversion arithmetic.
+             * @return Owned conversion matrix; supported degree and allocation size are caller preconditions.
+             * @note Reentrant; allocation exceptions propagate normally. */
             static Eigen::MatrixXd powerToControlMatrix(ConvexHullBasis basis, int degree)
             {
-                if (degree < 0)
-                    throw std::invalid_argument("Polynomial degree must be non-negative.");
-                return basis == ConvexHullBasis::Bezier
-                           ? bezierPowerToControlMatrix(degree)
-                           : minvoPowerToControlMatrix(degree);
+                Eigen::MatrixXd result = basis == ConvexHullBasis::Bezier ?
+                    bezierPowerToControlMatrix(degree) : minvoPowerToControlMatrix(degree);
+                return result;
             }
 
             static double binomial(int n, int k)
@@ -192,79 +182,32 @@ namespace SplineTrajectory
                      1.0000000000001545,  1.05550234532123470,  1.08084819146883060,  1.09729975738827350,  1.10918508474248930,  1.11815986662014440,  1.12506079881288020,  1.13037277122710170;
                 break;
             default:
-                throw std::invalid_argument(
-                    "Exact MINVO matrices are available for polynomial degrees 0 through 7.");
+                assert(false && "MINVO degree must be in [0, 7]");
+                break;
             }
             return b;
         }
-
-            static std::size_t checkedProduct(std::size_t a, std::size_t b)
-            {
-                if (a != 0 &&
-                    b > std::numeric_limits<std::size_t>::max() / a)
-                    throw std::length_error(
-                        "Convex-hull topology size overflow.");
-                return a * b;
-            }
-
-            static std::size_t checkedAdd(std::size_t a, std::size_t b)
-            {
-                if (b > std::numeric_limits<std::size_t>::max() - a)
-                    throw std::length_error(
-                        "Convex-hull topology size overflow.");
-                return a + b;
-            }
 
             using KernelKey = std::array<int, 4>;
             static KernelKey kernelKey(ConvexHullBasis basis, int count, int derivative, int depth)
             { return {static_cast<int>(basis), count, derivative, depth}; }
 
+            /** @brief Precompute an immutable normalized-power conversion for trusted topology.
+             * @param basis Supported conversion basis. @param source_num_coeffs Source coefficient count.
+             * @param derivative_order Physical derivative order below the source coefficient count.
+             * @param subdivision_depth Binary depth in [0, 16], asserted before shifting.
+             * @return Shared owning kernel; allocation sizes must fit memory and index capacity. */
             static std::shared_ptr<const ConvexHullKernel> buildKernel(
                 ConvexHullBasis basis,
                 int source_num_coeffs,
                 int derivative_order,
-                int subdivision_depth,
-                std::size_t memory_budget_bytes)
+                int subdivision_depth)
             {
-                if (subdivision_depth < 0)
-                    throw std::invalid_argument(
-                        "Subdivision depth must be non-negative.");
-                if (subdivision_depth >=
-                    std::numeric_limits<int>::digits - 1)
-                    throw std::length_error(
-                        "Subdivision depth exceeds integer index capacity.");
-
-                const int degree =
-                    source_num_coeffs - derivative_order - 1;
-                if (basis == ConvexHullBasis::MINVO && degree > 7)
-                    throw std::invalid_argument(
-                        "Exact MINVO matrices are available for polynomial degrees 0 through 7.");
-
+                assert(subdivision_depth >= 0 && subdivision_depth <= 16);
+                const int degree = source_num_coeffs - derivative_order - 1;
                 const int cp = degree + 1;
                 const int leaves = int{1} << subdivision_depth;
-                const std::size_t stacked_rows =
-                    checkedProduct(static_cast<std::size_t>(leaves),
-                                   static_cast<std::size_t>(cp));
-                const std::size_t matrix_elements =
-                    checkedProduct(stacked_rows,
-                                   static_cast<std::size_t>(cp));
-                std::size_t kernel_bytes = sizeof(ConvexHullKernel);
-                kernel_bytes = checkedAdd(
-                    kernel_bytes,
-                    checkedProduct(
-                        checkedProduct(
-                            matrix_elements, std::size_t{2}),
-                        sizeof(double)));
-                kernel_bytes = checkedAdd(
-                    kernel_bytes,
-                    checkedProduct(
-                        checkedAdd(
-                            static_cast<std::size_t>(cp),
-                            static_cast<std::size_t>(leaves)),
-                        sizeof(double)));
-                if (kernel_bytes > memory_budget_bytes)
-                    throw std::length_error(
-                        "Convex-hull kernel exceeds its memory budget.");
+                const Eigen::Index stacked_rows = Eigen::Index(leaves) * cp;
 
                 auto kernel = std::make_shared<ConvexHullKernel>();
                 kernel->basis = basis;
@@ -278,8 +221,7 @@ namespace SplineTrajectory
                 kernel->derivative_factors.resize(cp);
                 kernel->leaf_begin_fractions.resize(leaves);
 
-                const Eigen::MatrixXd basis_matrix =
-                    powerToControlMatrix(basis, degree);
+                const Eigen::MatrixXd basis_matrix = powerToControlMatrix(basis, degree);
                 Eigen::MatrixXd restriction(cp, cp);
                 std::vector<long double> a_powers(cp, 1.0L);
                 std::vector<long double> h_powers(cp, 1.0L);
@@ -322,15 +264,18 @@ namespace SplineTrajectory
                         fallingFactorial(
                             power + derivative_order,
                             derivative_order);
-                return kernel;
+                return std::shared_ptr<const ConvexHullKernel>(std::move(kernel));
             }
 
+            /** @brief Reuse or construct the immutable conversion for a trusted topology.
+             * @param basis Supported conversion basis. @param source_num_coeffs Source coefficient count.
+             * @param derivative_order Physical derivative order. @param subdivision_depth Binary depth in [0, 16].
+             * @return Shared owning kernel; cache access is synchronized and does not retain expired workspaces. */
             static std::shared_ptr<const ConvexHullKernel> acquireKernel(
                 ConvexHullBasis basis,
                 int source_num_coeffs,
                 int derivative_order,
-                int subdivision_depth,
-                std::size_t memory_budget_bytes)
+                int subdivision_depth)
             {
                 using Cache =
                     std::map<KernelKey,
@@ -346,16 +291,11 @@ namespace SplineTrajectory
                 if (found != cache.end())
                 {
                     if (auto kernel = found->second.lock())
-                    {
-                        if (kernel->memoryBytes() > memory_budget_bytes)
-                            throw std::length_error(
-                                "Cached convex-hull kernel exceeds the requested memory budget.");
                         return kernel;
-                    }
                 }
                 auto kernel = buildKernel(
                     basis, source_num_coeffs, derivative_order,
-                    subdivision_depth, memory_budget_bytes);
+                    subdivision_depth);
                 cache[key] = kernel;
                 return kernel;
             }
@@ -376,6 +316,14 @@ namespace SplineTrajectory
      * Each object retains only its source values, control points, temporal
      * metadata, and preallocated scratch required by update()/backwardAdd(); it
      * does not retain or sample the source trajectory.
+     * Callers guarantee valid input polynomials, supported options, finite partials and matching
+     * pre-sized input/output shapes, within a representable numerical working range.
+     * These preconditions are not checked; controls and gradients are not scanned for overflow.
+     * Preparation and factories trust topology and allocate directly. A prepared workspace is invalid until updated.
+     * Update requires a prepared workspace; adjoints require updated controls. These state
+     * preconditions are asserted in debug builds; methods return values or void directly.
+     * Fixed-topology update/adjoint does not allocate; allocation exceptions during preparation
+     * remain standard allocation failures.
      */
     template <int DIM>
     class ConvexHullWorkspace
@@ -383,6 +331,7 @@ namespace SplineTrajectory
     public:
         static constexpr int kMatrixOptions = (DIM == 1) ? Eigen::ColMajor : Eigen::RowMajor;
         using Vector = Eigen::Matrix<double, DIM, 1>;
+        using RowVector = Eigen::Matrix<double, 1, DIM>;
         using CoefficientMatrix = Eigen::Matrix<double, Eigen::Dynamic, DIM, kMatrixOptions>;
 
         struct PieceInfo
@@ -401,27 +350,39 @@ namespace SplineTrajectory
             Eigen::VectorXd durations;
         };
 
-        static constexpr std::size_t kDefaultMemoryBudgetBytes =
-            std::size_t{64} * 1024 * 1024;
+        /** @brief Borrow one piece's metadata and controls; workspace mutation invalidates the view. */
+        class Piece
+        {
+            const ConvexHullWorkspace *workspace_;
+            int index_;
+            friend class ConvexHullWorkspace;
+            Piece(const ConvexHullWorkspace &workspace, int index) : workspace_(&workspace), index_(index) {}
+        public:
+            const PieceInfo &info() const { return workspace_->pieceInfo(index_); }
+            auto controls() const { return workspace_->pieceControls(index_); }
+        };
+
+        Piece piece(int index) const & { return Piece(*this, index); }
+        Piece piece(int) const && = delete;
 
         EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
         ConvexHullWorkspace() = default;
 
+        /** @brief Configure and update an owning hull workspace from one polynomial.
+         * @param polynomial Valid source in physical time; values are copied, not borrowed.
+         * @param options Conversion basis, physical derivative order and subdivision depth.
+         * @return Independent mutable workspace with a shared immutable conversion kernel.
+         * @pre Supported options and topology within available memory and index capacity.
+         * @note Allocates and synchronizes the kernel cache; allocation failures propagate normally. */
         template <int MaxCoefficients>
         static ConvexHullWorkspace fromPPoly(
             const PPolyND<DIM, MaxCoefficients> &polynomial,
-            ConvexHullBasis basis,
-            int derivative_order = 0,
-            int subdivision_depth = 0)
+            HullOptions options = {})
         {
-            if (!polynomial.isValid())
-                throw std::invalid_argument("Convex-hull conversion requires an initialized PPolyND.");
-            if (derivative_order < 0 || derivative_order > polynomial.degree())
-                throw std::invalid_argument("Derivative order must be between zero and the polynomial degree.");
             ConvexHullWorkspace result;
-            result.configure(polynomial, {basis, derivative_order, subdivision_depth});
-            result.update(polynomial);
+            result.prepare(polynomial, options);
+            result.update(polynomial.breakpoints(), polynomial.coefficients());
             return result;
         }
 
@@ -429,130 +390,62 @@ namespace SplineTrajectory
          * @param num_source_segments Positive source segment count.
          * @param source_num_coeffs Positive source coefficient count per segment.
          * @param options Basis, physical derivative order and binary subdivision depth.
-         * @param memory_budget_bytes Upper bound for kernel plus workspace storage.
-         * @throws std::invalid_argument For invalid topology/options; length_error for oversized data.
-         * @note Successful configuration leaves isConfigured() true and isValid() false. */
-        void configure(int num_source_segments, int source_num_coeffs, HullOptions options = {},
-                       std::size_t memory_budget_bytes = kDefaultMemoryBudgetBytes)
+         * @note Topology sizes must fit supported indices and available memory.
+         * @pre Positive counts, a supported basis, 0 <= derivative_order < source_num_coeffs,
+         *      subdivision depth in [0, 16], and MINVO degree <= 7; resulting row counts fit int indices.
+         * @note Successful preparation leaves isPrepared() true and isValid() false. */
+        void prepare(int num_source_segments, int source_num_coeffs, HullOptions options = {})
         {
-            const auto basis = options.basis;
-            const int derivative_order = options.derivative_order;
-            const int subdivision_depth = options.subdivision_depth;
-            if (basis != ConvexHullBasis::Bezier && basis != ConvexHullBasis::MINVO)
-                throw std::invalid_argument("Unknown convex-hull basis");
-            if (num_source_segments <= 0 || source_num_coeffs <= 0)
-                throw std::invalid_argument(
-                    "Convex-hull topology requires positive segment and coefficient counts.");
-            if (derivative_order < 0 ||
-                derivative_order >= source_num_coeffs)
-                throw std::invalid_argument(
-                    "Derivative order must be smaller than the source coefficient count.");
-
-            const auto new_kernel = detail::HullKernelFactory::acquireKernel(
-                basis, source_num_coeffs, derivative_order,
-                subdivision_depth, memory_budget_bytes);
-            const std::size_t rows =
-                detail::HullKernelFactory::checkedProduct(
-                    detail::HullKernelFactory::checkedProduct(
-                        static_cast<std::size_t>(num_source_segments),
-                        static_cast<std::size_t>(new_kernel->leaves_per_segment)),
-                    static_cast<std::size_t>(new_kernel->degree + 1));
-            std::size_t workspace_bytes =
-                detail::HullKernelFactory::checkedProduct(
-                    detail::HullKernelFactory::checkedProduct(
-                        rows, static_cast<std::size_t>(DIM)),
-                    sizeof(double));
-            workspace_bytes = detail::HullKernelFactory::checkedAdd(
-                workspace_bytes,
-                detail::HullKernelFactory::checkedProduct(
-                    detail::HullKernelFactory::checkedProduct(
-                        detail::HullKernelFactory::checkedProduct(
-                            static_cast<std::size_t>(
-                                num_source_segments),
-                            static_cast<std::size_t>(
-                                source_num_coeffs)),
-                        static_cast<std::size_t>(DIM)),
-                    sizeof(double)));
-            workspace_bytes = detail::HullKernelFactory::checkedAdd(
-                workspace_bytes,
-                detail::HullKernelFactory::checkedProduct(
-                    detail::HullKernelFactory::checkedProduct(
-                        static_cast<std::size_t>(
-                            num_source_segments),
-                        static_cast<std::size_t>(
-                            new_kernel->degree + 1)),
-                    sizeof(double)));
-            workspace_bytes = detail::HullKernelFactory::checkedAdd(
-                workspace_bytes,
-                detail::HullKernelFactory::checkedProduct(
-                    detail::HullKernelFactory::checkedProduct(
-                        static_cast<std::size_t>(
-                            new_kernel->degree + 1),
-                        static_cast<std::size_t>(2 * DIM)),
-                    sizeof(double)));
-            workspace_bytes = detail::HullKernelFactory::checkedAdd(
-                workspace_bytes,
-                detail::HullKernelFactory::checkedProduct(
-                    static_cast<std::size_t>(
-                        num_source_segments),
-                    sizeof(double)));
-            workspace_bytes = detail::HullKernelFactory::checkedAdd(
-                workspace_bytes,
-                detail::HullKernelFactory::checkedProduct(
-                    detail::HullKernelFactory::checkedProduct(
-                        static_cast<std::size_t>(
-                            num_source_segments),
-                        static_cast<std::size_t>(
-                            new_kernel->leaves_per_segment)),
-                    sizeof(PieceInfo)));
-            if (detail::HullKernelFactory::checkedAdd(new_kernel->memoryBytes(), workspace_bytes) >
-                memory_budget_bytes)
-                throw std::length_error(
-                    "Convex-hull topology exceeds its memory budget.");
-            const std::size_t source_rows = detail::HullKernelFactory::checkedProduct(
-                static_cast<std::size_t>(num_source_segments), static_cast<std::size_t>(source_num_coeffs));
-            if (rows > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
-                source_rows > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
-                rows > static_cast<std::size_t>(std::numeric_limits<Eigen::Index>::max()))
-                throw std::length_error(
-                    "Convex-hull topology is too large for Eigen indices.");
-
+            // Topology is caller-validated; preparation owns all allocation and cache lookup.
             initialized_ = false;
+            kernel_ = detail::HullKernelFactory::acquireKernel(options.basis, source_num_coeffs,
+                options.derivative_order.value(), options.subdivision_depth);
             num_source_segments_ = num_source_segments;
-            kernel_ = new_kernel;
-
-            controls_.resize(static_cast<Eigen::Index>(rows), DIM);
-            source_coefficients_.resize(
-                num_source_segments_ * kernel_->source_num_coeffs, DIM);
+            const int cp = kernel_->degree + 1;
+            const Eigen::Index rows = Eigen::Index(num_source_segments_) * kernel_->stacked_power_to_control.rows();
+            controls_.resize(rows, DIM);
             source_durations_.resize(num_source_segments_);
-            duration_powers_.resize(num_source_segments_, kernel_->degree + 1);
-            normalized_derivative_.resize(kernel_->degree + 1, DIM);
-            normalized_gradient_.resize(kernel_->degree + 1, DIM);
-            pieces_.resize(num_source_segments_ * kernel_->leaves_per_segment);
+            duration_powers_.resize(num_source_segments_, cp);
+            normalized_derivative_.resize(Eigen::Index(num_source_segments_) * cp, DIM);
+            normalized_gradient_.resize(cp, DIM);
+            pieces_.resize(static_cast<std::size_t>(num_source_segments_) * kernel_->leaves_per_segment);
+
+            // Segment ownership and normalized intervals depend only on the prepared topology.
+            for (int segment = 0; segment < num_source_segments_; ++segment)
+                for (int leaf = 0; leaf < kernel_->leaves_per_segment; ++leaf)
+                {
+                    auto &piece = pieces_[segment * kernel_->leaves_per_segment + leaf];
+                    piece = PieceInfo{segment, leaf, kernel_->leaf_begin_fractions(leaf),
+                                      static_cast<double>(leaf + 1) / kernel_->leaves_per_segment,
+                                      0.0, 0.0};
+                }
         }
 
         /** @brief Update numeric data with fixed topology, without allocation or locking.
-         * @param polynomial Valid source; data are copied, so no source lifetime is borrowed.
-         * @throws std::invalid_argument On invalid source/topology; invalidates current numeric state.
-         * @throws std::overflow_error If conversion produces nonfinite controls.
+         * @param polynomial Valid source matching the prepared topology; data are copied.
+         * @pre The workspace is prepared; the caller guarantees source validity and matching topology.
          * @note Requires exclusive workspace access, as does backwardAdd(). */
         template <int MaxCoefficients>
         void update(const PPolyND<DIM, MaxCoefficients> &polynomial)
         {
             initialized_ = false;
-            if (!polynomial.isValid())
-                throw std::invalid_argument(
-                    "Convex-hull conversion requires an initialized PPolyND.");
-            if (!kernel_ || polynomial.numSegments() != num_source_segments_ ||
-                polynomial.coefficientCount() != kernel_->source_num_coeffs)
-                throw std::invalid_argument(
-                    "PPolyND topology does not match configure().");
+            assert(isPrepared());
             update(polynomial.breakpoints(), polynomial.coefficients());
         }
 
-        /** @brief True after topology configuration, even before the first numeric update. */
-        bool isConfigured() const { return bool(kernel_); }
-        /** @brief True only after the latest update produced finite controls. */
+        /** @brief Update with explicit options, preparing storage only when topology or options change.
+         * @pre Valid polynomial and supported options, as required by prepare().
+         * @note Preparation may allocate and synchronize the kernel cache; matching updates do neither. */
+        template <int MaxCoefficients>
+        void update(const PPolyND<DIM, MaxCoefficients> &polynomial, HullOptions options)
+        {
+            if (!matches(polynomial, options)) prepare(polynomial, options);
+            update(polynomial);
+        }
+
+        /** @brief True after topology preparation, even before the first numeric update. */
+        bool isPrepared() const { return bool(kernel_); }
+        /** @brief True after numeric update; arithmetic range is guaranteed by the caller. */
         bool isValid() const { return kernel_ && initialized_; }
         /** @brief Compare topology and conversion options without allocating or locking. */
         template <int MaxCoefficients>
@@ -565,16 +458,17 @@ namespace SplineTrajectory
         }
 
         /** @brief Configure storage; may allocate and synchronize the shared kernel cache.
-         * @throws std::invalid_argument For invalid topology/options; length_error for budget overflow. */
+         * @param polynomial Valid source; only its topology is read during this call.
+         * @param options Supported basis, derivative order and subdivision depth.
+         * @note Topology sizes must fit supported indices and available memory.
+         * @note Requires exclusive workspace access; the source is neither retained nor changed. */
         template <int MaxCoefficients>
-        void configure(const PPolyND<DIM, MaxCoefficients> &polynomial, HullOptions options = {},
-                       std::size_t memory_budget_bytes = kDefaultMemoryBudgetBytes)
+        void prepare(const PPolyND<DIM, MaxCoefficients> &polynomial, HullOptions options = {})
         {
-            if (!polynomial.isValid()) throw std::invalid_argument("Hull configuration requires a valid polynomial");
-            configure(polynomial.numSegments(), polynomial.coefficientCount(), options, memory_budget_bytes);
+            prepare(polynomial.numSegments(), polynomial.coefficientCount(), options);
         }
         ConvexHullBasis basis() const { return kernel_ ? kernel_->basis : ConvexHullBasis::Bezier; }
-        int derivativeOrder() const { return kernel_ ? kernel_->derivative_order : 0; }
+        DerivativeOrder derivativeOrder() const { return kernel_ ? kernel_->derivative_order : 0; }
         int degree() const { return kernel_ ? kernel_->degree : 0; }
         int sourceDegree() const { return kernel_ ? kernel_->source_num_coeffs - 1 : -1; }
         int subdivisionDepth() const { return kernel_ ? kernel_->subdivision_depth : 0; }
@@ -583,91 +477,170 @@ namespace SplineTrajectory
         int numPieces() const { return static_cast<int>(pieces_.size()); }
         int controlsPerPiece() const { return kernel_ ? kernel_->degree + 1 : 0; }
 
-        const CoefficientMatrix &controls() const { return controls_; }
-        const std::vector<PieceInfo> &pieces() const { return pieces_; }
-        const PieceInfo &pieceInfo(int piece_index) const { return pieces_.at(piece_index); }
-        const std::shared_ptr<const ConvexHullKernel> &kernel() const { return kernel_; }
+        const CoefficientMatrix &controls() const & { return controls_; }
+        const CoefficientMatrix &controls() const && = delete;
+        const std::vector<PieceInfo> &pieceInfos() const & { return pieces_; }
+        const std::vector<PieceInfo> &pieceInfos() const && = delete;
+        /** @brief Borrow metadata for a prepared piece.
+         * @param piece_index Index in [0, numPieces()). @return Borrow valid until preparation or update.
+         * @pre The workspace is prepared and the index is in range. */
+        const PieceInfo &pieceInfo(int piece_index) const &
+        { assert(isPrepared()); return pieces_[piece_index]; }
+        const PieceInfo &pieceInfo(int) const && = delete;
 
-        auto pieceControls(int piece_index) const
+        /** @brief Borrow controls of a valid piece without copying.
+         * @param piece_index Index in [0, numPieces()). @return View valid until workspace mutation.
+         * @pre The latest update succeeded; the piece index is in range. */
+        auto pieceControls(int piece_index) const &
         {
-            if (piece_index < 0 || piece_index >= numPieces())
-                throw std::out_of_range("Convex-hull piece index out of range.");
+            assert(isValid());
             return controls_.middleRows(piece_index * controlsPerPiece(), controlsPerPiece());
         }
+        auto pieceControls(int) const && = delete;
 
-        /**
-         * @brief Reverse a scalar objective gradient from hull controls to the
-         *        source PPolyND coefficients and independent segment durations.
-         *
-         * durations is the partial derivative with the local power coefficients
-         * held fixed. It can be passed together with coefficients to a MINCO
-         * spline's backward() method.
-         */
+        /** @brief Allocate and return source coefficient and independent-duration partials.
+         * @param control_gradients Finite partials matching the piece-major rows of controls().
+         * @return Owned gradients; durations holds local physical-time coefficients fixed.
+         * @pre The workspace contains updated controls.
+         * @note Requires exclusive workspace access. Pass both outputs to the spline adjoint. */
         BackwardResult backward(const CoefficientMatrix &control_gradients)
         {
-            if (!isValid()) throw std::logic_error("Cannot backpropagate an invalid workspace");
+            assert(isValid());
             BackwardResult result;
-            result.coefficients = CoefficientMatrix::Zero(
-                num_source_segments_ * kernel_->source_num_coeffs, DIM);
-            result.durations = Eigen::VectorXd::Zero(num_source_segments_);
-            backward(control_gradients, result.coefficients, result.durations);
+            backward(control_gradients, result);
             return result;
         }
 
+        /** @brief Overwrite an owning result, resizing only when its shape changes. */
+        void backward(const CoefficientMatrix &control_gradients, BackwardResult &result)
+        {
+            backward(control_gradients, result.coefficients, result.durations);
+        }
+
+        /** @brief Add geometry partials to a coefficient-gradient view; start_time is unchanged. */
+        template<class GradientView>
+        void backwardAdd(const CoefficientMatrix &control_gradients, GradientView &output)
+        { backwardAdd(control_gradients, output.coefficients, output.durations); }
+
+        /** @brief Add explicit piece-time partials to duration and common-start gradient views. */
+        template<class GradientView>
+        void backwardPieceTimesAdd(const Eigen::Ref<const Eigen::VectorXd> &piece_start_gradients,
+                                   const Eigen::Ref<const Eigen::VectorXd> &piece_duration_gradients,
+                                   GradientView &output) const
+        { backwardPieceTimesAdd(piece_start_gradients, piece_duration_gradients, output.durations, output.start_time); }
+
+        /** @brief Overwrite owning source partials, resizing only when their shape changes.
+         * @param control_gradients Finite partials matching the piece-major rows of controls().
+         * @param[out] coefficient_gradients Source coefficient-shaped output in caller-owned storage.
+         * @param[out] duration_gradients One independent physical-duration partial per source segment.
+         * @pre The workspace contains updated controls.
+         * @note Matching output storage is reused. Inputs/outputs must not alias each other or
+         *       workspace storage. Requires exclusive workspace and output access. */
         void backward(const CoefficientMatrix &control_gradients,
                       CoefficientMatrix &coefficient_gradients,
                       Eigen::VectorXd &duration_gradients)
         {
-            if (!isValid())
-                throw std::logic_error("Cannot backpropagate an uninitialized representation.");
-            if (control_gradients.rows() != controls_.rows() ||
-                control_gradients.cols() != DIM)
-                throw std::invalid_argument("Control-gradient dimensions do not match controls().");
+            assert(isValid());
 
-            if (coefficient_gradients.rows() !=
-                    num_source_segments_ * kernel_->source_num_coeffs ||
-                coefficient_gradients.cols() != DIM)
-            {
-                coefficient_gradients.resize(
-                    num_source_segments_ * kernel_->source_num_coeffs, DIM);
-            }
-            coefficient_gradients.setZero();
-            if (duration_gradients.size() != num_source_segments_)
-                duration_gradients.resize(num_source_segments_);
-            duration_gradients.setZero();
-            backwardAdd(control_gradients, coefficient_gradients,
-                        duration_gradients);
+            coefficient_gradients.setZero(num_source_segments_ * kernel_->source_num_coeffs, DIM);
+            duration_gradients.setZero(num_source_segments_);
+            accumulateControlGradients(control_gradients, coefficient_gradients, duration_gradients);
         }
 
         /**
-         * @brief Allocation-free additive adjoint after configure().
+         * @brief Allocation-free additive adjoint after updating a prepared workspace.
          *
          * The destination gradients must already have the exact topology. They
          * are accumulated rather than cleared, allowing several hull costs and
          * derivative orders to share one later spline backward() call.
-         * @param control_gradients Partials for piece-major control rows.
+         * @param control_gradients Finite partials matching the piece-major rows of controls().
          * @param[in,out] coefficient_gradients Source local-power partials, accumulated in place.
          * @param[in,out] duration_gradients Independent time partials at fixed source coefficients.
-         * @note Mutates scratch storage; requires exclusive workspace access.
+         * @pre The workspace contains updated controls and the caller supplies matching shapes.
+         * @note Inputs/outputs must not alias each other or
+         *       workspace storage. Mutates scratch storage; requires exclusive workspace/output access.
          */
         void backwardAdd(const CoefficientMatrix &control_gradients,
                          Eigen::Ref<CoefficientMatrix> coefficient_gradients,
                          Eigen::Ref<Eigen::VectorXd> duration_gradients)
         {
-            if (!isValid())
-                throw std::logic_error(
-                    "Cannot backpropagate an uninitialized representation.");
-            if (control_gradients.rows() != controls_.rows() ||
-                control_gradients.cols() != DIM)
-                throw std::invalid_argument(
-                    "Control-gradient dimensions do not match controls().");
-            if (coefficient_gradients.rows() !=
-                    num_source_segments_ * kernel_->source_num_coeffs ||
-                coefficient_gradients.cols() != DIM ||
-                duration_gradients.size() != num_source_segments_)
-                throw std::invalid_argument(
-                    "backwardAdd() destinations must be pre-sized.");
+            assert(isValid());
+            accumulateControlGradients(control_gradients, coefficient_gradients, duration_gradients);
+        }
 
+        /**
+         * @brief Add gradients of piece start times and durations to independent
+         * source durations and the common trajectory start time.
+         * @param piece_start_gradients Finite partials, one per hull piece, per second.
+         * @param piece_duration_gradients Finite duration partials, one per hull piece, per second.
+         * @param[in,out] source_duration_gradients Finite accumulated partials, one per source segment.
+         * @param[in,out] source_start_time_gradient Finite accumulated common-start partial, per second.
+         * @pre Caller guarantees matching shapes and exclusive output access.
+         * @pre The workspace contains updated controls and piece times. */
+        void backwardPieceTimesAdd(
+            const Eigen::Ref<const Eigen::VectorXd> &piece_start_gradients,
+            const Eigen::Ref<const Eigen::VectorXd> &piece_duration_gradients,
+            Eigen::Ref<Eigen::VectorXd> source_duration_gradients,
+            double &source_start_time_gradient) const
+        {
+            assert(isValid());
+
+            const double inv_leaves = 1.0 / kernel_->leaves_per_segment;
+            double later_start_sum = 0.0;
+            for (int segment = num_source_segments_ - 1;
+                 segment >= 0; --segment)
+            {
+                double this_start_sum = 0.0;
+                double local_duration_gradient = 0.0;
+                for (int leaf = 0; leaf < kernel_->leaves_per_segment; ++leaf)
+                {
+                    const int piece =
+                        segment * kernel_->leaves_per_segment + leaf;
+                    const double start_gradient =
+                        piece_start_gradients(piece);
+                    this_start_sum += start_gradient;
+                    local_duration_gradient +=
+                        kernel_->leaf_begin_fractions(leaf) *
+                            start_gradient +
+                        piece_duration_gradients(piece) * inv_leaves;
+                }
+                source_duration_gradients(segment) +=
+                    later_start_sum + local_duration_gradient;
+                later_start_sum += this_start_sum;
+            }
+            source_start_time_gradient += later_start_sum;
+        }
+
+        /**
+         * @brief Matrix B such that control = B * normalized_ascending_power.
+         * @param basis Supported Bezier or MINVO basis.
+         * @param degree Nonnegative polynomial degree; MINVO requires degree <= 7.
+         * @return Owned conversion matrix; degree and allocation size are caller preconditions. */
+        static Eigen::MatrixXd powerToControlMatrix(ConvexHullBasis basis, int degree)
+        { return detail::HullKernelFactory::powerToControlMatrix(basis, degree); }
+
+    private:
+        int num_source_segments_{0};
+        bool initialized_{false};
+
+        CoefficientMatrix controls_;
+        Eigen::VectorXd source_durations_;
+        Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> duration_powers_;
+        CoefficientMatrix normalized_gradient_;
+        CoefficientMatrix normalized_derivative_;
+        std::vector<PieceInfo> pieces_;
+        std::shared_ptr<const detail::ConvexHullKernel> kernel_;
+
+        /** @brief Accumulate the hull adjoint using caller-validated shapes and finite partials.
+         * @param control_gradients Borrowed piece-major input partials.
+         * @param[in,out] coefficient_gradients Additive local physical-time coefficient partials.
+         * @param[in,out] duration_gradients Additive duration partials at fixed source coefficients.
+         * @pre The workspace is valid and all arithmetic stays within the caller's working range.
+         * @note Uses exclusive scratch storage; no allocation occurs and buffers must not alias. */
+        void accumulateControlGradients(const CoefficientMatrix &control_gradients,
+                                        Eigen::Ref<CoefficientMatrix> coefficient_gradients,
+                                        Eigen::Ref<Eigen::VectorXd> duration_gradients)
+        {
             const int cp = controlsPerPiece();
             for (int segment = 0; segment < num_source_segments_; ++segment)
             {
@@ -693,103 +666,29 @@ namespace SplineTrajectory
 
                     if (normalized_power > 0)
                     {
-                        const auto source_coefficient =
-                            source_coefficients_.row(
-                                segment * kernel_->source_num_coeffs + k);
                         duration_gradients(segment) +=
-                            (static_cast<double>(normalized_power) *
-                             scale / duration) *
-                            normalized_gradient_.row(normalized_power)
-                                .dot(source_coefficient);
+                            (static_cast<double>(normalized_power) / duration) *
+                            normalized_gradient_.row(normalized_power).dot(
+                                normalized_derivative_.row(segment * cp + normalized_power));
                     }
                 }
             }
         }
 
-        /**
-         * @brief Add gradients of piece start times and durations to independent
-         * source durations and the common trajectory start time.
-         */
-        void backwardPieceTimesAdd(
-            const Eigen::Ref<const Eigen::VectorXd> &piece_start_gradients,
-            const Eigen::Ref<const Eigen::VectorXd> &piece_duration_gradients,
-            Eigen::Ref<Eigen::VectorXd> source_duration_gradients,
-            double &source_start_time_gradient) const
-        {
-            if (!isValid() ||
-                piece_start_gradients.size() != numPieces() ||
-                piece_duration_gradients.size() != numPieces() ||
-                source_duration_gradients.size() != num_source_segments_)
-                throw std::invalid_argument(
-                    "Piece-time gradient dimensions do not match the workspace.");
-
-            double later_start_sum = 0.0;
-            for (int segment = num_source_segments_ - 1;
-                 segment >= 0; --segment)
-            {
-                double this_start_sum = 0.0;
-                double local_duration_gradient = 0.0;
-                for (int leaf = 0; leaf < kernel_->leaves_per_segment; ++leaf)
-                {
-                    const int piece =
-                        segment * kernel_->leaves_per_segment + leaf;
-                    const double start_gradient =
-                        piece_start_gradients(piece);
-                    this_start_sum += start_gradient;
-                    local_duration_gradient +=
-                        kernel_->leaf_begin_fractions(leaf) *
-                            start_gradient +
-                        piece_duration_gradients(piece) /
-                            static_cast<double>(kernel_->leaves_per_segment);
-                }
-                source_duration_gradients(segment) +=
-                    later_start_sum + local_duration_gradient;
-                later_start_sum += this_start_sum;
-            }
-            source_start_time_gradient += later_start_sum;
-        }
-
-        /**
-         * @brief Matrix B such that control = B * normalized_ascending_power.
-         */
-        static Eigen::MatrixXd powerToControlMatrix(ConvexHullBasis basis, int degree)
-        { return detail::HullKernelFactory::powerToControlMatrix(basis, degree); }
-
-    private:
-        int num_source_segments_{0};
-        bool initialized_{false};
-
-        CoefficientMatrix controls_;
-        CoefficientMatrix source_coefficients_;
-        Eigen::VectorXd source_durations_;
-        Eigen::MatrixXd duration_powers_;
-        CoefficientMatrix normalized_gradient_;
-        CoefficientMatrix normalized_derivative_;
-        std::vector<PieceInfo> pieces_;
-        std::shared_ptr<const ConvexHullKernel> kernel_;
-
+        /** @brief Refresh hull controls and adjoint caches at the prepared topology.
+         * @param breakpoints Strictly increasing physical times, one per segment boundary.
+         * @param coefficients Borrowed local-power coefficients; normalized derivatives are retained for the adjoint.
+         * @pre The workspace is prepared and the source matches its topology and numerical range.
+         * @note Requires exclusive workspace access; fixed-topology updates do not allocate. */
         void update(const std::vector<double> &breakpoints,
                     const CoefficientMatrix &coefficients)
         {
-            if (!kernel_ ||
-                static_cast<int>(breakpoints.size()) !=
-                    num_source_segments_ + 1 ||
-                coefficients.rows() !=
-                    num_source_segments_ * kernel_->source_num_coeffs ||
-                coefficients.cols() != DIM)
-                throw std::invalid_argument(
-                    "Convex-hull update dimensions do not match configure().");
-
-            source_coefficients_ = coefficients;
             const int cp = controlsPerPiece();
             for (int segment = 0; segment < num_source_segments_;
                  ++segment)
             {
                 const double duration =
                     breakpoints[segment + 1] - breakpoints[segment];
-                if (!(duration > 0.0) || !std::isfinite(duration))
-                    throw std::invalid_argument(
-                        "PPolyND breakpoints must have finite, strictly positive durations.");
                 source_durations_(segment) = duration;
                 duration_powers_(segment, 0) = 1.0;
                 for (int power = 1; power <= kernel_->degree; ++power)
@@ -797,75 +696,75 @@ namespace SplineTrajectory
                         duration_powers_(segment, power - 1) *
                         duration;
 
-                for (int power = 0; power <= kernel_->degree; ++power)
-                {
-                    const int source_power =
-                        power + kernel_->derivative_order;
-                    normalized_derivative_.row(power) =
-                        kernel_->derivative_factors(power) *
+                // Cache the normalized derivative once for both controls and the time adjoint.
+                auto normalized = normalized_derivative_.middleRows(segment * cp, cp);
+                for (int power = 0; power < cp; ++power)
+                    normalized.row(power) = kernel_->derivative_factors(power) *
                         duration_powers_(segment, power) *
-                        source_coefficients_.row(
-                            segment * kernel_->source_num_coeffs +
-                            source_power);
-                }
+                        coefficients.row(segment * kernel_->source_num_coeffs + power + kernel_->derivative_order);
 
-                const int first_row =
-                    segment * kernel_->leaves_per_segment * cp;
-                // Fixed-dimensional row accumulation avoids small dynamic GEMM setup and
-                // checks each result while it is still local, rather than rescanning all controls.
-                for (int row = 0; row < kernel_->leaves_per_segment * cp; ++row)
+                // Accumulate two adjacent controls in registers. This small, dimension-independent
+                // block avoids packed-matrix overhead and preserves each control's summation order.
+                const auto &transform = kernel_->stacked_power_to_control;
+                const int control_count = kernel_->leaves_per_segment * cp;
+                const int first_row = segment * control_count;
+                int row = 0;
+                for (; row + 1 < control_count; row += 2)
                 {
-                    Vector control = Vector::Zero();
+                    Eigen::Matrix<double, 2, DIM> pair = Eigen::Matrix<double, 2, DIM>::Zero();
                     for (int power = 0; power < cp; ++power)
-                        control.noalias() += kernel_->stacked_power_to_control(row, power) *
-                            normalized_derivative_.row(power).transpose();
-                    if (!control.allFinite()) throw std::overflow_error("Nonfinite hull control");
-                    controls_.row(first_row + row) = control.transpose();
+                        pair.noalias() += transform.template block<2, 1>(row, power) * normalized.row(power);
+                    controls_.template middleRows<2>(first_row + row) = pair;
+                }
+                if (row < control_count)
+                {
+                    RowVector control = RowVector::Zero();
+                    for (int power = 0; power < cp; ++power)
+                        control += transform(row, power) * normalized.row(power);
+                    controls_.row(first_row + row) = control;
                 }
 
+                const double piece_duration = duration / kernel_->leaves_per_segment;
                 for (int leaf = 0; leaf < kernel_->leaves_per_segment;
                      ++leaf)
                 {
-                    const int piece_index =
-                        segment * kernel_->leaves_per_segment + leaf;
-                    const double begin_fraction =
-                        kernel_->leaf_begin_fractions(leaf);
-                    pieces_[piece_index] = PieceInfo{
-                        segment,
-                        leaf,
-                        begin_fraction,
-                        static_cast<double>(leaf + 1) /
-                            static_cast<double>(kernel_->leaves_per_segment),
-                        breakpoints[segment] +
-                            begin_fraction * duration,
-                        duration /
-                            static_cast<double>(kernel_->leaves_per_segment)};
+                    auto &piece = pieces_[segment * kernel_->leaves_per_segment + leaf];
+                    piece.start_time = breakpoints[segment] + piece.source_fraction_begin * duration;
+                    piece.duration = piece_duration;
                 }
             }
             initialized_ = true;
         }
     };
 
+    /** @brief Create an owning Bezier hull for one polynomial or its physical derivative.
+     * @param polynomial Valid source; copied values do not borrow its lifetime.
+     * @param derivative_order Physical derivative order, between zero and the source degree.
+     * @param subdivision_depth Binary subdivision depth in [0, 16].
+     * @return Prepared, updated workspace; may allocate; topology and allocation size are caller preconditions. */
     template <int DIM, int MaxCoefficients>
     inline ConvexHullWorkspace<DIM>
     toBezier(const PPolyND<DIM, MaxCoefficients> &polynomial,
-             int derivative_order = 0,
+             DerivativeOrder derivative_order = Deriv::Pos,
              int subdivision_depth = 0)
     {
         return ConvexHullWorkspace<DIM>::fromPPoly(
-            polynomial, ConvexHullBasis::Bezier,
-            derivative_order, subdivision_depth);
+            polynomial, {ConvexHullBasis::Bezier, derivative_order, subdivision_depth});
     }
 
+    /** @brief Create an owning MINVO hull for a polynomial or derivative of degree zero through seven.
+     * @param polynomial Valid source; copied values do not borrow its lifetime.
+     * @param derivative_order Physical derivative order, between zero and the source degree.
+     * @param subdivision_depth Binary subdivision depth in [0, 16].
+     * @return Prepared, updated workspace; may allocate; topology and allocation size are caller preconditions. */
     template <int DIM, int MaxCoefficients>
     inline ConvexHullWorkspace<DIM>
     toMINVO(const PPolyND<DIM, MaxCoefficients> &polynomial,
-            int derivative_order = 0,
+            DerivativeOrder derivative_order = Deriv::Pos,
             int subdivision_depth = 0)
     {
         return ConvexHullWorkspace<DIM>::fromPPoly(
-            polynomial, ConvexHullBasis::MINVO,
-            derivative_order, subdivision_depth);
+            polynomial, {ConvexHullBasis::MINVO, derivative_order, subdivision_depth});
     }
 }
 

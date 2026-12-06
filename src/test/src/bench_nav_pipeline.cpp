@@ -639,7 +639,7 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
         for (const auto& in: env.opt_inputs) {
             const auto out = opt.optimize(in, *env.esdf);
             ok &= check(
-                out.success && out.trajectory.isInitialized() && std::isfinite(out.cost),
+                out.success && out.trajectory.isValid() && std::isfinite(out.cost),
                 "TrajOptimize success with finite cost"
             );
             const double dur = ma_spline_opt::total_duration(out);
@@ -1123,17 +1123,17 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             nav_rec.has_value() && nav_rec->is_new_trajectory && nav_rec->ma_spline_traj.success,
             "FsmReplan nav mode recovers slightly OOB start within start_oob_recover_dist"
         );
-        if (nav_rec.has_value() && nav_rec->ma_spline_traj.trajectory.isInitialized()) {
-            const auto& tr = nav_rec->ma_spline_traj.trajectory.getTrajectory();
+        if (nav_rec.has_value() && nav_rec->ma_spline_traj.trajectory.isValid()) {
+            const auto& tr = nav_rec->ma_spline_traj.trajectory;
             bool all_inside = true;
-            for (double t = tr.getStartTime(); t <= tr.getEndTime(); t += 0.05) {
+            for (double t = tr.startTime(); t <= tr.endTime(); t += 0.05) {
                 const Eigen::Vector2d pt = tr.evaluate(t, 0).head<2>();
                 if (!nav_gm->isInsideMap(pt)) {
                     all_inside = false;
                     break;
                 }
             }
-            all_inside &= nav_gm->isInsideMap(tr.evaluate(tr.getEndTime(), 0).head<2>());
+            all_inside &= nav_gm->isInsideMap(tr.evaluate(tr.endTime(), 0).head<2>());
             ok &= check(all_inside, "FsmReplan nav recovered trajectory stays strictly inside map");
         }
     }
@@ -2691,7 +2691,7 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             );
             ok &= check(
                 fg_plan.has_value() && fg_plan->ma_spline_traj.success
-                    && fg_plan->ma_spline_traj.trajectory.isInitialized(),
+                    && fg_plan->ma_spline_traj.trajectory.isValid(),
                 "FoldGuard test trajectory through tunnel planned"
             );
             if (fg_plan.has_value() && fg_plan->ma_spline_traj.success) {

@@ -176,8 +176,8 @@ static auto sample_traj_pos(const ma_spline_opt::MAsplineOutput& out, double t) 
     if (t < b.duration) {
         return b.p0 + b.v0 * t + 0.5 * b.acc * t * t;
     }
-    const auto& traj = out.trajectory.getTrajectory();
-    const double ts = out.trajectory.getStartTime() + std::clamp(t - b.duration, 0.0, out.trajectory.getDuration());
+    const auto& traj = out.trajectory;
+    const double ts = traj.startTime() + std::clamp(t - b.duration, 0.0, traj.duration());
     return traj.evaluate(ts, 0).head<2>();
 }
 
@@ -389,7 +389,7 @@ auto FsmReplan::Impl::plan(
     const bool goals_changed = goals_sequence_changed(old_goals_, goals, goal_threshold);
 
     const auto& cur_traj = result_.ma_spline_traj;
-    const bool has_cur_traj = cur_traj.success && cur_traj.trajectory.isInitialized();
+    const bool has_cur_traj = cur_traj.success && cur_traj.trajectory.isValid();
 
     std::vector<utils::RobotState> candidate_goals;
     size_t candidate_active_idx = 0;
@@ -590,7 +590,7 @@ auto FsmReplan::Impl::plan(
         Eigen::Vector2d start_acc = Eigen::Vector2d::Zero();
         bool hot_start = false;
         const auto& last_out = result_.ma_spline_traj;
-        if (last_out.success && last_out.trajectory.isInitialized()) {
+        if (last_out.success && last_out.trajectory.isValid()) {
             const double dur = ma_spline_opt::total_duration(last_out);
             const double best_t = proj_opt.has_value() ? proj_opt->t
                                                        : project_on_trajectory(
@@ -785,7 +785,7 @@ auto FsmReplan::Impl::check_trajectory_collision(
     const grid_map::GridMap& grid_map,
     double hard_clearance
 ) const -> bool {
-    if (!out.success || !out.trajectory.isInitialized()) {
+    if (!out.success || !out.trajectory.isValid()) {
         return true;
     }
 

@@ -182,8 +182,8 @@ public:
     }
 
     inline void
-    visualizeYaw(const SplineTrajectory::QuinticSplineND<3>& trajectory, const std::string& frame_id = "world") {
-        if (!trajectory.isInitialized() || trajectory.getNumSegments() <= 0) return;
+    visualizeYaw(const SplineTrajectory::PPolyND<3, 6>& trajectory, const std::string& frame_id = "world") {
+        if (!trajectory.isValid() || trajectory.numSegments() <= 0) return;
 
         visualization_msgs::msg::MarkerArray marker_array;
 
@@ -193,12 +193,13 @@ public:
         clear_marker.action = visualization_msgs::msg::Marker::DELETEALL;
         marker_array.markers.push_back(clear_marker);
 
-        const auto& waypoints = trajectory.getSpacePoints();
+        const auto& breakpoints = trajectory.breakpoints();
         const auto stamp = node->now();
-        for (Eigen::Index i = 0; i < waypoints.rows(); ++i) {
-            const double x = waypoints(i, 0);
-            const double y = waypoints(i, 1);
-            const double yaw = waypoints(i, 2);
+        for (size_t i = 0; i < breakpoints.size(); ++i) {
+            const Eigen::Vector3d pt = trajectory.evaluate(breakpoints[i], 0);
+            const double x = pt(0);
+            const double y = pt(1);
+            const double yaw = pt(2);
             if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(yaw)) continue;
 
             visualization_msgs::msg::Marker arrow;
@@ -226,12 +227,12 @@ public:
 
         yaw_profile_pub->publish(marker_array);
     }
-    // 可视化 SplineTrajectory::QuinticSplineND<D>
+    // 可视化 SplineTrajectory::PPolyND<D, 6>
     // D=2: (x,y)
     // D=3: 只画前两维 (x,y)，第三维如果是 yaw 不作为 z 使用
     template<int D>
     inline void visualizeSpline(
-        const SplineTrajectory::QuinticSplineND<D>& traj,
+        const SplineTrajectory::PPolyND<D, 6>& traj,
         const std::vector<Eigen::Vector3d>& route,
         const std::string& frame_id = "world",
         const grid_map::GridMap* tunnel_map = nullptr
@@ -309,13 +310,14 @@ public:
         wayPointsMarker.scale.y = 0.35;
         wayPointsMarker.scale.z = 0.35;
 
-        if (traj.isInitialized()) {
-            const auto& wps = traj.getSpacePoints();
+        if (traj.isValid()) {
+            const auto& breakpoints = traj.breakpoints();
 
-            for (int i = 0; i < wps.rows(); ++i) {
+            for (double t: breakpoints) {
+                const Eigen::Matrix<double, D, 1> wp = traj.evaluate(t, 0);
                 geometry_msgs::msg::Point p;
-                p.x = wps(i, 0);
-                p.y = wps(i, 1);
+                p.x = wp(0);
+                p.y = wp(1);
                 p.z = 0.0;
 
                 wayPointsMarker.points.push_back(p);
@@ -335,15 +337,15 @@ public:
         trajMarker.color.b = 1.0;
         trajMarker.scale.x = 0.3;
 
-        if (traj.isInitialized() && traj.getNumSegments() > 0) {
-            const double start_time = traj.getStartTime();
-            const double end_time = traj.getEndTime();
+        if (traj.isValid() && traj.numSegments() > 0) {
+            const double start_time = traj.startTime();
+            const double end_time = traj.endTime();
             const double dt = 0.05;
 
-            Eigen::Matrix<double, D, 1> last_pos = traj.getTrajectory().evaluate(start_time, 0);
+            Eigen::Matrix<double, D, 1> last_pos = traj.evaluate(start_time, 0);
 
             for (double t = start_time + dt; t <= end_time + 1e-6; t += dt) {
-                Eigen::Matrix<double, D, 1> pos = traj.getTrajectory().evaluate(t, 0);
+                Eigen::Matrix<double, D, 1> pos = traj.evaluate(t, 0);
 
                 const Eigen::Vector2d mid(0.5 * (last_pos(0) + pos(0)), 0.5 * (last_pos(1) + pos(1)));
 
@@ -426,7 +428,7 @@ public:
         const std::vector<Eigen::Vector3d>& unfold_pts,
         const std::string& frame_id = "world"
     ) {
-        if (!output.success || !output.trajectory.isInitialized()) return;
+        if (!output.success || !output.trajectory.isValid()) return;
 
         visualizeSpline(output.trajectory, route, frame_id, &map);
         visualizeYaw(output.trajectory, frame_id);
@@ -437,7 +439,7 @@ public:
         const std::vector<Eigen::Vector3d>& route,
         const std::string& frame_id = "world"
     ) {
-        if (output.success && output.trajectory.isInitialized()) {
+        if (output.success && output.trajectory.isValid()) {
             visualizeSpline(output.trajectory, route, frame_id);
             visualizeYaw(output.trajectory, frame_id);
         }
@@ -555,7 +557,7 @@ public:
         waypoints_marker.color.b = 0.0;
         waypoints_marker.color.a = 1.0;
 
-        const auto& breakpoints = traj.getBreakpoints();
+        const auto& breakpoints = traj.breakpoints();
         for (double t: breakpoints) {
             Eigen::Vector2d pos = traj.evaluate(t, 0);
             geometry_msgs::msg::Point p;
@@ -610,14 +612,14 @@ public:
 
         OptPathPub->publish(nav_path);
     };
-    // 将 SplineTrajectory::QuinticSplineND<3> 按固定步长采样后，作为 nav_msgs::Path 发布
+    // 将 SplineTrajectory::PPolyND<3, 6> 按固定步长采样后，作为 nav_msgs::Path 发布
 // D=3 时第 3 维视作 yaw（不作为 z），Path 里只取前两维 (x, y)
-void PubOptPath(const SplineTrajectory::QuinticSplineND<3>& traj, const std::string& frame_id = "world") {
+void PubOptPath(const SplineTrajectory::PPolyND<3, 6>& traj, const std::string& frame_id = "world") {
     if (!OptPathPub) return;
-    if (!traj.isInitialized() || traj.getNumSegments() <= 0) return;
+    if (!traj.isValid() || traj.numSegments() <= 0) return;
 
-    const double t_start = traj.getStartTime();
-    const double t_end   = traj.getEndTime();
+    const double t_start = traj.startTime();
+    const double t_end   = traj.endTime();
     if (!(t_end > t_start)) return;
 
     // 采样步长（可按需调整）
@@ -645,11 +647,11 @@ void PubOptPath(const SplineTrajectory::QuinticSplineND<3>& traj, const std::str
     };
 
     for (double t = t_start; t <= t_end + 1e-6; t += dt) {
-        push_pose(traj.getTrajectory().evaluate(t, 0));
+        push_pose(traj.evaluate(t, 0));
     }
 
     // 保证终点一定被包含（避免因步长未整除而丢掉末端）
-    push_pose(traj.getTrajectory().evaluate(t_end, 0));
+    push_pose(traj.evaluate(t_end, 0));
 
     OptPathPub->publish(nav_path);
 }
@@ -657,7 +659,7 @@ void PubOptPath(const SplineTrajectory::QuinticSplineND<3>& traj, const std::str
 void PubOptPath(SplineTrajectory::PPolyND<2, 6> traj, const std::string& frame_id = "world") {
     if (!OptPathPub) return;
 
-    const auto& breakpoints = traj.getBreakpoints();
+    const auto& breakpoints = traj.breakpoints();
     if (breakpoints.empty()) return;
 
     const double t_start = breakpoints.front();

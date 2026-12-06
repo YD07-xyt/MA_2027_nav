@@ -20,8 +20,10 @@ namespace ma_spline_opt {
 template <typename ESDF>
 class MaSplineTrajectoryOptimizer {
 public:
-    using Opt2D = SplineTrajectory::SplineOptimizer<2>;
-    using Opt3D = SplineTrajectory::SplineOptimizer<3>;
+    using Spline2D = SplineTrajectory::QuinticSplineND<2>;
+    using Spline3D = SplineTrajectory::QuinticSplineND<3>;
+    using Opt2D = SplineTrajectory::SplineOptimizer<Spline2D>;
+    using Opt3D = SplineTrajectory::SplineOptimizer<Spline3D>;
 
     void set_config(const MaSplineOptimizerConfig& config) {
         config_ = config;
@@ -54,21 +56,16 @@ private:
     // ========================================================================
     struct CallbackCtx {
         Opt2D* optimizer = nullptr;
-        Opt2D::OptimizationContext* ctx = nullptr;
-
-        using Spec =
-            decltype(Opt2D::makeEvaluateSpec(std::declval<TimeCost&>(), std::declval<RobotIntegralCost<2, ESDF>&>())
-                         .withWaypointsCost(std::declval<ViaPointsCost&>()));
-
-        Spec* spec = nullptr;
+        MaObjective<Spline2D, ESDF>* objective = nullptr;
     };
 
     static double cost_callback_2d(void* instance, const Eigen::VectorXd& x, Eigen::VectorXd& g) {
         auto* c = static_cast<CallbackCtx*>(instance);
-        return c->optimizer->evaluatePrepared(*c->ctx, x, g, *c->spec);
+        return c->optimizer->evaluate(x, g, *c->objective).cost;
     }
     auto optimize_2d_stage(
-        const SplineTrajectory::SplineOptimizer<2>::ProblemDefinition& problem,
+        const SplineTrajectory::SplineInput<2>& problem,
+        const SplineTrajectory::OptimizationMask& mask,
         const StageOptimizerConfig& stage,
         bool split_esdf,
         const std::vector<ViaPointAnchor>* via_anchors,
@@ -85,20 +82,15 @@ private:
 private:
     struct CallbackCtx3D {
         Opt3D* optimizer = nullptr;
-        Opt3D::OptimizationContext* ctx = nullptr;
-
-        using Spec =
-            decltype(Opt3D::makeEvaluateSpec(std::declval<TimeCost&>(), std::declval<RobotIntegralCost<3, ESDF>&>())
-                         .withWaypointsCost(std::declval<ViaPointsCost&>()));
-
-        Spec* spec = nullptr;
+        MaObjective<Spline3D, ESDF>* objective = nullptr;
     };
     static double cost_callback_3d(void* instance, const Eigen::VectorXd& x, Eigen::VectorXd& g) {
         auto* c = static_cast<CallbackCtx3D*>(instance);
-        return c->optimizer->evaluatePrepared(*c->ctx, x, g, *c->spec);
+        return c->optimizer->evaluate(x, g, *c->objective).cost;
     }
     auto optimize_3d_stage(
-        const SplineTrajectory::SplineOptimizer<3>::ProblemDefinition& problem,
+        const SplineTrajectory::SplineInput<3>& problem,
+        const SplineTrajectory::OptimizationMask& mask,
         const StageOptimizerConfig& stage,
         bool split_esdf,
         const std::vector<ViaPointAnchor>* via_anchors,
@@ -116,10 +108,7 @@ private:
     const ESDF* esdf_ = nullptr;
 
     Opt2D optimizer_2d_;
-    Opt2D::OptimizationContext ctx_2d_;
-
     Opt3D optimizer_3d_;
-    Opt3D::OptimizationContext ctx_3d_;
 };
 
 inline auto
@@ -139,27 +128,19 @@ compute_via_anchor_times(const std::vector<ViaPointAnchor>& anchors, const std::
     return times;
 }
 
-inline auto extend_xy_with_zero_yaw(const SplineTrajectory::QuinticSplineND<2>& xy_spline)
-    -> SplineTrajectory::QuinticSplineND<3> {
-    if (!xy_spline.isInitialized()) return {};
+inline auto extend_xy_with_zero_yaw(const SplineTrajectory::PPolyND<2, 6>& xy_poly)
+    -> SplineTrajectory::PPolyND<3, 6> {
+    if (!xy_poly.isValid()) return {};
 
-    const auto& xy_points = xy_spline.getSpacePoints();
-    Eigen::Matrix<double, Eigen::Dynamic, 3> xy_yaw_points(xy_points.rows(), 3);
-    xy_yaw_points.leftCols<2>() = xy_points;
-    xy_yaw_points.col(2).setZero();
+    const auto& c2 = xy_poly.coefficients();
+    SplineTrajectory::PPolyND<3, 6>::CoefficientMatrix c3(c2.rows(), 3);
+    c3.leftCols<2>() = c2;
+    c3.col(2).setZero();
 
-    const auto& bc2 = xy_spline.getBoundaryConditions();
-    SplineTrajectory::BoundaryConditions<3> bc3;
-    bc3.start_velocity << bc2.start_velocity.x(), bc2.start_velocity.y(), 0.0;
-    bc3.start_acceleration << bc2.start_acceleration.x(), bc2.start_acceleration.y(), 0.0;
-    bc3.end_velocity << bc2.end_velocity.x(), bc2.end_velocity.y(), 0.0;
-    bc3.end_acceleration << bc2.end_acceleration.x(), bc2.end_acceleration.y(), 0.0;
-
-    return SplineTrajectory::QuinticSplineND<3>(
-        xy_spline.getTimeSegments(),
-        xy_yaw_points,
-        xy_spline.getStartTime(),
-        bc3
+    return SplineTrajectory::PPolyND<3, 6>::create(
+        xy_poly.breakpoints(),
+        c3,
+        xy_poly.coefficientCount()
     );
 }
 
@@ -169,11 +150,11 @@ auto MaSplineTrajectoryOptimizer<ESDF>::check_trajectory_collision(
     const ESDF* esdf,
     double safe_distance
 ) ->bool {
-    if (!out.success || !out.trajectory.isInitialized()) return false;
+    if (!out.success || !out.trajectory.isValid()) return false;
 
-    const auto& traj = out.trajectory.getTrajectory();
+    const auto& traj = out.trajectory;
 
-    for (double t = traj.getStartTime(); t <= traj.getEndTime() + 1e-6; t += 0.05) {
+    for (double t = traj.startTime(); t <= traj.endTime() + 1e-6; t += 0.05) {
         Eigen::Vector2d p = traj.evaluate(t, 0).head<2>();
 
         if (esdf && esdf->isCollision(p.x(), p.y(), safe_distance)) {
@@ -242,106 +223,106 @@ auto MaSplineTrajectoryOptimizer<ESDF>::optimize_xy(const MaSplineInput& input) 
         return tl::make_unexpected(MaOptError::TIMED_TRAJ_NULL);
     }
     // 构造 problem
-    std::vector<double> time_points;
-    Eigen::Matrix<double, Eigen::Dynamic, 2> waypoints(timed.size(), 2);
+    const int N = static_cast<int>(timed.size()) - 1;
+    SplineTrajectory::SplineInput<2> problem;
+    problem.start_time = timed.front().t;
+    problem.durations.reserve(N);
+    problem.waypoints.resize(timed.size(), 2);
     for (size_t i = 0; i < timed.size(); ++i) {
-        time_points.push_back(timed[i].t);
-        waypoints.row(i) = timed[i].pos.transpose();
+        problem.waypoints.row(static_cast<Eigen::Index>(i)) = timed[i].pos.transpose();
+        if (i > 0) {
+            problem.durations.push_back(timed[i].t - timed[i - 1].t);
+        }
     }
 
-    SplineTrajectory::BoundaryConditions<2> bc;
-    bc.start_velocity = input.start_vel;
-    bc.end_velocity = input.end_vel;
-    bc.start_acceleration = input.start_acc;
-    bc.end_acceleration = input.end_acc;
-
-    const int N = static_cast<int>(timed.size()) - 1;
+    problem.boundary.start.v = input.start_vel;
+    problem.boundary.end.v = input.end_vel;
+    problem.boundary.start.a = input.start_acc;
+    problem.boundary.end.a = input.end_acc;
 
     SplineTrajectory::OptimizationMask mask;
-    mask.time.assign(N, 1);
+    mask.durations.assign(N, 1);
     mask.waypoints.assign(N + 1, 1);
     mask.waypoints.front() = 0;
     mask.waypoints.back() = 0;
 
-    auto problem = Opt2D::makeProblemFromTimePoints(time_points, waypoints, bc, mask);
     Eigen::VectorXd x;
 
     double cost_stage1 = 0.0;
-    if (!optimize_2d_stage(problem, config_.stage1, false, &input.via_anchors, x, cost_stage1)) {
+    if (!optimize_2d_stage(problem, mask, config_.stage1, false, &input.via_anchors, x, cost_stage1)) {
         logger::warn(logger::traj_opt, "lbfgs opt1 failed");
         return tl::make_unexpected(MaOptError::LBFGS_OPT_FAILED);
     }
 
     const Eigen::VectorXd x_stage1 = x;
     double cost_stage2 = 0.0;
-    if (!optimize_2d_stage(problem, config_.stage2, true, &input.via_anchors, x, cost_stage2)) {
+    if (!optimize_2d_stage(problem, mask, config_.stage2, true, &input.via_anchors, x, cost_stage2)) {
         logger::warn(logger::traj_opt, "lbfgs opt2 failed, keep stage1");
         x = x_stage1;
         cost_stage2 = cost_stage1;
     }
 
     // 同步最终结果
-    auto status = optimizer_2d_.synchronizeWorkingState(ctx_2d_, x);
+    auto status = optimizer_2d_.update(x);
     if (!status) {
         logger::warn(logger::traj_opt, "synchronize owrk state failed");
         return tl::make_unexpected(MaOptError::SYNC_WORKING_STATE_FAILED);
     }
-    SplineTrajectory::QuinticSplineND<2> xy_spline = optimizer_2d_.getWorkingSpline(ctx_2d_);
-    out.trajectory = extend_xy_with_zero_yaw(xy_spline);
-    out.time_segments = ctx_2d_.runtime.state.times;
-    out.start_time = ctx_2d_.runtime.state.start_time;
+    const auto params = optimizer_2d_.parameters();
+    out.trajectory = extend_xy_with_zero_yaw(optimizer_2d_.polynomial());
+    out.time_segments = params.durations;
+    out.start_time = params.start_time;
     out.via_anchor_times = compute_via_anchor_times(input.via_anchors, out.time_segments);
     out.cost = cost_stage2;
-    out.success = out.trajectory.isInitialized();
+    out.success = out.trajectory.isValid();
 
     return out;
 }
 
 template<typename ESDF>
 auto MaSplineTrajectoryOptimizer<ESDF>::optimize_2d_stage(
-    const SplineTrajectory::SplineOptimizer<2>::ProblemDefinition& problem,
+    const SplineTrajectory::SplineInput<2>& problem,
+    const SplineTrajectory::OptimizationMask& mask,
     const StageOptimizerConfig& stage,
     bool split_esdf,
     const std::vector<ViaPointAnchor>* via_anchors,
     Eigen::VectorXd& x,
     double& final_cost
 ) -> bool {
-    Opt2D::OptimizerConfig opt_cfg1;
-    opt_cfg1.rho_energy = stage.rho_energy;
-    opt_cfg1.integral_num_steps = config_.integral_num_steps;
+    SplineTrajectory::OptimizerOptions opt_cfg1;
+    opt_cfg1.energy_weight = stage.rho_energy;
+    opt_cfg1.integration_steps = config_.integral_num_steps;
+    opt_cfg1.mask = mask;
 
-    optimizer_2d_.setConfig(opt_cfg1);
-    auto status1 = optimizer_2d_.prepareContext(problem, ctx_2d_);
+    MaObjective<Spline2D, ESDF> objective1;
+    objective1.parameter.time_cost.w_time = stage.weight_time;
+    objective1.parameter.time_cost.w_mean = stage.weight_mean_time;
+    objective1.parameter.time_cost.mean_lower = stage.mean_lower;
+    objective1.parameter.time_cost.mean_upper = stage.mean_upper;
+    objective1.parameter.time_cost.w_min_time = stage.weight_min_time;
+    objective1.parameter.time_cost.min_time = stage.min_time;
+    objective1.parameter.via_cost.anchors = via_anchors;
+
+    objective1.integral.esdf = esdf_;
+    objective1.integral.split_esdf = split_esdf;
+    objective1.integral.w_obs = stage.weight_obstacle;
+    objective1.integral.safe_distance = config_.safe_distance;
+    objective1.integral.w_vel = stage.weight_vel;
+    objective1.integral.w_acc = stage.weight_acc;
+    objective1.integral.v_max = config_.v_max;
+    objective1.integral.a_max = config_.a_max;
+
+    auto status1 = optimizer_2d_.prepare(problem, opt_cfg1, objective1);
     if (!status1) {
         return false;
     }
     if (x.size() == 0) {
-        x = optimizer_2d_.generateInitialGuess(ctx_2d_);
-    } else if (x.size() != optimizer_2d_.getDimension(ctx_2d_) || !x.allFinite()) {
+        x = optimizer_2d_.initialGuess();
+    } else if (x.size() != optimizer_2d_.decisionDimension() || !x.allFinite()) {
         return false;
     }
 
-    TimeCost time_cost1;
-    time_cost1.w_time = stage.weight_time;
-    time_cost1.w_mean = stage.weight_mean_time;
-    time_cost1.mean_lower = stage.mean_lower;
-    time_cost1.mean_upper = stage.mean_upper;
-    time_cost1.w_min_time = stage.weight_min_time;
-    time_cost1.min_time = stage.min_time;
-
-    RobotIntegralCost<2, ESDF> integral_cost1;
-    integral_cost1.esdf = esdf_;
-    integral_cost1.split_esdf = split_esdf;
-    integral_cost1.w_obs = stage.weight_obstacle;
-    integral_cost1.safe_distance = config_.safe_distance;
-    integral_cost1.w_vel = stage.weight_vel;
-    integral_cost1.w_acc = stage.weight_acc;
-    integral_cost1.v_max = config_.v_max;
-    integral_cost1.a_max = config_.a_max;
-
-    ViaPointsCost via_cost1 {via_anchors};
-    auto spec1 = Opt2D::makeEvaluateSpec(time_cost1, integral_cost1).withWaypointsCost(via_cost1);
-    CallbackCtx cb {&optimizer_2d_, &ctx_2d_, &spec1};
+    CallbackCtx cb {&optimizer_2d_, &objective1};
 
     lbfgs::lbfgs_parameter_t params;
     params.max_iterations = stage.max_iterations;
@@ -368,27 +349,18 @@ auto MaSplineTrajectoryOptimizer<ESDF>::optimize_2d_stage(
 
 template<typename ESDF>
 auto MaSplineTrajectoryOptimizer<ESDF>::optimize_3d_stage(
-    const SplineTrajectory::SplineOptimizer<3>::ProblemDefinition& problem,
+    const SplineTrajectory::SplineInput<3>& problem,
+    const SplineTrajectory::OptimizationMask& mask,
     const StageOptimizerConfig& stage,
     bool split_esdf,
     const std::vector<ViaPointAnchor>* via_anchors,
     Eigen::VectorXd& x,
     double& final_cost
 ) -> bool {
-    Opt3D::OptimizerConfig opt_cfg;
-    opt_cfg.rho_energy = stage.rho_energy;
-    opt_cfg.integral_num_steps = config_.integral_num_steps;
-
-    optimizer_3d_.setConfig(opt_cfg);
-    auto status = optimizer_3d_.prepareContext(problem, ctx_3d_);
-
-    if (!status) return false;
-
-    if (x.size() == 0) {
-        x = optimizer_3d_.generateInitialGuess(ctx_3d_);
-    } else if (x.size() != optimizer_3d_.getDimension(ctx_3d_) || !x.allFinite()) {
-        return false;
-    }
+    SplineTrajectory::OptimizerOptions opt_cfg;
+    opt_cfg.energy_weight = stage.rho_energy;
+    opt_cfg.integration_steps = config_.integral_num_steps;
+    opt_cfg.mask = mask;
 
     //使用 RobotIntegralCost<3>
     /**p.head<2>() 用于 ESDF；
@@ -397,43 +369,43 @@ auto MaSplineTrajectoryOptimizer<ESDF>::optimize_3d_stage(
         v[2] 用于 yaw rate；
         a[2] 用于 yaw acceleration。 
     */
-    RobotIntegralCost<3, ESDF> integral_cost;
+    MaObjective<Spline3D, ESDF> objective;
+    objective.integral.esdf = esdf_;
+    objective.integral.split_esdf = split_esdf;
+    objective.integral.w_obs = stage.weight_obstacle;
+    objective.integral.safe_distance = config_.safe_distance;
 
-    integral_cost.esdf = esdf_;
-    integral_cost.split_esdf = split_esdf;
-    integral_cost.w_obs = stage.weight_obstacle;
-    integral_cost.safe_distance = config_.safe_distance;
+    objective.integral.w_vel = stage.weight_vel;
+    objective.integral.w_acc = stage.weight_acc;
+    objective.integral.v_max = config_.v_max;
+    objective.integral.a_max = config_.a_max;
 
-    integral_cost.w_vel = stage.weight_vel;
-    integral_cost.w_acc = stage.weight_acc;
-    integral_cost.v_max = config_.v_max;
-    integral_cost.a_max = config_.a_max;
-
-    integral_cost.w_yaw_vel = config_.weight_yaw_vel;
-
-    integral_cost.w_yaw_acc = config_.weight_yaw_acc;
-
-    integral_cost.yaw_rate_max = config_.yaw_rate_max;
-
-    integral_cost.yaw_acc_max = config_.yaw_acc_max;
+    objective.integral.w_yaw_vel = config_.weight_yaw_vel;
+    objective.integral.w_yaw_acc = config_.weight_yaw_acc;
+    objective.integral.yaw_rate_max = config_.yaw_rate_max;
+    objective.integral.yaw_acc_max = config_.yaw_acc_max;
 
     //时间代价保持不变
-    TimeCost time_cost;
+    objective.parameter.time_cost.w_time = stage.weight_time;
+    objective.parameter.time_cost.w_mean = stage.weight_mean_time;
+    objective.parameter.time_cost.mean_lower = stage.mean_lower;
+    objective.parameter.time_cost.mean_upper = stage.mean_upper;
+    objective.parameter.time_cost.w_min_time = stage.weight_min_time;
+    objective.parameter.time_cost.min_time = stage.min_time;
+    objective.parameter.via_cost.anchors = via_anchors;
 
-    time_cost.w_time = stage.weight_time;
-    time_cost.w_mean = stage.weight_mean_time;
-    time_cost.mean_lower = stage.mean_lower;
-    time_cost.mean_upper = stage.mean_upper;
-    time_cost.w_min_time = stage.weight_min_time;
-    time_cost.min_time = stage.min_time;
+    auto status = optimizer_3d_.prepare(problem, opt_cfg, objective);
+    if (!status) return false;
 
-    ViaPointsCost via_cost {via_anchors};
-    auto spec = Opt3D::makeEvaluateSpec(time_cost, integral_cost).withWaypointsCost(via_cost);
+    if (x.size() == 0) {
+        x = optimizer_3d_.initialGuess();
+    } else if (x.size() != optimizer_3d_.decisionDimension() || !x.allFinite()) {
+        return false;
+    }
 
     CallbackCtx3D callback_ctx;
     callback_ctx.optimizer = &optimizer_3d_;
-    callback_ctx.ctx = &ctx_3d_;
-    callback_ctx.spec = &spec;
+    callback_ctx.objective = &objective;
 
     lbfgs::lbfgs_parameter_t params;
     params.max_iterations = stage.max_iterations;
@@ -466,69 +438,64 @@ auto MaSplineTrajectoryOptimizer<ESDF>::optimize_xy_yaw_joint(const MaSplineInpu
     if (timed.size() < 2) {
         return tl::make_unexpected(MaOptError::TIMED_TRAJ_NULL);
     }
-    std::vector<double> time_points;
-    time_points.reserve(timed.size());
-
-    Eigen::Matrix<double, Eigen::Dynamic, 3> waypoints(timed.size(), 3);
+    const int N = static_cast<int>(timed.size()) - 1;
+    SplineTrajectory::SplineInput<3> problem;
+    problem.start_time = timed.front().t;
+    problem.durations.reserve(N);
+    problem.waypoints.resize(timed.size(), 3);
 
     const auto yaw_unwrapped = build_unwrapped_yaw(timed);
 
     for (size_t i = 0; i < timed.size(); ++i) {
-        time_points.push_back(timed[i].t);
-        waypoints(i, 0) = timed[i].pos.x();
-        waypoints(i, 1) = timed[i].pos.y();
-        waypoints(i, 2) = yaw_unwrapped[i];
+        problem.waypoints(static_cast<Eigen::Index>(i), 0) = timed[i].pos.x();
+        problem.waypoints(static_cast<Eigen::Index>(i), 1) = timed[i].pos.y();
+        problem.waypoints(static_cast<Eigen::Index>(i), 2) = yaw_unwrapped[i];
+        if (i > 0) {
+            problem.durations.push_back(timed[i].t - timed[i - 1].t);
+        }
     }
 
     //构造三维边界条件
-    SplineTrajectory::BoundaryConditions<3> bc;
-
-    bc.start_velocity << input.start_vel.x(), input.start_vel.y(), input.start_yaw_rate;
-
-    bc.start_acceleration << input.start_acc.x(), input.start_acc.y(), input.start_yaw_acc;
-
-    bc.end_velocity << input.end_vel.x(), input.end_vel.y(), input.end_yaw_rate;
-
-    bc.end_acceleration << input.end_acc.x(), input.end_acc.y(), input.end_yaw_acc;
+    problem.boundary.start.v << input.start_vel.x(), input.start_vel.y(), input.start_yaw_rate;
+    problem.boundary.start.a << input.start_acc.x(), input.start_acc.y(), input.start_yaw_acc;
+    problem.boundary.end.v << input.end_vel.x(), input.end_vel.y(), input.end_yaw_rate;
+    problem.boundary.end.a << input.end_acc.x(), input.end_acc.y(), input.end_yaw_acc;
 
     //构造优化 mask
-    const int N = static_cast<int>(timed.size()) - 1;
-
     SplineTrajectory::OptimizationMask mask;
-    mask.time.assign(N, 1);
+    mask.durations.assign(N, 1);
     mask.waypoints.assign(N + 1, 1);
 
     // 起点、终点固定
     mask.waypoints.front() = 0;
     mask.waypoints.back() = 0;
 
-    //构建问题
-    auto problem = Opt3D::makeProblemFromTimePoints(time_points, waypoints, bc, mask);
     Eigen::VectorXd x;
 
     double cost_stage1 = 0.0;
-    if (!optimize_3d_stage(problem, config_.stage1, false, &input.via_anchors, x, cost_stage1)) {
+    if (!optimize_3d_stage(problem, mask, config_.stage1, false, &input.via_anchors, x, cost_stage1)) {
         return tl::make_unexpected(MaOptError::LBFGS_OPT_FAILED);
     }
 
     const Eigen::VectorXd x_stage1 = x;
     double cost_stage2 = 0.0;
-    if (!optimize_3d_stage(problem, config_.stage2, true, &input.via_anchors, x, cost_stage2)) {
+    if (!optimize_3d_stage(problem, mask, config_.stage2, true, &input.via_anchors, x, cost_stage2)) {
         logger::warn(logger::traj_opt, "lbfgs opt2 failed, keep stage1");
         x = x_stage1;
         cost_stage2 = cost_stage1;
     }
 
-    auto status = optimizer_3d_.synchronizeWorkingState(ctx_3d_, x);
+    auto status = optimizer_3d_.update(x);
     if (!status) {
         return tl::make_unexpected(MaOptError::SYNC_WORKING_STATE_FAILED);
     }
-    out.trajectory = optimizer_3d_.getWorkingSpline(ctx_3d_);
-    out.time_segments = ctx_3d_.runtime.state.times;
-    out.start_time = ctx_3d_.runtime.state.start_time;
+    const auto params = optimizer_3d_.parameters();
+    out.trajectory = optimizer_3d_.copyPolynomial();
+    out.time_segments = params.durations;
+    out.start_time = params.start_time;
     out.via_anchor_times = compute_via_anchor_times(input.via_anchors, out.time_segments);
     out.cost = cost_stage2;
-    out.success = out.trajectory.isInitialized();
+    out.success = out.trajectory.isValid();
     return out;
 }
 } // namespace ma_spline_opt

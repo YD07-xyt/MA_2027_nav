@@ -54,23 +54,19 @@ struct RobotIntegralCost
         }
     }
 
+    static constexpr int kDerivativeOrder = 2;
+
     double operator()(
         const SplineTrajectory::IntegralPointInfo& /*point*/,
-        const Eigen::Matrix<double, DIM, 1>& p,
-        const Eigen::Matrix<double, DIM, 1>& v,
-        const Eigen::Matrix<double, DIM, 1>& a,
-        const Eigen::Matrix<double, DIM, 1>& /*j*/,
-        const Eigen::Matrix<double, DIM, 1>& /*s*/,
-        Eigen::Matrix<double, DIM, 1>& gp,
-        Eigen::Matrix<double, DIM, 1>& gv,
-        Eigen::Matrix<double, DIM, 1>& ga,
-        Eigen::Matrix<double, DIM, 1>& /*gj*/,
-        Eigen::Matrix<double, DIM, 1>& /*gs*/,
-        double& /*gt*/) const
+        const SplineTrajectory::IntegralState<DIM>& state,
+        SplineTrajectory::IntegralGradient<DIM>& gradient) const
     {
-        gp.setZero();
-        gv.setZero();
-        ga.setZero();
+        const auto& p = state.p;
+        const auto& v = state.v;
+        const auto& a = state.a;
+        auto& gp = gradient.p;
+        auto& gv = gradient.v;
+        auto& ga = gradient.a;
 
         double cost = 0.0;
 
@@ -192,8 +188,6 @@ struct TimeCost
         const std::vector<double>& Ts,
         Eigen::VectorXd& grad) const
     {
-        grad.setZero(Ts.size());
-
         double cost = 0.0;
 
         for (size_t i = 0; i < Ts.size(); ++i)
@@ -306,6 +300,28 @@ struct ViaPointsCost {
 
         return cost;
     }
+};
+
+template <typename Spline>
+struct MaParameterCost {
+    TimeCost time_cost;
+    ViaPointsCost via_cost;
+
+    double operator()(
+        const SplineTrajectory::ParameterView<Spline>& state,
+        SplineTrajectory::ParameterGradientView<Spline>& gradient) const
+    {
+        double cost = 0.0;
+        cost += time_cost(state.durations, gradient.durations);
+        cost += via_cost(state.waypoints, gradient.waypoints);
+        return cost;
+    }
+};
+
+template <typename Spline, typename ESDF>
+struct MaObjective {
+    RobotIntegralCost<Spline::kDimension, ESDF> integral;
+    MaParameterCost<Spline> parameter;
 };
 
 } // namespace ma_spline_opt

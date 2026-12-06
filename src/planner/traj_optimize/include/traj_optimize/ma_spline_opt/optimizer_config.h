@@ -99,8 +99,8 @@ struct MAsplineOutput {
     std::vector<double> time_segments;
     double start_time = 0.0;
 
-    //SplineTrajectory::QuinticSplineND<2> xy_spline;
-    SplineTrajectory::QuinticSplineND<3> trajectory;//xy_yaw_spline;
+    // 独立值语义多项式快照（x, y, yaw），跨线程只读采样安全；OMNI_XY 模式下第 3 维恒为 0。
+    SplineTrajectory::PPolyND<3, 6> trajectory;
 
     BrakeSegment brake; // 刹车段在前，样条从刹停点开始
     // 各中间途径点在执行轨迹局部时间轴上的时刻 (s)；优化器输出相对样条起点，拼入刹车段后由调用方偏移 brake.duration
@@ -112,7 +112,7 @@ struct MAsplineOutput {
 
 // 刹车段 + 样条的总时长
 inline double total_duration(const MAsplineOutput& out) {
-    const double spline_dur = out.trajectory.isInitialized() ? out.trajectory.getDuration() : 0.0;
+    const double spline_dur = out.trajectory.isValid() ? out.trajectory.duration() : 0.0;
     return out.brake.duration + spline_dur;
 }
 
@@ -132,8 +132,8 @@ inline void sample_xy(
         a = b.acc;
         return;
     }
-    const auto& traj = out.trajectory.getTrajectory();
-    const double ts = out.trajectory.getStartTime() + std::clamp(t - b.duration, 0.0, out.trajectory.getDuration());
+    const auto& traj = out.trajectory;
+    const double ts = traj.startTime() + std::clamp(t - b.duration, 0.0, traj.duration());
     p = traj.evaluate(ts, 0).head<2>();
     v = traj.evaluate(ts, 1).head<2>();
     a = traj.evaluate(ts, 2).head<2>();

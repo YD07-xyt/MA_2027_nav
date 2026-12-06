@@ -280,7 +280,7 @@ auto first_dir(const std::vector<Eigen::Vector2d>& path) -> Eigen::Vector2d {
 
 auto evaluate(const ma_spline_opt::MAsplineOutput& out, const minco_opt::GridMapESDF& esdf,
               const ma_spline_opt::MaSplineOptimizerConfig& cfg, Metrics& m) -> void {
-    m.success = out.success && out.trajectory.isInitialized();
+    m.success = out.success && out.trajectory.isValid();
     if (!m.success) return;
     m.cost = out.cost;
     m.duration = ma_spline_opt::total_duration(out);

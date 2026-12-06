@@ -570,7 +570,7 @@ void GlobalPlanner2d::plan_omni() {
 
     // 新轨迹下发：通过不可变快照原子交接给 control 组，由控制回调独占更新 MPC、游标与急停状态。
     if (path_result.is_new_trajectory && path_result.ma_spline_traj.success
-        && path_result.ma_spline_traj.trajectory.isInitialized())
+        && path_result.ma_spline_traj.trajectory.isValid())
     {
         auto new_traj = std::make_shared<control::MaSplineTrajectoryInterface>(path_result.ma_spline_traj);
         {

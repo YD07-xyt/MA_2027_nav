@@ -64,7 +64,7 @@ public:
         : output_(std::move(output)) {}
 
     bool validImpl() const {
-        return output_.success && output_.trajectory.isInitialized();
+        return output_.success && output_.trajectory.isValid();
     }
 
 

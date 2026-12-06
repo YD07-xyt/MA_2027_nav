@@ -17,6 +17,7 @@ images/output/traj_optimize/*.json
 docs/架构图
 .dsh
 .ocr_tmp
+.playwright-mcp
 docs/ai_refactor_records
 __pycache__/
 *.pyc
