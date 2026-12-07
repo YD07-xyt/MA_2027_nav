@@ -2,7 +2,7 @@
 
 #include "map/core/grid_map.hpp"
 #include "map/ma_map.hpp"
-#include "traj_optimize/ma_spline_opt/SplineTrajectory/SplineTrajectory.hpp"
+#include "SplineTrajectory/SplineTrajectory.hpp"
 #include "traj_optimize/ma_spline_opt/optimizer_config.h"
 
 #include <geometry_msgs/msg/point.hpp>

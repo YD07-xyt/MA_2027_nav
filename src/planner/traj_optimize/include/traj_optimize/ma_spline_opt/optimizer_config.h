@@ -1,7 +1,7 @@
 #pragma once
 
 #include "path_planning/post_processing.h"
-#include "traj_optimize/ma_spline_opt/SplineTrajectory/SplineTrajectory.hpp"
+#include "SplineTrajectory/SplineTrajectory.hpp"
 #include "utils/logger.hpp"
 
 #include <Eigen/Core>

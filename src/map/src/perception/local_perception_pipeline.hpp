@@ -9,6 +9,8 @@
 #include "map/perception/sensor_model.hpp"
 #include "utils/clock.hpp"
 
+#include <pcl/point_cloud.h>
+
 #include <atomic>
 #include <cstdint>
 #include <limits>

@@ -43,6 +43,7 @@
 
 #include <Eigen/Core>
 #include <benchmark/benchmark.h>
+#include <pcl/point_cloud.h>
 #include <spdlog/spdlog.h>
 
 #include <fcntl.h>

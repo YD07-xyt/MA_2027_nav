@@ -4,16 +4,42 @@
 #include <yaml-cpp/yaml.h>
 
 #include <cmath>
+#include <cstddef>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace utils::yaml_config {
 
-// 纯 C++ YAML 参数读取与校验工具（不依赖 ROS 或上层规划头文件，供 ros2 与离线测试共享）。
+// 纯 C++ YAML 参数读取与校验工具（不依赖 ROS 或上层规划头文件，供 ros2、map 与离线测试共享）。
+
+inline YAML::Node find_path(const YAML::Node& root, std::string_view path) {
+    YAML::Node cur = root;
+    size_t pos = 0;
+    while (pos < path.size()) {
+        const size_t slash = path.find('/', pos);
+        const std::string_view seg =
+            (slash == std::string_view::npos) ? path.substr(pos) : path.substr(pos, slash - pos);
+        pos = (slash == std::string_view::npos) ? path.size() : slash + 1;
+        if (seg.empty()) continue;
+        if (!cur || !cur.IsMap()) return {};
+        cur = cur[std::string(seg)];
+        if (!cur || cur.IsNull()) return {};
+    }
+    return cur;
+}
+
+inline YAML::Node child_map(const YAML::Node& parent, const char* key) {
+    if (!parent || !parent.IsMap()) return {};
+    const YAML::Node child = parent[key];
+    return (child && child.IsMap()) ? child : YAML::Node {};
+}
 
 template<typename T>
 inline void read_opt(const YAML::Node& node, const char* key, T& dst) {
-    if (node && node[key]) dst = node[key].as<T>();
+    if (!node || !node.IsMap()) return;
+    const YAML::Node val = node[key];
+    if (val && !val.IsNull()) dst = val.as<T>();
 }
 
 inline void read_finite(const YAML::Node& node, const char* key, double& dst, const char* full_key) {
@@ -54,7 +80,7 @@ inline void read_non_empty(const YAML::Node& node, const char* key, std::string&
 template<int N>
 inline Eigen::Matrix<double, N, 1> load_vector(const YAML::Node& node) {
     Eigen::Matrix<double, N, 1> vec = Eigen::Matrix<double, N, 1>::Zero();
-    if (!node.IsDefined() || !node.IsSequence() || static_cast<int>(node.size()) != N) return vec;
+    if (!node.IsDefined() || !node.IsSequence() || node.size() != static_cast<size_t>(N)) return vec;
     for (int i = 0; i < N; ++i) {
         vec(i) = node[i].as<double>();
     }
@@ -65,7 +91,7 @@ template<int N>
 inline Eigen::Matrix<double, N, 1> load_vector_checked(const YAML::Node& node, const char* full_key) {
     Eigen::Matrix<double, N, 1> vec = Eigen::Matrix<double, N, 1>::Zero();
     if (!node.IsDefined()) return vec;
-    if (!node.IsSequence() || static_cast<int>(node.size()) != N) {
+    if (!node.IsSequence() || node.size() != static_cast<size_t>(N)) {
         throw std::invalid_argument(std::string(full_key) + " must be a sequence of " + std::to_string(N) + " numbers");
     }
     for (int i = 0; i < N; ++i) {
@@ -81,17 +107,17 @@ template<int N>
 inline Eigen::Matrix<double, N, N> load_matrix(const YAML::Node& node) {
     Eigen::Matrix<double, N, N> mat = Eigen::Matrix<double, N, N>::Zero();
     if (!node.IsDefined() || !node.IsSequence()) return mat;
-    const int sz = static_cast<int>(node.size());
-    if (sz == N * N) {
+    const size_t sz = node.size();
+    if (sz == static_cast<size_t>(N * N)) {
         for (int i = 0; i < N; ++i) {
             for (int j = 0; j < N; ++j) {
                 mat(i, j) = node[i * N + j].as<double>();
             }
         }
-    } else if (sz == N) {
+    } else if (sz == static_cast<size_t>(N)) {
         bool nested = true;
         for (int i = 0; i < N; ++i) {
-            if (!node[i].IsSequence() || static_cast<int>(node[i].size()) != N) {
+            if (!node[i].IsSequence() || node[i].size() != static_cast<size_t>(N)) {
                 nested = false;
                 break;
             }

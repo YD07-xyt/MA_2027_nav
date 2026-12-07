@@ -13,6 +13,7 @@
 //   <out_prefix>_saved.pgm / .yaml / .terrain.bin  建图模式 save_explored_map 结果
 //   stdout                   汇总：轨迹扫过的格中最终被判障碍的数量（车走过的地方不应是障碍）
 #include "map/ma_map.hpp"
+#include <pcl/point_cloud.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
