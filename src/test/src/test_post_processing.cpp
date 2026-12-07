@@ -19,6 +19,7 @@
 #include "cv_show.hpp"
 #include "path_planning/post_processing.h"
 #include "path_planning/search/jps.h"
+#include "test_common.hpp"
 #include "utils/logger.hpp"
 #include "utils/planner_yaml_config.hpp"
 
@@ -32,27 +33,29 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
-#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #ifndef ROOT_DIR
-#define ROOT_DIR "./"
+    #define ROOT_DIR "./"
 #endif
 
 namespace {
 
 namespace viz = test_utils::viz;
+using test_utils::median;
+using test_utils::ms_since;
+using test_utils::Query;
 using viz::strf;
 using PostProc = path_planning::PathPostProcessing;
 
 // ---------------- 测试参数 ----------------
-constexpr double kResolution = 0.05;  // 560x300 像素 <-> 28m x 15m 场地
-constexpr int kNumQueries = 20;       // 每张地图的查询数
+constexpr double kResolution = 0.05; // 560x300 像素 <-> 28m x 15m 场地
+constexpr int kNumQueries = 20; // 每张地图的查询数
 constexpr double kMinQueryDist = 8.0; // 起终点最小直线距离(m)
-constexpr int kRepeat = 21;           // 每阶段重复次数(取中位数)
+constexpr int kRepeat = 21; // 每阶段重复次数(取中位数)
 constexpr int kTimeoutMs = 2000;
 constexpr unsigned kSeed = 42;
 constexpr double kDrawScale = 2.0;
@@ -64,16 +67,11 @@ const std::vector<std::string> kMapNames = {"rmuc2024", "rmuc2025"};
 
 const cv::Scalar kColorPoint = viz::kRed; // 后处理输出的点
 const cv::Scalar kColorLine = viz::kBlue; // 后处理输出点之间的连线
-const cv::Scalar kColorRaw = viz::kGray;  // JPS 原始路径
+const cv::Scalar kColorRaw = viz::kGray; // JPS 原始路径
 
 constexpr int kNumStages = 4;
 const std::array<std::string, kNumStages> kStageNames = {"optimize_path", "sample_states", "timing", "fill_info"};
 const std::array<cv::Scalar, kNumStages> kStageColors = {viz::kRed, viz::kBlue, viz::kGreen, viz::kOrange};
-
-struct Query {
-    Eigen::Vector2d start;
-    Eigen::Vector2d goal;
-};
 
 struct Result {
     bool ok = false;
@@ -81,8 +79,8 @@ struct Result {
     double total_ms = 0.0;
     PostProc::Trajectory traj;
     bool line_free = true; // 剪枝后相邻点连线无碰撞
-    bool count_ok = true;  // timed_trajectory 段数在范围内
-    bool time_ok = true;   // 总时长 > 0 且时间严格递增
+    bool count_ok = true; // timed_trajectory 段数在范围内
+    bool time_ok = true; // 总时长 > 0 且时间严格递增
 };
 
 struct Case {
@@ -113,78 +111,6 @@ auto load_params(const std::string& path) -> PostProc::PathPostProcessingParams 
     return p;
 }
 
-// 采样起终点:自由栅格(ESDF 留出一格余量)、直线距离足够远、JPS 可达。
-auto sample_queries(Case& c, double safe, std::mt19937& rng) -> void {
-    const auto& m = *c.map;
-    const auto& gm = m.grid_map();
-    std::vector<Eigen::Vector2d> free_cells;
-    for (int row = 0; row < m.height(); ++row) {
-        for (int col = 0; col < m.width(); ++col) {
-            const Eigen::Vector2d p = m.pixel_to_world(col, row);
-            if (gm.getDistance(p) >= safe + kResolution) free_cells.push_back(p);
-        }
-    }
-    c.queries.clear();
-    c.raw_paths.clear();
-    if (free_cells.empty()) return;
-    std::uniform_int_distribution<size_t> pick(0, free_cells.size() - 1);
-    for (int attempt = 0; attempt < kNumQueries * 200 && static_cast<int>(c.queries.size()) < kNumQueries;
-         ++attempt) {
-        const Query q {free_cells[pick(rng)], free_cells[pick(rng)]};
-        if ((q.goal - q.start).norm() < kMinQueryDist) continue;
-        auto path = c.jps.jps_search(gm, q.start, q.goal, kTimeoutMs);
-        if (path.size() < 2) continue; // 不连通
-        c.queries.push_back(q);
-        c.raw_paths.push_back(std::move(path));
-    }
-}
-
-auto median(std::vector<double> v) -> double {
-    if (v.empty()) return NAN;
-    std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
-    return v[v.size() / 2];
-}
-
-auto ms_since(std::chrono::steady_clock::time_point t0) -> double {
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-}
-
-// 跑一次完整后处理（与 path_planning.cpp 的调用顺序一致）
-auto run_pipeline(
-    PostProc& post,
-    const grid_map::GridMap& gm,
-    const Query& q,
-    const std::vector<Eigen::Vector2d>& raw,
-    std::array<double, kNumStages>* stage_ms
-) -> PostProc::Trajectory {
-    PostProc::Trajectory traj;
-    traj.raw_path = raw;
-
-    auto t0 = std::chrono::steady_clock::now();
-    traj.optimized_path = post.optimize_path(gm, traj.raw_path);
-    if (stage_ms) (*stage_ms)[0] = ms_since(t0);
-
-    t0 = std::chrono::steady_clock::now();
-    traj.path_states = post.sample_path_states(traj.optimized_path);
-    if (stage_ms) (*stage_ms)[1] = ms_since(t0);
-
-    t0 = std::chrono::steady_clock::now();
-    post.assign_trajectory_timing(traj);
-    if (stage_ms) (*stage_ms)[2] = ms_since(t0);
-
-    t0 = std::chrono::steady_clock::now();
-    post.fill_additional_trajectory_info(traj, q.start, q.goal, 0.0, 0.0);
-    if (stage_ms) (*stage_ms)[3] = ms_since(t0);
-    return traj;
-}
-
-auto timed_points(const PostProc::Trajectory& traj) -> std::vector<Eigen::Vector2d> {
-    std::vector<Eigen::Vector2d> pts;
-    pts.reserve(traj.timed_trajectory.size());
-    for (const auto& tp: traj.timed_trajectory) pts.emplace_back(tp.state.x(), tp.state.y());
-    return pts;
-}
-
 auto run_case(Case& c, const PostProc::PathPostProcessingParams& p) -> void {
     c.results.clear();
     const auto& gm = c.map->grid_map();
@@ -194,7 +120,7 @@ auto run_case(Case& c, const PostProc::PathPostProcessingParams& p) -> void {
         std::vector<double> totals;
         for (int k = 0; k < kRepeat; ++k) {
             std::array<double, kNumStages> st {};
-            auto traj = run_pipeline(c.post, gm, c.queries[qi], c.raw_paths[qi], &st);
+            auto traj = test_utils::run_post_process_pipeline(c.post, gm, c.queries[qi], c.raw_paths[qi], &st);
             double sum = 0.0;
             for (int s = 0; s < kNumStages; ++s) {
                 samples[s].push_back(st[s]);
@@ -203,7 +129,8 @@ auto run_case(Case& c, const PostProc::PathPostProcessingParams& p) -> void {
             totals.push_back(sum);
             if (k == 0) r.traj = std::move(traj);
         }
-        for (int s = 0; s < kNumStages; ++s) r.stage_ms[s] = median(samples[s]);
+        for (int s = 0; s < kNumStages; ++s)
+            r.stage_ms[s] = median(samples[s]);
         r.total_ms = median(totals);
 
         const auto& t = r.traj;
@@ -228,61 +155,52 @@ auto draw_query_panel(const Case& c, size_t qi) -> cv::Mat {
     cv::Mat img = viz::base_image(m, kDrawScale);
     const auto& r = c.results[qi];
     const auto& q = c.queries[qi];
-    const auto pts = timed_points(r.traj);
+    const auto pts = test_utils::timed_points(r.traj);
 
     viz::draw_path(img, m, c.raw_paths[qi], kColorRaw, 1, false, kDrawScale);
     viz::draw_path(img, m, pts, kColorLine, 2, false, kDrawScale);
     viz::draw_points(img, m, pts, kColorPoint, 4, kDrawScale);
     viz::draw_start_goal(img, m, q.start, q.goal, kDrawScale);
 
-    viz::draw_label(img, c.name + "  query #" + std::to_string(qi) + "  (green=start, magenta=goal, gray=JPS raw)",
-                    {8, 20}, viz::kBlack);
-    viz::draw_label(img,
-                    "points(red) " + std::to_string(pts.size()) + "  lines(blue)   raw " +
-                        std::to_string(c.raw_paths[qi].size()) + " -> pruned " +
-                        std::to_string(r.traj.optimized_path.size()),
-                    {8, 42}, kColorLine);
-    viz::draw_label(img,
-                    "len " + strf("%.2f m", r.traj.total_length) + "  T " + strf("%.2f s", r.traj.total_time) +
-                        "  post " + strf("%.3f ms", r.total_ms),
-                    {8, 64}, kColorPoint);
-    viz::draw_frame(img);
+    test_utils::finish_panel(
+        img,
+        {
+            {c.name + "  query #" + std::to_string(qi) + "  (green=start, magenta=goal, gray=JPS raw)", viz::kBlack},
+            {"points(red) " + std::to_string(pts.size()) + "  lines(blue)   raw "
+                 + std::to_string(c.raw_paths[qi].size()) + " -> pruned "
+                 + std::to_string(r.traj.optimized_path.size()),
+             kColorLine},
+            {"len " + strf("%.2f m", r.traj.total_length) + "  T " + strf("%.2f s", r.traj.total_time) + "  post "
+                 + strf("%.3f ms", r.total_ms),
+             kColorPoint},
+        }
+    );
     return img;
-}
-
-// 选直线距离最长的 4 组查询拼成 2x2
-auto draw_mosaic(const Case& c) -> cv::Mat {
-    std::vector<size_t> idx(c.queries.size());
-    std::iota(idx.begin(), idx.end(), 0);
-    std::sort(idx.begin(), idx.end(), [&](size_t l, size_t r) {
-        return (c.queries[l].goal - c.queries[l].start).norm() > (c.queries[r].goal - c.queries[r].start).norm();
-    });
-    idx.resize(std::min<size_t>(4, idx.size()));
-    std::vector<cv::Mat> panels;
-    for (size_t i: idx) panels.push_back(draw_query_panel(c, i));
-    return viz::mosaic_2x2(std::move(panels));
 }
 
 auto stage_series(const std::vector<Result>& rs) -> std::vector<viz::Series> {
     std::vector<viz::Series> out;
     for (int s = 0; s < kNumStages; ++s) {
-        viz::Series ser {kStageNames[s], kStageColors[s], {}};
-        for (const auto& r: rs) ser.values.push_back(r.ok ? r.stage_ms[s] : NAN);
-        out.push_back(std::move(ser));
+        out.push_back(
+            {kStageNames[s],
+             kStageColors[s],
+             test_utils::to_series(
+                 rs,
+                 [](const Result& r) { return r.ok; },
+                 [s](const Result& r) { return r.stage_ms[s]; }
+             )}
+        );
     }
     return out;
 }
 
 // s < 0 表示总耗时
 auto mean_stage(const std::vector<Result>& rs, int s) -> double {
-    double sum = 0.0;
-    int n = 0;
-    for (const auto& r: rs) {
-        if (!r.ok) continue;
-        sum += s < 0 ? r.total_ms : r.stage_ms[s];
-        ++n;
-    }
-    return n > 0 ? sum / n : NAN;
+    return test_utils::mean_where(
+        rs,
+        [](const Result& r) { return r.ok; },
+        [s](const Result& r) { return s < 0 ? r.total_ms : r.stage_ms[s]; }
+    );
 }
 
 auto write_csv(const std::vector<std::unique_ptr<Case>>& cases) -> void {
@@ -298,9 +216,10 @@ auto write_csv(const std::vector<std::unique_ptr<Case>>& cases) -> void {
             const auto& t = r.traj;
             f << c->name << ',' << i << ',' << q.start.x() << ',' << q.start.y() << ',' << q.goal.x() << ','
               << q.goal.y() << ',' << r.ok << ',' << c->raw_paths[i].size() << ',' << t.optimized_path.size() << ','
-              << t.timed_trajectory.size() << ',' << t.total_length << ',' << t.weighted_length << ','
-              << t.total_time << ',' << r.line_free << ',' << r.count_ok << ',' << r.time_ok;
-            for (int s = 0; s < kNumStages; ++s) f << ',' << r.stage_ms[s];
+              << t.timed_trajectory.size() << ',' << t.total_length << ',' << t.weighted_length << ',' << t.total_time
+              << ',' << r.line_free << ',' << r.count_ok << ',' << r.time_ok;
+            for (int s = 0; s < kNumStages; ++s)
+                f << ',' << r.stage_ms[s];
             f << ',' << r.total_ms << '\n';
         }
     }
@@ -321,8 +240,12 @@ auto print_summary(const Case& c) -> int {
         std::printf("  %-14s mean %.4f ms\n", kStageNames[s].c_str(), mean_stage(c.results, s));
     }
     std::printf("  %-14s mean %.4f ms\n", "total", mean_stage(c.results, -1));
-    std::printf("  checks: line collision %d, segment count out of range %d, bad timing %d\n", line_bad, count_bad,
-                time_bad);
+    std::printf(
+        "  checks: line collision %d, segment count out of range %d, bad timing %d\n",
+        line_bad,
+        count_bad,
+        time_bad
+    );
     return (static_cast<int>(c.queries.size()) - ok) + line_bad + count_bad + time_bad;
 }
 
@@ -342,40 +265,35 @@ int main(int argc, char** argv) {
         std::printf("failed to load %s: %s\n", kConfigPath.c_str(), e.what());
         return 1;
     }
-    std::printf("params (%s): safe %.2f m, vmax %.2f, amax %.2f, time_res %.2f s, traj_num [%d,%d], dense %.3f m, "
-                "rot_w %.2f\n",
-                kConfigPath.c_str(), params.safe_threshold, params.max_vel, params.max_acc, params.time_resolution,
-                params.min_traj_num, params.max_traj_num, params.dense_sample_resolution,
-                params.rotation_penalty_weight);
+    std::printf(
+        "params (%s): safe %.2f m, vmax %.2f, amax %.2f, time_res %.2f s, traj_num [%d,%d], dense %.3f m, "
+        "rot_w %.2f\n",
+        kConfigPath.c_str(),
+        params.safe_threshold,
+        params.max_vel,
+        params.max_acc,
+        params.time_resolution,
+        params.min_traj_num,
+        params.max_traj_num,
+        params.dense_sample_resolution,
+        params.rotation_penalty_weight
+    );
 
-    std::vector<std::unique_ptr<Case>> cases;
-    for (const auto& name: kMapNames) {
-        auto c = std::make_unique<Case>();
-        c->name = name;
-        try {
-            test_utils::Cv2Map::Options opt;
-            opt.resolution = kResolution;
-            c->map = std::make_unique<test_utils::Cv2Map>(kImageDir + name + ".png", opt);
-        } catch (const std::exception& e) {
-            std::printf("skip %s: %s\n", name.c_str(), e.what());
-            continue;
-        }
-        c->jps.set_safe_threshold(params.safe_threshold);
-        c->jps.set_max_snap_radius(params.jps_start_snap_radius);
-        c->post.set_params(params);
-
-        const auto level = logger::planning->level();
-        logger::planning->set_level(spdlog::level::off); // 不连通查询会打 error 日志
-        sample_queries(*c, params.safe_threshold, rng);
-        logger::planning->set_level(level);
-        if (c->queries.empty()) {
-            std::printf("skip %s: no valid queries\n", name.c_str());
-            continue;
-        }
-        cases.push_back(std::move(c));
-    }
+    const test_utils::QuerySampleConfig sample_cfg {
+        params.safe_threshold,
+        kResolution,
+        kNumQueries,
+        kMinQueryDist,
+        kTimeoutMs,
+        2,
+    };
+    auto cases = test_utils::load_map_cases<Case>(kImageDir, kMapNames, kResolution, [&](Case& c) {
+        c.jps.set_safe_threshold(params.safe_threshold);
+        c.jps.set_max_snap_radius(params.jps_start_snap_radius);
+        c.post.set_params(params);
+        test_utils::sample_queries(*c.map, c.map->grid_map(), c.jps, sample_cfg, rng, c.queries, &c.raw_paths);
+    });
     if (cases.empty()) {
-        std::printf("no map loaded from %s\n", kImageDir.c_str());
         return 1;
     }
 
@@ -384,25 +302,41 @@ int main(int argc, char** argv) {
     int issues = 0;
     std::vector<std::string> map_labels;
     std::vector<viz::Series> summary_series;
-    for (int s = 0; s < kNumStages; ++s) summary_series.push_back({kStageNames[s], kStageColors[s], {}});
+    for (int s = 0; s < kNumStages; ++s)
+        summary_series.push_back({kStageNames[s], kStageColors[s], {}});
     for (auto& c: cases) {
         run_case(*c, params);
         issues += print_summary(*c);
 
-        viz::save(kOutputDir, c->name + "_post.png", draw_mosaic(*c));
-
-        std::vector<std::string> qlabels;
-        for (size_t i = 0; i < c->queries.size(); ++i) qlabels.push_back(std::to_string(i));
-        viz::save(kOutputDir, c->name + "_time.png",
-                  viz::draw_grouped_bars(c->name + " post-processing time per query   mean total " +
-                                             strf("%.3f", mean_stage(c->results, -1)) + " ms",
-                                         qlabels, stage_series(c->results), true, "ms", 1400, 520, false));
+        viz::save(kOutputDir, c->name + "_post.png", test_utils::draw_longest_mosaic(c->queries, [&](size_t qi) {
+                      return draw_query_panel(*c, qi);
+                  }));
+        test_utils::save_query_time_bars(
+            kOutputDir,
+            c->name + "_time.png",
+            c->name + " post-processing time per query   mean total " + strf("%.3f", mean_stage(c->results, -1))
+                + " ms",
+            c->queries.size(),
+            stage_series(c->results)
+        );
         map_labels.push_back(c->name);
-        for (int s = 0; s < kNumStages; ++s) summary_series[s].values.push_back(mean_stage(c->results, s));
+        for (int s = 0; s < kNumStages; ++s)
+            summary_series[s].values.push_back(mean_stage(c->results, s));
     }
-    viz::save(kOutputDir, "summary.png",
-              viz::draw_grouped_bars("Mean post-processing time per stage", map_labels, summary_series, true, "ms",
-                                     900, 480, true));
+    viz::save(
+        kOutputDir,
+        "summary.png",
+        viz::draw_grouped_bars(
+            "Mean post-processing time per stage",
+            map_labels,
+            summary_series,
+            true,
+            "ms",
+            900,
+            480,
+            true
+        )
+    );
     write_csv(cases);
     std::printf("checks: %s (%d issue(s))\n", issues == 0 ? "PASS" : "FAIL", issues);
 
@@ -415,7 +349,7 @@ int main(int argc, char** argv) {
             const auto& gm = cp->map->grid_map();
             for (auto _: st) {
                 for (size_t i = 0; i < cp->queries.size(); ++i) {
-                    auto t = run_pipeline(cp->post, gm, cp->queries[i], cp->raw_paths[i], nullptr);
+                    auto t = test_utils::run_post_process_pipeline(cp->post, gm, cp->queries[i], cp->raw_paths[i]);
                     benchmark::DoNotOptimize(t.total_time);
                 }
             }

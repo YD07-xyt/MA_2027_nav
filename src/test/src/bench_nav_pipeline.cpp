@@ -34,6 +34,7 @@
 #include "path_planning/search/astar.h"
 #include "path_planning/search/jps.h"
 #include "replan/fsm_replanner.h"
+#include "test_common.hpp"
 #include "traj_optimize/grid_map_esdf.hpp"
 #include "traj_optimize/ma_spline_opt/optimizer_config.h"
 #include "traj_optimize/ma_spline_opt/traj_optimizer.h"
@@ -85,10 +86,7 @@ const std::string kMapImagePath = kRootDir + "images/rmuc2024.png";
 const std::string kMapConfigPath = kRootDir + "config/map.yaml";
 const std::string kPlannerConfigPath = kRootDir + "config/planner.yaml";
 
-struct Query {
-    Eigen::Vector2d start;
-    Eigen::Vector2d goal;
-};
+using test_utils::Query;
 
 struct MpcSample {
     control::StateVector x0 = control::StateVector::Zero();
@@ -268,15 +266,7 @@ auto build_env() -> BenchEnv {
 
     // 3. 固定随机种子采样可达规划查询，并预构建轨迹优化输入
     const double safe = env.planner_cfg.path_planning_params.safe_threshold;
-    std::vector<Eigen::Vector2d> free_cells;
-    for (int row = 0; row < env.cv_map->height(); ++row) {
-        for (int col = 0; col < env.cv_map->width(); ++col) {
-            const Eigen::Vector2d p = env.cv_map->pixel_to_world(col, row);
-            if (env.gm_a->getDistance(p) >= safe + kResolution) {
-                free_cells.push_back(p);
-            }
-        }
-    }
+    const auto free_cells = test_utils::collect_free_cells(*env.cv_map, *env.gm_a, safe + kResolution);
     if (free_cells.empty()) {
         throw std::runtime_error("no collision-free cells in " + kMapImagePath);
     }
@@ -591,6 +581,158 @@ auto make_ring_cloud(int count, int ring_mod, double r_step, double z_thresh, do
     return pts;
 }
 
+struct ScopedTempDir {
+    std::filesystem::path dir;
+    explicit ScopedTempDir(const std::string& tag, bool create = false):
+        dir(std::filesystem::temp_directory_path() / (tag + "_" + std::to_string(::getpid()))) {
+        if (create) std::filesystem::create_directories(dir);
+    }
+    ~ScopedTempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+struct SpanRect {
+    int x0, x1, y0, y1;
+    float z_lo, z_hi;
+    bool cleared = false;
+    bool replace_occ = false;
+};
+
+auto apply_span_rects(ma_map::StaticTerrainBuilder::VoxelColumnGrid& g, std::initializer_list<SpanRect> rects) -> void {
+    const int ny = g.geometry.voxel_num.y();
+    for (const auto& r: rects) {
+        for (int ix = r.x0; ix <= r.x1; ++ix) {
+            for (int iy = r.y0; iy <= r.y1; ++iy) {
+                const size_t idx = static_cast<size_t>(ix * ny + iy);
+                if (r.cleared) {
+                    g.cleared_spans[idx].push_back({r.z_lo, r.z_hi});
+                } else {
+                    if (r.replace_occ) g.occ_spans[idx].clear();
+                    g.occ_spans[idx].push_back({r.z_lo, r.z_hi});
+                }
+            }
+        }
+    }
+}
+
+auto make_voxel_scene(
+    const grid_map::GridGeometry& geom,
+    bool solid_mesh,
+    bool ray_clearing,
+    std::initializer_list<SpanRect> rects
+) -> ma_map::StaticTerrainBuilder::VoxelColumnGrid {
+    auto g = ma_map::StaticTerrainBuilder::VoxelColumnGrid::create(geom, solid_mesh, ray_clearing);
+    apply_span_rects(g, rects);
+    return g;
+}
+
+inline auto cell_at(const ma_map::StaticTerrainBuilder::BuildResult& r, int ix, int iy) -> ma_map::CellState {
+    return r.cells[static_cast<size_t>(ix * r.geometry.voxel_num.y() + iy)];
+}
+
+inline auto ground_at(const ma_map::StaticTerrainBuilder::BuildResult& r, int ix, int iy) -> float {
+    return r.terrain_prior.ground_z[static_cast<size_t>(ix * r.geometry.voxel_num.y() + iy)];
+}
+
+inline auto overhang_at(const ma_map::StaticTerrainBuilder::BuildResult& r, int ix, int iy) -> float {
+    return r.terrain_prior.overhang_min_z[static_cast<size_t>(ix * r.geometry.voxel_num.y() + iy)];
+}
+
+auto make_layered_config(double xl, double xr, double yl, double yr, double res = 0.05) -> ma_map::LayeredMap::Config {
+    ma_map::LayeredMap::Config cfg;
+    cfg.x_left = xl;
+    cfg.x_right = xr;
+    cfg.y_left = yl;
+    cfg.y_right = yr;
+    cfg.resolution = res;
+    return cfg;
+}
+
+auto snapshot_is_occ(const grid_map::GridMap::ConstPtr& snap, double x, double y) -> bool {
+    Eigen::Vector2i id;
+    snap->posToIndex(Eigen::Vector2d(x, y), id);
+    return snap->isOccupied(id);
+}
+
+auto append_pcl_box(
+    rog_map::PointCloud& pc,
+    double x0,
+    double x1,
+    double y0,
+    double y1,
+    double z0,
+    double z1,
+    double step = 0.05,
+    float intensity = 10.0f
+) -> void {
+    for (double x = x0; x <= x1; x += step) {
+        for (double y = y0; y <= y1; y += step) {
+            for (double z = z0; z <= z1; z += step) {
+                pcl::PointXYZI pt;
+                pt.x = static_cast<float>(x);
+                pt.y = static_cast<float>(y);
+                pt.z = static_cast<float>(z);
+                pt.intensity = intensity;
+                pc.push_back(pt);
+            }
+        }
+    }
+}
+
+auto make_flat_prior(const grid_map::GridGeometry& geom, float ground_z = 0.0f) -> ma_map::StaticTerrainPrior {
+    auto prior = ma_map::StaticTerrainPrior::createEmpty(geom);
+    std::fill(prior.ground_z.begin(), prior.ground_z.end(), ground_z);
+    return prior;
+}
+
+auto make_save_opts(bool crop, int margin, bool clean_pinholes, bool save_prior) -> ma_map::SaveOptions {
+    ma_map::SaveOptions o;
+    o.crop_to_explored = crop;
+    o.margin_cells = margin;
+    o.cleanup_free_pinholes = clean_pinholes;
+    o.max_pinhole_cells = 4;
+    o.save_terrain_prior = save_prior;
+    return o;
+}
+
+auto make_mapper_cfg(
+    double trust_range = 4.0,
+    double clear_range = 8.0,
+    int min_hits = 2,
+    double preview_r = -1.0,
+    int max_clear_rays = -1
+) -> ma_map::OnlineTerrainMapper::Config {
+    ma_map::OnlineTerrainMapper::Config c;
+    c.resolution = 0.05;
+    c.trust_range = trust_range;
+    c.clear_range = clear_range;
+    c.static_min_hits = min_hits;
+    if (preview_r > 0.0) c.preview_radius = preview_r;
+    if (max_clear_rays > 0) c.max_clear_rays_per_frame = max_clear_rays;
+    return c;
+}
+
+auto make_terrain_frame(
+    double res,
+    std::initializer_list<Eigen::Vector3d> obs = {},
+    std::initializer_list<Eigen::Vector3d> free = {},
+    std::initializer_list<Eigen::Vector3d> cleared = {},
+    bool authoritative_free = false
+) -> ma_map::LocalTerrainFrame {
+    ma_map::LocalTerrainFrame f;
+    f.terrain_resolution = res;
+    f.authoritative_free = authoritative_free;
+    for (const auto& p: obs)
+        f.obstacle_cells.emplace_back(p.x(), p.y(), p.z());
+    for (const auto& p: free)
+        f.free_cells.emplace_back(p.x(), p.y(), p.z());
+    for (const auto& p: cleared)
+        f.cleared_cells.emplace_back(p.x(), p.y(), p.z());
+    return f;
+}
+
 auto run_sanity_checks(BenchEnv& env) -> bool {
     bool ok = true;
 
@@ -792,59 +934,26 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
         vwall.setOutOfBoundsPolicy(grid_map::OutOfBoundsPolicy::OCCUPIED);
         ok &= check(vwall.esdf_revision() != rev_free, "GridMap setOutOfBoundsPolicy bumps esdf_revision");
 
-        // 图内四边界虚拟墙距离与向内单位法向
-        ok &= check_wall_dist_and_normal(
-            vwall,
-            Eigen::Vector2d(-1.85, 0.0),
-            0.15,
-            Eigen::Vector2d(1.0, 0.0),
-            "GridMap OCCUPIED left virtual wall distance & normal"
-        );
-        ok &= check_wall_dist_and_normal(
-            vwall,
-            Eigen::Vector2d(1.85, 0.0),
-            0.15,
-            Eigen::Vector2d(-1.0, 0.0),
-            "GridMap OCCUPIED right virtual wall distance & normal"
-        );
-        ok &= check_wall_dist_and_normal(
-            vwall,
-            Eigen::Vector2d(0.0, -1.85),
-            0.15,
-            Eigen::Vector2d(0.0, 1.0),
-            "GridMap OCCUPIED bottom virtual wall distance & normal"
-        );
-        ok &= check_wall_dist_and_normal(
-            vwall,
-            Eigen::Vector2d(0.0, 1.85),
-            0.15,
-            Eigen::Vector2d(0.0, -1.0),
-            "GridMap OCCUPIED top virtual wall distance & normal"
-        );
-
-        // 图外（边外、角外、精确上边界）负距离与向内单位法向
+        // 图内四边界虚拟墙与图外（边外、角外、精确上边界）距离与向内单位法向
+        struct WallProbe {
+            Eigen::Vector2d pos;
+            double dist;
+            Eigen::Vector2d normal;
+            const char* msg;
+        };
+        const WallProbe wall_probes[] = {
+            {{-1.85, 0.0}, 0.15, {1.0, 0.0}, "GridMap OCCUPIED left virtual wall distance & normal"},
+            {{1.85, 0.0}, 0.15, {-1.0, 0.0}, "GridMap OCCUPIED right virtual wall distance & normal"},
+            {{0.0, -1.85}, 0.15, {0.0, 1.0}, "GridMap OCCUPIED bottom virtual wall distance & normal"},
+            {{0.0, 1.85}, 0.15, {0.0, -1.0}, "GridMap OCCUPIED top virtual wall distance & normal"},
+            {{2.3, 0.0}, -0.3, {-1.0, 0.0}, "GridMap OCCUPIED edge OOB negative distance & inward normal"},
+            {{2.3, 2.4}, -0.5, {-0.6, -0.8}, "GridMap OCCUPIED corner OOB negative distance & inward normal"},
+            {{2.0, 0.0}, 0.0, {-1.0, 0.0}, "GridMap OCCUPIED exact max_boundary distance=0 & inward normal"},
+        };
         ok &= check(vwall.isCollision(Eigen::Vector2d(2.3, 0.0), 0.3), "GridMap OCCUPIED OOB collision");
-        ok &= check_wall_dist_and_normal(
-            vwall,
-            Eigen::Vector2d(2.3, 0.0),
-            -0.3,
-            Eigen::Vector2d(-1.0, 0.0),
-            "GridMap OCCUPIED edge OOB negative distance & inward normal"
-        );
-        ok &= check_wall_dist_and_normal(
-            vwall,
-            Eigen::Vector2d(2.3, 2.4),
-            -0.5,
-            Eigen::Vector2d(-0.6, -0.8),
-            "GridMap OCCUPIED corner OOB negative distance & inward normal"
-        );
-        ok &= check_wall_dist_and_normal(
-            vwall,
-            Eigen::Vector2d(2.0, 0.0),
-            0.0,
-            Eigen::Vector2d(-1.0, 0.0),
-            "GridMap OCCUPIED exact max_boundary distance=0 & inward normal"
-        );
+        for (const auto& wp: wall_probes) {
+            ok &= check_wall_dist_and_normal(vwall, wp.pos, wp.dist, wp.normal, wp.msg);
+        }
 
         const grid_map::RowMatrixXi all_occ = grid_map::RowMatrixXi::Ones(40, 40);
         ok &= check(vwall.overwriteMapAndUpdateEsdf(all_occ), "GridMap all-occupied ESDF");
@@ -867,15 +976,8 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             );
         }
 
-        const std::filesystem::path tmp_dir =
-            std::filesystem::temp_directory_path() / ("ma_nav_sanity_" + std::to_string(::getpid()));
-        struct TempDirGuard {
-            std::filesystem::path dir;
-            ~TempDirGuard() {
-                std::error_code ec;
-                std::filesystem::remove_all(dir, ec);
-            }
-        } tmp_guard {tmp_dir};
+        ScopedTempDir tmp_guard("ma_nav_sanity");
+        const auto& tmp_dir = tmp_guard.dir;
 
         const auto io_geom =
             grid_map::GridGeometry::fromOriginAndSize(Eigen::Vector2d(-2.0, -1.5), Eigen::Vector2i(20, 16), 0.1);
@@ -885,24 +987,25 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
         ok &= check(!empty_save.has_value(), "MapIO rejects saving completely unexplored map");
 
         // 构造局部已探索块 x in [5..12], y in [4..10]
+        auto set_io = [&](int x, int y, ma_map::CellState st) {
+            io_cells[static_cast<size_t>(io_geom.toAddress(x, y))] = st;
+        };
         for (int x = 5; x <= 12; ++x) {
-            for (int y = 4; y <= 10; ++y) {
-                io_cells[static_cast<size_t>(io_geom.toAddress(x, y))] = ma_map::CellState::FREE;
-            }
+            for (int y = 4; y <= 10; ++y)
+                set_io(x, y, ma_map::CellState::FREE);
         }
-        // 一个障碍格 + 紧邻障碍的 UNKNOWN（不可被清理）
-        io_cells[static_cast<size_t>(io_geom.toAddress(6, 5))] = ma_map::CellState::OCCUPIED;
-        io_cells[static_cast<size_t>(io_geom.toAddress(6, 6))] = ma_map::CellState::UNKNOWN;
-        // 两个完全被 FREE 包围的内部小 UNKNOWN 针孔（应当被清理）
-        io_cells[static_cast<size_t>(io_geom.toAddress(9, 7))] = ma_map::CellState::UNKNOWN;
-        io_cells[static_cast<size_t>(io_geom.toAddress(9, 8))] = ma_map::CellState::UNKNOWN;
+        // 一个障碍格 + 紧邻障碍的 UNKNOWN（不可被清理）+ 两个内部小 UNKNOWN 针孔（应当被清理）
+        set_io(6, 5, ma_map::CellState::OCCUPIED);
+        set_io(6, 6, ma_map::CellState::UNKNOWN);
+        set_io(9, 7, ma_map::CellState::UNKNOWN);
+        set_io(9, 8, ma_map::CellState::UNKNOWN);
 
-        ma_map::SaveOptions save_opts;
-        save_opts.crop_to_explored = true;
-        save_opts.margin_cells = 1;
-        save_opts.cleanup_free_pinholes = true;
-        save_opts.max_pinhole_cells = 4;
-        const auto saved = ma_map::MapIO::save((tmp_dir / "crop_test").string(), io_geom, io_cells, save_opts);
+        const auto saved = ma_map::MapIO::save(
+            (tmp_dir / "crop_test").string(),
+            io_geom,
+            io_cells,
+            make_save_opts(true, 1, true, false)
+        );
         ok &= check(saved.has_value(), "MapIO cropped trinary save succeeds");
         if (saved) {
             ok &= check(
@@ -920,39 +1023,27 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                         && (reload_occ->geometry.origin - saved->saved_geometry.origin).norm() < 1e-9,
                     "MapIO round-trip preserves exact geometry and origin"
                 );
-                const Eigen::Vector2d obs_world = io_geom.indexToPos(Eigen::Vector2i(6, 5));
-                const Eigen::Vector2d adj_unk_world = io_geom.indexToPos(Eigen::Vector2i(6, 6));
-                const Eigen::Vector2d pinhole_world = io_geom.indexToPos(Eigen::Vector2i(9, 7));
-                const auto obs_id = reload_occ->geometry.posToIndex(obs_world);
-                const auto unk_id = reload_occ->geometry.posToIndex(adj_unk_world);
-                const auto pin_id = reload_occ->geometry.posToIndex(pinhole_world);
+                auto reload_addr = [&](const ma_map::LoadedMap& m, int x, int y) {
+                    return static_cast<size_t>(m.geometry.toAddress(m.geometry.posToIndex(io_geom.indexToPos({x, y}))));
+                };
+                const size_t obs_a = reload_addr(*reload_occ, 6, 5);
+                const size_t unk_a = reload_addr(*reload_occ, 6, 6);
+                const size_t pin_a = reload_addr(*reload_occ, 9, 7);
                 ok &= check(
-                    reload_occ->cells[static_cast<size_t>(reload_occ->geometry.toAddress(obs_id))]
-                        == ma_map::CellState::OCCUPIED,
+                    reload_occ->cells[obs_a] == ma_map::CellState::OCCUPIED,
                     "MapIO round-trip preserves OCCUPIED world cell"
                 );
                 ok &= check(
-                    reload_occ->cells[static_cast<size_t>(reload_occ->geometry.toAddress(unk_id))]
-                            == ma_map::CellState::UNKNOWN
-                        && reload_occ->occupancy[static_cast<size_t>(reload_occ->geometry.toAddress(unk_id))] == 1
-                        && reload_free->occupancy[static_cast<size_t>(reload_free->geometry.toAddress(unk_id))] == 0,
+                    reload_occ->cells[unk_a] == ma_map::CellState::UNKNOWN && reload_occ->occupancy[unk_a] == 1
+                        && reload_free->occupancy[unk_a] == 0,
                     "MapIO unknown_as_occupied controls UNKNOWN occupancy"
                 );
-                ok &= check(
-                    reload_occ->cells[static_cast<size_t>(reload_occ->geometry.toAddress(pin_id))]
-                        == ma_map::CellState::FREE,
-                    "MapIO pinhole cell restored as FREE"
-                );
+                ok &= check(reload_occ->cells[pin_a] == ma_map::CellState::FREE, "MapIO pinhole cell restored as FREE");
             }
         }
 
         // 7c. LayeredMap: 双模式、动态扩图（细胞中心保持 + 语义重光栅化 + 上限拦截）、持久化往返与导航固定边界
-        ma_map::LayeredMap::Config lm_cfg;
-        lm_cfg.x_left = 1.0;
-        lm_cfg.x_right = 1.0;
-        lm_cfg.y_left = 1.0;
-        lm_cfg.y_right = 1.0;
-        lm_cfg.resolution = 0.1;
+        auto lm_cfg = make_layered_config(1.0, 1.0, 1.0, 1.0, 0.1);
         lm_cfg.expand_chunk_m = 1.0;
         lm_cfg.max_map_size_x = 5.0;
         lm_cfg.max_map_size_y = 5.0;
@@ -968,87 +1059,55 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             "LayeredMap initial snapshot FREE policy and 20x20"
         );
 
-        const std::vector<Eigen::Vector2d> tunnel_poly = {
-            Eigen::Vector2d(0.1, 0.1),
-            Eigen::Vector2d(0.6, 0.1),
-            Eigen::Vector2d(0.6, 0.6),
-            Eigen::Vector2d(0.1, 0.6),
-        };
+        const std::vector<Eigen::Vector2d> tunnel_poly = {{0.1, 0.1}, {0.6, 0.1}, {0.6, 0.6}, {0.1, 0.6}};
         ok &= check(
             lm.setSemanticsPolygon(tunnel_poly, grid_map::GridMap::Semantics::TUNNEL),
             "LayeredMap setSemanticsPolygon succeeds"
         );
 
         // 同帧 obstacle + free 重叠时障碍优先；连续 2 帧 free 才清除旧障碍
-        ma_map::LocalTerrainFrame fr1;
-        fr1.terrain_resolution = 0.1;
+        auto fr1 =
+            make_terrain_frame(0.1, {{0.45, 0.45, 0.0}, {-0.45, -0.45, 0.0}}, {{0.45, 0.45, 0.0}, {0.25, 0.25, 0.0}});
         fr1.has_robot_pos = true;
         fr1.robot_pos = Eigen::Vector2d(0.0, 0.0);
         fr1.robot_footprint_radius = 0.2;
-        fr1.obstacle_cells.emplace_back(0.45, 0.45, 0.0);
-        fr1.obstacle_cells.emplace_back(-0.45, -0.45, 0.0);
-        fr1.free_cells.emplace_back(0.45, 0.45, 0.0);
-        fr1.free_cells.emplace_back(0.25, 0.25, 0.0);
         lm.updateFromPerception(fr1);
-        auto s1 = lm.getSnapshot();
-        Eigen::Vector2i id_obs1;
-        s1->posToIndex(Eigen::Vector2d(0.45, 0.45), id_obs1);
-        ok &= check(s1->isOccupied(id_obs1), "LayeredMap obstacle prioritized over same-frame free");
+        ok &= check(
+            snapshot_is_occ(lm.getSnapshot(), 0.45, 0.45),
+            "LayeredMap obstacle prioritized over same-frame free"
+        );
 
-        ma_map::LocalTerrainFrame fr2;
-        fr2.terrain_resolution = 0.1;
-        fr2.free_cells.emplace_back(0.45, 0.45, 0.0);
+        const auto fr2 = make_terrain_frame(0.1, {}, {{0.45, 0.45, 0.0}});
         lm.updateFromPerception(fr2);
-        s1 = lm.getSnapshot();
-        s1->posToIndex(Eigen::Vector2d(0.45, 0.45), id_obs1);
-        ok &= check(s1->isOccupied(id_obs1), "LayeredMap 1 free frame keeps persistent obstacle");
+        ok &= check(snapshot_is_occ(lm.getSnapshot(), 0.45, 0.45), "LayeredMap 1 free frame keeps persistent obstacle");
 
         lm.updateFromPerception(fr2);
-        s1 = lm.getSnapshot();
-        s1->posToIndex(Eigen::Vector2d(0.45, 0.45), id_obs1);
-        ok &= check(!s1->isOccupied(id_obs1), "LayeredMap 2 consecutive free frames clear persistent obstacle");
+        ok &= check(
+            !snapshot_is_occ(lm.getSnapshot(), 0.45, 0.45),
+            "LayeredMap 2 consecutive free frames clear persistent obstacle"
+        );
 
         // authoritative_free=true 单帧清障；cleared_cells 仅把旧 OCCUPIED 退回 UNKNOWN（不覆写 FREE/同帧障碍）
-        ma_map::LocalTerrainFrame fr_auth_set;
-        fr_auth_set.terrain_resolution = 0.1;
-        fr_auth_set.obstacle_cells.emplace_back(0.55f, 0.45f, 0.0f);
-        fr_auth_set.obstacle_cells.emplace_back(0.65f, 0.45f, 0.0f);
-        fr_auth_set.free_cells.emplace_back(0.75f, 0.45f, 0.0f);
-        lm.updateFromPerception(fr_auth_set);
-
-        ma_map::LocalTerrainFrame fr_auth_clr;
-        fr_auth_clr.terrain_resolution = 0.1;
-        fr_auth_clr.authoritative_free = true;
-        fr_auth_clr.free_cells.emplace_back(0.55f, 0.45f, 0.0f);
-        fr_auth_clr.cleared_cells.emplace_back(0.65f, 0.45f, 0.0f);
-        fr_auth_clr.cleared_cells.emplace_back(0.75f, 0.45f, 0.0f);
-        lm.updateFromPerception(fr_auth_clr);
-        s1 = lm.getSnapshot();
-        Eigen::Vector2i id_af, id_cc, id_keep_free;
-        s1->posToIndex(Eigen::Vector2d(0.55, 0.45), id_af);
-        s1->posToIndex(Eigen::Vector2d(0.65, 0.45), id_cc);
-        s1->posToIndex(Eigen::Vector2d(0.75, 0.45), id_keep_free);
+        lm.updateFromPerception(make_terrain_frame(0.1, {{0.55, 0.45, 0.0}, {0.65, 0.45, 0.0}}, {{0.75, 0.45, 0.0}}));
+        lm.updateFromPerception(
+            make_terrain_frame(0.1, {}, {{0.55, 0.45, 0.0}}, {{0.65, 0.45, 0.0}, {0.75, 0.45, 0.0}}, true)
+        );
+        const auto s_auth = lm.getSnapshot();
         ok &= check(
-            !s1->isOccupied(id_af) && !s1->isOccupied(id_cc) && !s1->isOccupied(id_keep_free),
+            !snapshot_is_occ(s_auth, 0.55, 0.45) && !snapshot_is_occ(s_auth, 0.65, 0.45)
+                && !snapshot_is_occ(s_auth, 0.75, 0.45),
             "LayeredMap authoritative_free clears OCC in 1 frame and cleared_cells resets stale OCC"
         );
 
         // 感知触发动态扩图（超出 [-1, 1] -> 按 1.0m 块扩展），保留旧障碍与语义多边形
-        ma_map::LocalTerrainFrame fr_exp;
-        fr_exp.terrain_resolution = 0.1;
-        fr_exp.obstacle_cells.emplace_back(1.45, 0.25, 0.0);
-        fr_exp.free_cells.emplace_back(1.25, 0.25, 0.0);
-        lm.updateFromPerception(fr_exp);
+        lm.updateFromPerception(make_terrain_frame(0.1, {{1.45, 0.25, 0.0}}, {{1.25, 0.25, 0.0}}));
         const auto s_exp = lm.getSnapshot();
         ok &= check(
             s_exp->getVoxelNum().x() >= 30 && s_exp->isInsideMap(Eigen::Vector2d(1.45, 0.25)),
             "LayeredMap perception dynamically expands map"
         );
-        Eigen::Vector2i id_old, id_new;
-        s_exp->posToIndex(Eigen::Vector2d(-0.45, -0.45), id_old);
-        s_exp->posToIndex(Eigen::Vector2d(1.45, 0.25), id_new);
         ok &= check(
-            s_exp->isOccupied(id_old) && s_exp->isOccupied(id_new),
+            snapshot_is_occ(s_exp, -0.45, -0.45) && snapshot_is_occ(s_exp, 1.45, 0.25),
             "LayeredMap expansion preserves old & new cells"
         );
         ok &= check(
@@ -1090,22 +1149,14 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 !lm.ensureCovers(Eigen::Vector2d(50.0, 50.0)) && lm.getSnapshot()->geometry() == s_nav->geometry(),
                 "LayeredMap nav mode never expands"
             );
-            ma_map::LocalTerrainFrame dyn1;
-            dyn1.terrain_resolution = 0.1;
-            dyn1.obstacle_cells.emplace_back(0.25, 0.25, 0.0);
-            lm.updateFromPerception(dyn1);
-            const auto s_dyn1 = lm.getSnapshot();
-            Eigen::Vector2i dyn_id;
-            s_dyn1->posToIndex(Eigen::Vector2d(0.25, 0.25), dyn_id);
-            ok &= check(s_dyn1->isOccupied(dyn_id), "LayeredMap nav mode overlays dynamic obstacle");
+            lm.updateFromPerception(make_terrain_frame(0.1, {{0.25, 0.25, 0.0}}));
+            ok &= check(snapshot_is_occ(lm.getSnapshot(), 0.25, 0.25), "LayeredMap nav mode overlays dynamic obstacle");
 
-            ma_map::LocalTerrainFrame dyn2;
-            dyn2.terrain_resolution = 0.1;
-            lm.updateFromPerception(dyn2);
-            const auto s_dyn2 = lm.getSnapshot();
-            s_dyn2->posToIndex(Eigen::Vector2d(0.25, 0.25), dyn_id);
-            ok &=
-                check(!s_dyn2->isOccupied(dyn_id), "LayeredMap nav mode clears vanished dynamic obstacle immediately");
+            lm.updateFromPerception(make_terrain_frame(0.1));
+            ok &= check(
+                !snapshot_is_occ(lm.getSnapshot(), 0.25, 0.25),
+                "LayeredMap nav mode clears vanished dynamic obstacle immediately"
+            );
         }
 
         // 7d. 导航模式越界闭环：A*/JPS/PostProc/GridMapESDF/FsmReplan（OOB 目标拒收保旧轨 + 起点轻微越界向内恢复）
@@ -1171,15 +1222,8 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
 
     // 8. 新感知架构自检：.terrain.bin 先验 / SensorModel / StaticTerrainBuilder / OnlineTerrainMapper / DynamicStvlLayer
     {
-        const std::filesystem::path tmp_dir =
-            std::filesystem::temp_directory_path() / ("ma_nav_stvl_sanity_" + std::to_string(::getpid()));
-        struct TempDirGuard {
-            std::filesystem::path dir;
-            ~TempDirGuard() {
-                std::error_code ec;
-                std::filesystem::remove_all(dir, ec);
-            }
-        } tmp_guard {tmp_dir};
+        ScopedTempDir tmp_guard("ma_nav_stvl_sanity");
+        const auto& tmp_dir = tmp_guard.dir;
 
         // 8a. StaticTerrainPrior & MapIO .terrain.bin 往返、裁剪针孔插值与缺失/失配降级
         const auto p_geom =
@@ -1200,12 +1244,13 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
         p_cells[pin_idx] = ma_map::CellState::UNKNOWN;
         prior.ground_z[pin_idx] = std::numeric_limits<float>::quiet_NaN();
 
-        ma_map::SaveOptions psave_opts;
-        psave_opts.crop_to_explored = true;
-        psave_opts.margin_cells = 1;
-        psave_opts.cleanup_free_pinholes = true;
-        psave_opts.save_terrain_prior = true;
-        const auto psaved = ma_map::MapIO::save((tmp_dir / "prior_rt").string(), p_geom, p_cells, psave_opts, &prior);
+        const auto psaved = ma_map::MapIO::save(
+            (tmp_dir / "prior_rt").string(),
+            p_geom,
+            p_cells,
+            make_save_opts(true, 1, true, true),
+            &prior
+        );
         ok &= check(psaved.has_value() && psaved->saved_terrain_prior, "MapIO saves companion .terrain.bin");
         if (psaved) {
             const auto ploaded = ma_map::MapIO::load(psaved->pgm_path);
@@ -1214,10 +1259,8 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 "MapIO loads companion .terrain.bin automatically"
             );
             if (ploaded && ploaded->terrain_prior) {
-                const Eigen::Vector2d w_oh = p_geom.indexToPos(Eigen::Vector2i(8, 6));
-                const Eigen::Vector2d w_pin = p_geom.indexToPos(Eigen::Vector2i(9, 7));
-                const float gz_pin = ploaded->terrain_prior->sampleGroundZ(w_pin, 0);
-                const float oh_val = ploaded->terrain_prior->sampleOverhangMinZ(w_oh, 0);
+                const float gz_pin = ploaded->terrain_prior->sampleGroundZ(p_geom.indexToPos({9, 7}), 0);
+                const float oh_val = ploaded->terrain_prior->sampleOverhangMinZ(p_geom.indexToPos({8, 6}), 0);
                 ok &= check(
                     std::isfinite(gz_pin) && std::abs(gz_pin - 0.25f) < 1e-4f,
                     "MapIO .terrain.bin interpolates ground_z on cleaned pinhole"
@@ -1238,9 +1281,12 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             // 写入几何失配的 .terrain.bin 后仍可降级忽略而不失败
             const auto bad_geom =
                 grid_map::GridGeometry::fromOriginAndSize(Eigen::Vector2d(0.0, 0.0), Eigen::Vector2i(5, 5), 0.2);
-            const auto bad_prior = ma_map::StaticTerrainPrior::createEmpty(bad_geom);
             ok &= check(
-                ma_map::StaticTerrainPrior::save(psaved->terrain_prior_path, bad_prior).has_value(),
+                ma_map::StaticTerrainPrior::save(
+                    psaved->terrain_prior_path,
+                    ma_map::StaticTerrainPrior::createEmpty(bad_geom)
+                )
+                    .has_value(),
                 "StaticTerrainPrior save mismatch test"
             );
             const auto mis_prior = ma_map::MapIO::load(psaved->pgm_path);
@@ -1252,10 +1298,7 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
 
         // 8b. SensorModel REP-103 6-DoF 外参、自遮挡盒、视场与倾角跳变
         {
-            ma_map::SensorModel::Config scfg;
-            scfg.t_base_lidar = Eigen::Vector3d(0.0, 0.0, 0.194);
-            scfg.rpy_deg = Eigen::Vector3d(0.0, -20.0, 0.0); // REP-103: pitch=-20° => +X 上仰 20°
-            ma_map::SensorModel sm(scfg);
+            const ma_map::SensorModel sm = make_mid360_sensor(); // REP-103: pitch=-20° => +X 上仰 20°
             const ma_map::SensorPose sp =
                 sm.computePose(Eigen::Vector3d(1.0, 2.0, 0.0), Eigen::Quaterniond::Identity());
             const Eigen::Vector3d p_w = sp.p_lidar_w + sp.R_w_lidar * Eigen::Vector3d(1.0, 0.0, 0.0);
@@ -1265,24 +1308,26 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                     && std::abs(p_w.z() - (0.194 + std::sin(rad20))) < 1e-6,
                 "SensorModel REP-103 pitch=-20deg pitches +X upward"
             );
-            const Eigen::Vector3d rt = sp.worldToLidar(p_w);
-            ok &= check((rt - Eigen::Vector3d(1.0, 0.0, 0.0)).norm() < 1e-9, "SensorPose worldToLidar round-trip");
             ok &= check(
-                sm.isSelfHit(Eigen::Vector3d(1.1, 2.0, 0.15), sp) && !sm.isSelfHit(Eigen::Vector3d(2.5, 2.0, 0.15), sp),
+                (sp.worldToLidar(p_w) - Eigen::Vector3d(1.0, 0.0, 0.0)).norm() < 1e-9,
+                "SensorPose worldToLidar round-trip"
+            );
+            ok &= check(
+                sm.isSelfHit({1.1, 2.0, 0.15}, sp) && !sm.isSelfHit({2.5, 2.0, 0.15}, sp),
                 "SensorModel base-frame AABB self-filter"
             );
             ok &= check(
-                sm.inFov(Eigen::Vector3d(2.0, 0.0, 0.5), 10.0) && !sm.inFov(Eigen::Vector3d(2.0, 0.0, -1.5), 10.0),
+                sm.inFov({2.0, 0.0, 0.5}, 10.0) && !sm.inFov({2.0, 0.0, -1.5}, 10.0),
                 "SensorModel Mid-360 vertical FOV check"
             );
+            const Eigen::Quaterniond q_id = Eigen::Quaterniond::Identity();
             const Eigen::Quaterniond q_yaw(Eigen::AngleAxisd(1.2, Eigen::Vector3d::UnitZ()));
             const Eigen::Quaterniond q_pitch(
                 Eigen::AngleAxisd(10.0 * 3.14159265358979323846 / 180.0, Eigen::Vector3d::UnitY())
             );
             ok &= check(
-                ma_map::SensorModel::tiltAngleDeg(Eigen::Quaterniond::Identity(), q_yaw) < 1e-6
-                    && std::abs(ma_map::SensorModel::tiltAngleDeg(Eigen::Quaterniond::Identity(), q_pitch) - 10.0)
-                        < 1e-3,
+                ma_map::SensorModel::tiltAngleDeg(q_id, q_yaw) < 1e-6
+                    && std::abs(ma_map::SensorModel::tiltAngleDeg(q_id, q_pitch) - 10.0) < 1e-3,
                 "SensorModel tiltAngleDeg ignores pure yaw and measures pitch accurately"
             );
         }
@@ -1299,250 +1344,153 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
 
             const auto r40 = builder.build(make_ramp_grid(t_geom, 40.0f));
             ok &= check(
-                r40.cells[static_cast<size_t>(20 * 20 + 10)] == ma_map::CellState::OCCUPIED,
+                cell_at(r40, 20, 10) == ma_map::CellState::OCCUPIED,
                 "StaticTerrainBuilder 40deg steep slope OCCUPIED"
             );
 
-            // 0.20m 实心高台 + 0.25m 限高杆 + 0.16m 低杆
-            auto scene = ma_map::StaticTerrainBuilder::VoxelColumnGrid::create(t_geom, true, false);
-            for (int ix = 0; ix < 40; ++ix) {
-                for (int iy = 0; iy < 20; ++iy) {
-                    const size_t idx = static_cast<size_t>(ix * 20 + iy);
-                    if (ix >= 25 && ix <= 35 && iy >= 5 && iy <= 15) {
-                        // 0.20m 高台
-                        scene.occ_spans[idx].push_back({-0.05f, 0.20f});
-                    } else {
-                        scene.occ_spans[idx].push_back({-0.05f, 0.0f});
-                        if (ix >= 8 && ix <= 10 && iy >= 5 && iy <= 15) {
-                            // 0.25m 限高杆（净空 0.25 >= 0.225 -> 可通行 + 记录 overhang_min_z）
-                            scene.occ_spans[idx].push_back({0.25f, 0.35f});
-                        } else if (ix >= 16 && ix <= 18 && iy >= 5 && iy <= 15) {
-                            // 0.16m 低杆（净空 0.16 < 0.225 -> 判障碍）
-                            scene.occ_spans[idx].push_back({0.16f, 0.24f});
-                        }
-                    }
+            // 0.20m 实心高台 + 0.25m 限高杆（可通行 + overhang_min_z）+ 0.16m 低杆（障碍）
+            const auto rs = builder.build(make_voxel_scene(
+                t_geom,
+                true,
+                false,
+                {
+                    {0, 39, 0, 19, -0.05f, 0.0f},
+                    {25, 35, 5, 15, -0.05f, 0.20f, false, true},
+                    {8, 10, 5, 15, 0.25f, 0.35f},
+                    {16, 18, 5, 15, 0.16f, 0.24f},
                 }
-            }
-            const auto rs = builder.build(scene);
-            const size_t plat_in = static_cast<size_t>(30 * 20 + 10);
-            const size_t plat_edge = static_cast<size_t>(25 * 20 + 10);
-            const size_t plat_inner2 = static_cast<size_t>(27 * 20 + 10);
-            const size_t bar_high = static_cast<size_t>(9 * 20 + 10);
-            const size_t bar_low = static_cast<size_t>(17 * 20 + 10);
+            ));
             ok &= check(
-                rs.cells[plat_in] == ma_map::CellState::FREE && rs.cells[plat_inner2] == ma_map::CellState::FREE
-                    && std::abs(rs.terrain_prior.ground_z[plat_in] - 0.20f) < 1e-4f
-                    && rs.cells[plat_edge] == ma_map::CellState::OCCUPIED,
+                cell_at(rs, 30, 10) == ma_map::CellState::FREE && cell_at(rs, 27, 10) == ma_map::CellState::FREE
+                    && std::abs(ground_at(rs, 30, 10) - 0.20f) < 1e-4f
+                    && cell_at(rs, 25, 10) == ma_map::CellState::OCCUPIED,
                 "StaticTerrainBuilder 0.20m platform top FREE without edge bleed and curb OCCUPIED"
             );
             ok &= check(
-                rs.cells[bar_high] == ma_map::CellState::FREE
-                    && std::isfinite(rs.terrain_prior.overhang_min_z[bar_high])
-                    && std::abs(rs.terrain_prior.overhang_min_z[bar_high] - 0.25f) < 1e-4f,
+                cell_at(rs, 9, 10) == ma_map::CellState::FREE && std::isfinite(overhang_at(rs, 9, 10))
+                    && std::abs(overhang_at(rs, 9, 10) - 0.25f) < 1e-4f,
                 "StaticTerrainBuilder 0.25m height-limit bar FREE with accurate overhang_min_z"
             );
-            ok &=
-                check(rs.cells[bar_low] == ma_map::CellState::OCCUPIED, "StaticTerrainBuilder 0.16m low bar OCCUPIED");
+            ok &= check(
+                cell_at(rs, 17, 10) == ma_map::CellState::OCCUPIED,
+                "StaticTerrainBuilder 0.16m low bar OCCUPIED"
+            );
 
             // 8c-2. 点云模式：宽厚/分层无地面隧道悬空过滤 + 无地面/开放 0.16m 矮杆保持 OCCUPIED
-            auto tunnel_scene = ma_map::StaticTerrainBuilder::VoxelColumnGrid::create(t_geom, false, true);
-            for (int ix = 0; ix < 40; ++ix) {
-                for (int iy = 0; iy < 20; ++iy) {
-                    const size_t idx = static_cast<size_t>(ix * 20 + iy);
-                    if (ix >= 7 && ix <= 21 && iy >= 3 && iy <= 16) {
-                        // 宽无地面隧道（宽 15 格 = 0.75m > 2 * overhang_ground_radius）：厚顶 + 分层顶 + 薄顶
-                        if (ix <= 11) {
-                            tunnel_scene.occ_spans[idx].push_back({0.30f, 0.48f});
-                        } else if (ix <= 16) {
-                            tunnel_scene.occ_spans[idx].push_back({0.30f, 0.34f});
-                            tunnel_scene.occ_spans[idx].push_back({0.42f, 0.46f});
-                        } else {
-                            tunnel_scene.occ_spans[idx].push_back({0.30f, 0.34f});
-                        }
-                        tunnel_scene.cleared_spans[idx].push_back({0.02f, 0.28f});
-                    } else if (ix >= 25 && ix <= 27 && iy >= 3 && iy <= 16) {
-                        // 无地面 0.16m 低杆（下方有射线扫空但净空 0.16 < 0.225 -> 必须保持 OCCUPIED）
-                        tunnel_scene.occ_spans[idx].push_back({0.16f, 0.20f});
-                        tunnel_scene.cleared_spans[idx].push_back({-0.01f, 0.15f});
-                    } else if (ix >= 30 && ix <= 38 && iy >= 3 && iy <= 16) {
-                        // 有地面但夹层被射线扫空的 0.16m 宽矮雨棚 -> 必须保持 OCCUPIED（不得被高台恢复误放）
-                        tunnel_scene.occ_spans[idx].push_back({-0.01f, 0.01f});
-                        tunnel_scene.occ_spans[idx].push_back({0.16f, 0.20f});
-                        tunnel_scene.cleared_spans[idx].push_back({0.02f, 0.15f});
-                    } else {
-                        tunnel_scene.occ_spans[idx].push_back({-0.01f, 0.01f});
-                    }
+            const auto rt = builder.build(make_voxel_scene(
+                t_geom,
+                false,
+                true,
+                {
+                    {0, 39, 0, 19, -0.01f, 0.01f},
+                    {7, 11, 3, 16, 0.30f, 0.48f, false, true},
+                    {12, 16, 3, 16, 0.30f, 0.34f, false, true},
+                    {12, 16, 3, 16, 0.42f, 0.46f},
+                    {17, 21, 3, 16, 0.30f, 0.34f, false, true},
+                    {7, 21, 3, 16, 0.02f, 0.28f, true},
+                    {25, 27, 3, 16, 0.16f, 0.20f, false, true},
+                    {25, 27, 3, 16, -0.01f, 0.15f, true},
+                    {30, 38, 3, 16, 0.16f, 0.20f},
+                    {30, 38, 3, 16, 0.02f, 0.15f, true},
                 }
-            }
-            const auto rt = builder.build(tunnel_scene);
-            const size_t tun_thick = static_cast<size_t>(9 * 20 + 10);
-            const size_t tun_deep_split = static_cast<size_t>(14 * 20 + 10);
-            const size_t tun_thin = static_cast<size_t>(19 * 20 + 10);
-            const size_t bar_groundless_low = static_cast<size_t>(26 * 20 + 10);
-            const size_t awning_low = static_cast<size_t>(34 * 20 + 10);
+            ));
             ok &= check(
-                rt.cells[tun_thick] == ma_map::CellState::FREE && rt.cells[tun_deep_split] == ma_map::CellState::FREE
-                    && rt.cells[tun_thin] == ma_map::CellState::FREE
-                    && std::abs(rt.terrain_prior.ground_z[tun_deep_split]) < 0.03f
-                    && std::isfinite(rt.terrain_prior.overhang_min_z[tun_deep_split])
-                    && std::abs(rt.terrain_prior.overhang_min_z[tun_deep_split] - 0.30f) < 0.03f,
+                cell_at(rt, 9, 10) == ma_map::CellState::FREE && cell_at(rt, 14, 10) == ma_map::CellState::FREE
+                    && cell_at(rt, 19, 10) == ma_map::CellState::FREE && std::abs(ground_at(rt, 14, 10)) < 0.03f
+                    && std::isfinite(overhang_at(rt, 14, 10)) && std::abs(overhang_at(rt, 14, 10) - 0.30f) < 0.03f,
                 "StaticTerrainBuilder filters wide thick/split groundless tunnel overhang"
             );
             ok &= check(
-                rt.cells[bar_groundless_low] == ma_map::CellState::OCCUPIED
-                    && rt.cells[awning_low] == ma_map::CellState::OCCUPIED,
+                cell_at(rt, 26, 10) == ma_map::CellState::OCCUPIED
+                    && cell_at(rt, 34, 10) == ma_map::CellState::OCCUPIED,
                 "StaticTerrainBuilder keeps groundless 0.16m low bar and ray-cleared 0.16m awning OCCUPIED"
             );
 
             // 8c-3. 点云模式：空心高台底缝透射低地漏点恢复 + 内部单格孔洞修补 + 台沿/柱子/窄低杆保持 OCCUPIED
-            auto plat_scene = ma_map::StaticTerrainBuilder::VoxelColumnGrid::create(t_geom, false, true);
-            for (int ix = 0; ix < 40; ++ix) {
-                for (int iy = 0; iy < 20; ++iy) {
-                    const size_t idx = static_cast<size_t>(ix * 20 + iy);
-                    if (ix >= 4 && ix <= 15 && iy >= 4 && iy <= 15) {
-                        if (ix == 4 || ix == 15 || iy == 4 || iy == 15) {
-                            // 高台竖直台沿（HARD_OCC）
-                            plat_scene.occ_spans[idx].push_back({-0.01f, 0.22f});
-                        } else if (ix >= 12 && ix <= 13 && iy >= 12 && iy <= 13) {
-                            // 高台内部 2x2 立柱（HARD_OCC）
-                            plat_scene.occ_spans[idx].push_back({0.18f, 0.60f});
-                        } else if (ix == 9 && iy == 9) {
-                            // 仅剩低地漏点的 1 格内部孔洞
-                            plat_scene.occ_spans[idx].push_back({-0.01f, 0.01f});
-                        } else if (ix == 10 && iy == 10) {
-                            // 未观测扫描缝（1 格内部孔洞）
-                        } else {
-                            // 低地漏点 + 0.20m 高台顶面双层叠置（夹层无射线扫空）
-                            plat_scene.occ_spans[idx].push_back({-0.01f, 0.01f});
-                            plat_scene.occ_spans[idx].push_back({0.18f, 0.22f});
-                        }
-                    } else if (ix >= 22 && ix <= 24 && iy >= 4 && iy <= 15) {
-                        // 0.15m 窄低杆（即使夹层无扫空，宽度不足 0.35m 仍须保持 OCCUPIED）
-                        plat_scene.occ_spans[idx].push_back({-0.01f, 0.01f});
-                        plat_scene.occ_spans[idx].push_back({0.16f, 0.20f});
-                    } else {
-                        plat_scene.occ_spans[idx].push_back({-0.01f, 0.01f});
-                    }
+            auto plat_scene = make_voxel_scene(
+                t_geom,
+                false,
+                true,
+                {
+                    {0, 39, 0, 19, -0.01f, 0.01f},
+                    {5, 14, 5, 14, 0.18f, 0.22f},
+                    {4, 4, 4, 15, -0.01f, 0.22f, false, true},
+                    {15, 15, 4, 15, -0.01f, 0.22f, false, true},
+                    {4, 15, 4, 4, -0.01f, 0.22f, false, true},
+                    {4, 15, 15, 15, -0.01f, 0.22f, false, true},
+                    {12, 13, 12, 13, 0.18f, 0.60f, false, true},
+                    {9, 9, 9, 9, -0.01f, 0.01f, false, true},
+                    {22, 24, 4, 15, 0.16f, 0.20f},
                 }
-            }
+            );
+            plat_scene.occ_spans[static_cast<size_t>(10 * 20 + 10)].clear(); // 1 格未观测扫描缝
             const auto rp = builder.build(plat_scene);
-            const size_t hp_in = static_cast<size_t>(7 * 20 + 7);
-            const size_t hp_hole_low = static_cast<size_t>(9 * 20 + 9);
-            const size_t hp_hole_unobs = static_cast<size_t>(10 * 20 + 10);
-            const size_t hp_curb = static_cast<size_t>(4 * 20 + 10);
-            const size_t hp_pillar = static_cast<size_t>(12 * 20 + 12);
-            const size_t hp_narrow_bar = static_cast<size_t>(23 * 20 + 10);
             ok &= check(
-                rp.cells[hp_in] == ma_map::CellState::FREE && rp.cells[hp_hole_low] == ma_map::CellState::FREE
-                    && rp.cells[hp_hole_unobs] == ma_map::CellState::FREE
-                    && std::abs(rp.terrain_prior.ground_z[hp_in] - 0.20f) < 0.03f
-                    && std::abs(rp.terrain_prior.ground_z[hp_hole_low] - 0.20f) < 0.03f
-                    && std::abs(rp.terrain_prior.ground_z[hp_hole_unobs] - 0.20f) < 0.03f,
+                cell_at(rp, 7, 7) == ma_map::CellState::FREE && cell_at(rp, 9, 9) == ma_map::CellState::FREE
+                    && cell_at(rp, 10, 10) == ma_map::CellState::FREE && std::abs(ground_at(rp, 7, 7) - 0.20f) < 0.03f
+                    && std::abs(ground_at(rp, 9, 9) - 0.20f) < 0.03f && std::abs(ground_at(rp, 10, 10) - 0.20f) < 0.03f,
                 "StaticTerrainBuilder recovers hollow 0.20m platform with leaked low floor and fills 1-cell interior holes"
             );
             ok &= check(
-                rp.cells[hp_curb] == ma_map::CellState::OCCUPIED && rp.cells[hp_pillar] == ma_map::CellState::OCCUPIED
-                    && rp.cells[hp_narrow_bar] == ma_map::CellState::OCCUPIED,
+                cell_at(rp, 4, 10) == ma_map::CellState::OCCUPIED && cell_at(rp, 12, 12) == ma_map::CellState::OCCUPIED
+                    && cell_at(rp, 23, 10) == ma_map::CellState::OCCUPIED,
                 "StaticTerrainBuilder preserves raised-platform curb, interior pillar, and narrow 0.16m bar OCCUPIED"
             );
 
-            // 8c-4. R3/R4/R5 回归：远距限高杆 + 墙边离群噪点 + 隧道出口顶沿延续，同时守住高台矮杆/斜拱/0.30m 落差底线
-            {
-                const auto g4 =
-                    grid_map::GridGeometry::fromOriginAndSize(Eigen::Vector2d(0.0, 0.0), Eigen::Vector2i(36, 20), 0.05);
-                auto sc4 = ma_map::StaticTerrainBuilder::VoxelColumnGrid::create(g4, false, true);
-                // 地面在 ix in [0..6] (z=-0.22)，中间 [7..17] 无地面（距离 10 格 > overhang_ground_radius=6）
-                for (int ix = 0; ix <= 6; ++ix) {
-                    for (int iy = 2; iy <= 17; ++iy) {
-                        sc4.occ_spans[static_cast<size_t>(ix * 20 + iy)].push_back({-0.23f, -0.21f});
-                    }
+            // 8c-4. R3/R4/R5 回归：远距限高杆 + 墙边离群噪点 + 隧道出口顶沿延续，同时守住高台矮杆/0.30m 落差底线
+            const auto g4 =
+                grid_map::GridGeometry::fromOriginAndSize(Eigen::Vector2d(0.0, 0.0), Eigen::Vector2i(36, 20), 0.05);
+            const auto r4 = builder.build(make_voxel_scene(
+                g4,
+                false,
+                true,
+                {
+                    {0, 6, 2, 17, -0.23f, -0.21f},
+                    {14, 20, 2, 2, -0.22f, 0.55f},
+                    {14, 20, 17, 17, -0.22f, 0.55f},
+                    {16, 18, 3, 16, 0.08f, 0.28f},
+                    {17, 17, 3, 3, 0.01f, 0.28f, false, true},
+                    {16, 18, 3, 16, -0.18f, 0.05f, true},
+                    {19, 19, 3, 16, 0.08f, 0.13f},
+                    {20, 27, 2, 17, -0.23f, -0.21f},
+                    {28, 35, 2, 17, 0.07f, 0.09f},
                 }
-                // 隧道两侧竖墙 iy=2 和 iy=17
-                for (int ix = 14; ix <= 20; ++ix) {
-                    sc4.occ_spans[static_cast<size_t>(ix * 20 + 2)].push_back({-0.22f, 0.55f});
-                    sc4.occ_spans[static_cast<size_t>(ix * 20 + 17)].push_back({-0.22f, 0.55f});
-                }
-                // 远距厚限高杆 ix in [16..18], iy in [3..16] (z in [0.08, 0.28], 厚度 0.20 > 0.11 进阶段 1.5A)，
-                // 下方净空 [-0.18, 0.05] 被扫空；且在 (17, 3) 放入单格向下漂移离群噪点 (0.01..0.28)
-                for (int ix = 16; ix <= 18; ++ix) {
-                    for (int iy = 3; iy <= 16; ++iy) {
-                        const size_t idx = static_cast<size_t>(ix * 20 + iy);
-                        const float zlo = (ix == 17 && iy == 3) ? 0.01f : 0.08f;
-                        sc4.occ_spans[idx].push_back({zlo, 0.28f});
-                        sc4.cleared_spans[idx].push_back({-0.18f, 0.05f});
-                    }
-                }
-                // 出口最外 1 格顶沿 ix=19（无下方射线扫空），紧邻出口外真地面 ix=20..24 (z=-0.22)
-                for (int iy = 3; iy <= 16; ++iy) {
-                    sc4.occ_spans[static_cast<size_t>(19 * 20 + iy)].push_back({0.08f, 0.13f});
-                }
-                for (int ix = 20; ix <= 24; ++ix) {
-                    for (int iy = 2; iy <= 17; ++iy) {
-                        sc4.occ_spans[static_cast<size_t>(ix * 20 + iy)].push_back({-0.23f, -0.21f});
-                    }
-                }
-                // 0.30m 台阶/落差在 ix in [28..35] (z=+0.08)，边缘 ix=28 必须保持 OCCUPIED
-                for (int ix = 28; ix <= 35; ++ix) {
-                    for (int iy = 2; iy <= 17; ++iy) {
-                        sc4.occ_spans[static_cast<size_t>(ix * 20 + iy)].push_back({0.07f, 0.09f});
-                    }
-                }
-                for (int ix = 25; ix <= 27; ++ix) {
-                    for (int iy = 2; iy <= 17; ++iy) {
-                        sc4.occ_spans[static_cast<size_t>(ix * 20 + iy)].push_back({-0.23f, -0.21f});
-                    }
-                }
-                const auto r4 = builder.build(sc4);
-                ok &= check(
-                    r4.cells[static_cast<size_t>(17 * 20 + 10)] == ma_map::CellState::FREE
-                        && r4.cells[static_cast<size_t>(17 * 20 + 4)] == ma_map::CellState::FREE
-                        && r4.cells[static_cast<size_t>(19 * 20 + 10)] == ma_map::CellState::FREE
-                        && r4.cells[static_cast<size_t>(20 * 20 + 10)] == ma_map::CellState::FREE,
-                    "StaticTerrainBuilder clears distant noisy thick bar and 1-cell unrayed tunnel exit lip"
-                );
-                ok &= check(
-                    r4.cells[static_cast<size_t>(17 * 20 + 2)] == ma_map::CellState::OCCUPIED
-                        && r4.cells[static_cast<size_t>(17 * 20 + 17)] == ma_map::CellState::OCCUPIED
-                        && r4.cells[static_cast<size_t>(28 * 20 + 10)] == ma_map::CellState::OCCUPIED,
-                    "StaticTerrainBuilder preserves tunnel side walls and 0.30m drop-off high edge OCCUPIED"
-                );
+            ));
+            ok &= check(
+                cell_at(r4, 17, 10) == ma_map::CellState::FREE && cell_at(r4, 17, 4) == ma_map::CellState::FREE
+                    && cell_at(r4, 19, 10) == ma_map::CellState::FREE && cell_at(r4, 20, 10) == ma_map::CellState::FREE,
+                "StaticTerrainBuilder clears distant noisy thick bar and 1-cell unrayed tunnel exit lip"
+            );
+            ok &= check(
+                cell_at(r4, 17, 2) == ma_map::CellState::OCCUPIED && cell_at(r4, 17, 17) == ma_map::CellState::OCCUPIED
+                    && cell_at(r4, 28, 10) == ma_map::CellState::OCCUPIED,
+                "StaticTerrainBuilder preserves tunnel side walls and 0.30m drop-off high edge OCCUPIED"
+            );
 
-                // 负面安全测试：高台(z=0.20) 上方的 0.16m 矮杆(z=0.36) 不得错借台外低地(z=0.0, 距离 8 格) 被误清
-                auto sc_plat_low = ma_map::StaticTerrainBuilder::VoxelColumnGrid::create(g4, false, true);
-                for (int ix = 0; ix <= 4; ++ix) {
-                    for (int iy = 0; iy < 20; ++iy) {
-                        sc_plat_low.occ_spans[static_cast<size_t>(ix * 20 + iy)].push_back({-0.01f, 0.01f});
-                    }
+            // 负面安全测试：高台(z=0.20) 上方的 0.16m 矮杆(z=0.36) 不得错借台外低地(z=0.0, 距离 8 格) 被误清
+            const auto r_pl = builder.build(make_voxel_scene(
+                g4,
+                false,
+                true,
+                {
+                    {0, 4, 0, 19, -0.01f, 0.01f},
+                    {12, 15, 4, 15, 0.36f, 0.42f},
+                    {12, 15, 4, 15, 0.22f, 0.34f, true},
                 }
-                for (int ix = 12; ix <= 15; ++ix) {
-                    for (int iy = 4; iy <= 15; ++iy) {
-                        const size_t idx = static_cast<size_t>(ix * 20 + iy);
-                        sc_plat_low.occ_spans[idx].push_back({0.36f, 0.42f});
-                        sc_plat_low.cleared_spans[idx].push_back({0.22f, 0.34f});
-                    }
-                }
-                const auto r_pl = builder.build(sc_plat_low);
-                ok &= check(
-                    r_pl.cells[static_cast<size_t>(13 * 20 + 10)] == ma_map::CellState::OCCUPIED,
-                    "StaticTerrainBuilder keeps 0.16m low bar on elevated platform OCCUPIED despite distant lower floor"
-                );
-            }
+            ));
+            ok &= check(
+                cell_at(r_pl, 13, 10) == ma_map::CellState::OCCUPIED,
+                "StaticTerrainBuilder keeps 0.16m low bar on elevated platform OCCUPIED despite distant lower floor"
+            );
         }
 
         // 8d. OnlineTerrainMapper: 零先验建图 + 信任半径截断远距噪点 + 3D 射线清除动态过客 + 坐标严格对齐
         {
             const ma_map::SensorModel sm = make_mid360_sensor();
-
-            ma_map::OnlineTerrainMapper::Config mcfg;
-            mcfg.resolution = 0.05;
-            mcfg.trust_range = 4.0;
-            mcfg.clear_range = 8.0;
-            mcfg.static_min_hits = 2;
+            const auto mcfg = make_mapper_cfg(4.0, 8.0, 2);
             ma_map::OnlineTerrainMapper mapper(mcfg);
-
-            const Eigen::Vector3d p_base(0.0, 0.0, 0.0);
             const Eigen::Quaterniond q_base = Eigen::Quaterniond::Identity();
-            const ma_map::SensorPose sp = sm.computePose(p_base, q_base);
+            const ma_map::SensorPose sp = sm.computePose(Eigen::Vector3d::Zero(), q_base);
 
             auto makeFrame = [](bool with_dynamic) {
                 std::vector<Eigen::Vector3d> pts;
@@ -1550,9 +1498,7 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 append_box_xyz(pts, 3.025, 3.025, -0.975, 0.975, 0.025, 0.725);
                 if (with_dynamic) append_box_xyz(pts, 1.525, 1.525, 0.025, 0.025, 0.225, 0.525);
                 // 远距噪点在 (6.525, 0.025, 0.30)（超过 trust_range=4.0m，必须被拒收）
-                for (int k = 0; k < 5; ++k) {
-                    pts.emplace_back(6.525, 0.025, 0.25 + 0.05 * k);
-                }
+                append_box_xyz(pts, 6.525, 6.525, 0.025, 0.025, 0.25, 0.46);
                 return pts;
             };
 
@@ -1631,58 +1577,31 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
 
             // 8d-3. R1/R2 回归：墙沿虚影过滤 + z_min_mm 分位抗向下离群点 + 超预览半径射线清障 2D 同步
             {
-                ma_map::OnlineTerrainMapper::Config mcfg3 = mcfg;
-                mcfg3.preview_radius = 2.0;
-                mcfg3.trust_range = 2.0;
-                mcfg3.clear_range = 6.0;
-                mcfg3.max_clear_rays_per_frame = 4000;
-                ma_map::OnlineTerrainMapper r12_mapper(mcfg3);
-
-                ma_map::LayeredMap::Config lm_sync_cfg;
-                lm_sync_cfg.x_left = 1.0;
-                lm_sync_cfg.x_right = 6.0;
-                lm_sync_cfg.y_left = 2.0;
-                lm_sync_cfg.y_right = 2.0;
-                lm_sync_cfg.resolution = 0.05;
-                ma_map::LayeredMap sync_lm(lm_sync_cfg);
+                ma_map::OnlineTerrainMapper r12_mapper(make_mapper_cfg(2.0, 6.0, 2, 2.0, 4000));
+                ma_map::LayeredMap sync_lm(make_layered_config(1.0, 6.0, 2.0, 2.0, 0.05));
                 sync_lm.setMode(ma_map::MapMode::MAPPING);
 
-                const ma_map::SensorPose sp0 = sm.computePose(Eigen::Vector3d(0.0, 0.0, 0.0), q_base);
+                const ma_map::SensorPose sp0 = sm.computePose(Eigen::Vector3d::Zero(), q_base);
+                auto sync_frames = [&](const std::vector<Eigen::Vector3d>& pts, const ma_map::SensorPose& pose, int n) {
+                    for (int f = 0; f < n; ++f) {
+                        if (const auto fr = r12_mapper.integrateFrame(pts, pose, q_base, sm, true); fr.has_value()) {
+                            sync_lm.updateFromPerception(*fr);
+                        }
+                    }
+                };
                 // 步骤 1：在 x=1.525 写入 2 帧动态障碍 + 地面，并用局部预览同步进 2D LayeredMap
                 std::vector<Eigen::Vector3d> init_pts;
-                for (double x = 0.525; x <= 1.925; x += 0.05) {
-                    for (double y = -0.525; y <= 0.525; y += 0.05) {
-                        init_pts.emplace_back(x, y, 0.0);
-                    }
-                }
-                for (double z = 0.205; z <= 0.405; z += 0.05) {
-                    init_pts.emplace_back(1.525, 0.025, z);
-                }
-                for (int f = 0; f < 2; ++f) {
-                    const auto fr = r12_mapper.integrateFrame(init_pts, sp0, q_base, sm, true);
-                    if (fr.has_value()) {
-                        sync_lm.updateFromPerception(*fr);
-                    }
-                }
-                auto snap_before = sync_lm.getSnapshot();
-                Eigen::Vector2i id_dyn_sync;
-                snap_before->posToIndex(Eigen::Vector2d(1.525, 0.025), id_dyn_sync);
-                const bool dyn_written_2d = snap_before->isOccupied(id_dyn_sync);
+                append_plane_xy(init_pts, 0.525, 1.925, -0.525, 0.525, 0.0);
+                append_box_xyz(init_pts, 1.525, 1.525, 0.025, 0.025, 0.205, 0.405);
+                sync_frames(init_pts, sp0, 2);
+                const bool dyn_written_2d = snapshot_is_occ(sync_lm.getSnapshot(), 1.525, 0.025);
 
                 // 步骤 2：机器人后退到 x=-1.5（使 x=1.525 距车 3.025m > preview_radius=2.0m 但在 clear_range=6.0m 内），
                 // 发射穿过 (1.525, 0.025, 0.205..0.405) 命中 x=4.0 远墙的射线 6 帧，验证 2D 旧障碍被同步清除
                 const ma_map::SensorPose sp_far = sm.computePose(Eigen::Vector3d(-1.5, 0.0, 0.0), q_base);
                 std::vector<Eigen::Vector3d> far_clear_pts;
                 append_box_xyz(far_clear_pts, 4.0, 4.0, 0.025, 0.025, 0.20, 0.62, 0.05, 0.02);
-                for (int f = 0; f < 6; ++f) {
-                    if (const auto fr = r12_mapper.integrateFrame(far_clear_pts, sp_far, q_base, sm, true);
-                        fr.has_value())
-                    {
-                        sync_lm.updateFromPerception(*fr);
-                    }
-                }
-                auto snap_after = sync_lm.getSnapshot();
-                snap_after->posToIndex(Eigen::Vector2d(1.525, 0.025), id_dyn_sync);
+                sync_frames(far_clear_pts, sp_far, 6);
                 ma_map::CellState r12_st {};
                 const bool global_cleared =
                     lookup_built_cell(r12_mapper.buildGlobalStaticMap(), Eigen::Vector2d(1.525, 0.025), &r12_st)
@@ -1693,7 +1612,7 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 );
                 ok &= check(global_cleared, "OnlineTerrainMapper 3D ray clears obstacle beyond preview_radius");
                 ok &= check(
-                    !snap_after->isOccupied(id_dyn_sync),
+                    !snapshot_is_occ(sync_lm.getSnapshot(), 1.525, 0.025),
                     "OnlineTerrainMapper syncs outside-preview ray-erased obstacle into 2D LayeredMap"
                 );
 
@@ -1796,19 +1715,11 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                     0.725,
                     0.925
                 };
-                for (double zv: z_levels) {
+                for (double zv: z_levels)
                     multi_z_pts.emplace_back(1.525, 0.025, zv);
-                }
-                for (int f = 0; f < 2; ++f) {
-                    (void)zcol_mapper.integrateFrame(multi_z_pts, sp0, q_base, sm, false);
-                }
+                integrate_frames(zcol_mapper, multi_z_pts, sp0, q_base, sm, 2);
                 std::vector<Eigen::Vector3f> multi_z_out;
-                zcol_mapper.extractStaticVoxelCloud(
-                    Eigen::Vector3d(1.4, -0.1, -2.0),
-                    Eigen::Vector3d(1.7, 0.2, 3.0),
-                    multi_z_out,
-                    1000
-                );
+                zcol_mapper.extractStaticVoxelCloud({1.4, -0.1, -2.0}, {1.7, 0.2, 3.0}, multi_z_out, 1000);
                 ok &= check(
                     multi_z_out.size() == (sizeof(z_levels) / sizeof(z_levels[0])),
                     "OnlineTerrainMapper sorted ZColumn handles out-of-order negative and >64-span Z insertions"
@@ -1821,33 +1732,25 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             const auto n_geom =
                 grid_map::GridGeometry::fromOriginAndSize(Eigen::Vector2d(-1.0, -2.5), Eigen::Vector2i(100, 100), 0.05);
             std::vector<ma_map::CellState> n_cells(n_geom.cellCount(), ma_map::CellState::FREE);
-            ma_map::StaticTerrainPrior n_prior = ma_map::StaticTerrainPrior::createEmpty(n_geom);
-            std::fill(n_prior.ground_z.begin(), n_prior.ground_z.end(), 0.0f);
-            // 静态墙体 x = 3.0m（ix = 80）
-            for (int iy = 0; iy < 100; ++iy) {
+            ma_map::StaticTerrainPrior n_prior = make_flat_prior(n_geom, 0.0f);
+            // 静态墙体 x = 3.0m（ix = 80）+ 已知静态悬空限高杆区域 x in [1.0, 1.5], y in [-1.5, -0.5]
+            for (int iy = 0; iy < 100; ++iy)
                 n_cells[static_cast<size_t>(n_geom.toAddress(80, iy))] = ma_map::CellState::OCCUPIED;
-            }
-            // 已知静态悬空限高杆区域 x in [1.0, 1.5], y in [-1.5, -0.5], overhang_min_z = 0.25m
             for (int ix = 40; ix <= 50; ++ix) {
-                for (int iy = 20; iy <= 40; ++iy) {
-                    n_prior.overhang_min_z[static_cast<size_t>(n_geom.toAddress(ix, iy))] = 0.25f;
-                }
+                for (int iy = 20; iy <= 40; ++iy)
+                    n_prior.setOverhangMinZ(ix, iy, 0.25f);
             }
 
-            ma_map::SaveOptions ns_opts;
-            ns_opts.crop_to_explored = false;
-            ns_opts.save_terrain_prior = true;
-            const auto n_saved =
-                ma_map::MapIO::save((tmp_dir / "stvl_static").string(), n_geom, n_cells, ns_opts, &n_prior);
+            const auto n_saved = ma_map::MapIO::save(
+                (tmp_dir / "stvl_static").string(),
+                n_geom,
+                n_cells,
+                make_save_opts(false, 0, false, true),
+                &n_prior
+            );
             ok &= check(n_saved.has_value() && n_saved->saved_terrain_prior, "DynamicStvlLayer test static map saved");
 
-            ma_map::LayeredMap::Config lm_cfg;
-            lm_cfg.x_left = 1.0;
-            lm_cfg.x_right = 4.0;
-            lm_cfg.y_left = 2.5;
-            lm_cfg.y_right = 2.5;
-            lm_cfg.resolution = 0.05;
-            ma_map::LayeredMap nav_lm(lm_cfg);
+            ma_map::LayeredMap nav_lm(make_layered_config(1.0, 4.0, 2.5, 2.5, 0.05));
             nav_lm.setMode(ma_map::MapMode::NAVIGATION);
             const auto n_loaded = nav_lm.loadStaticMap(n_saved->pgm_path);
             ok &= check(
@@ -1860,55 +1763,20 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 "StaticNavContext exposes static_esdf and terrain_prior"
             );
 
-            ma_map::SensorModel::Config scfg;
-            scfg.t_base_lidar = Eigen::Vector3d(0.0, 0.0, 0.194);
-            scfg.rpy_deg = Eigen::Vector3d(0.0, -20.0, 0.0);
-            ma_map::SensorModel sm(scfg);
+            const ma_map::SensorModel sm = make_mid360_sensor();
             ma_map::DynamicStvlLayer stvl;
-
-            const Eigen::Vector3d p_base(0.0, 0.0, 0.0);
             const Eigen::Quaterniond q_base = Eigen::Quaterniond::Identity();
-            const ma_map::SensorPose sp = sm.computePose(p_base, q_base);
+            const ma_map::SensorPose sp = sm.computePose(Eigen::Vector3d::Zero(), q_base);
             constexpr double kDriftZ = 0.10;
 
             auto makeNavCloud = [&](bool with_dyn) {
                 std::vector<Eigen::Vector3d> pts;
-                // 含 +0.10m Z 漂移的地面点
-                for (double x = 0.6; x <= 2.7; x += 0.10) {
-                    for (double y = -1.5; y <= 1.5; y += 0.10) {
-                        pts.emplace_back(x, y, kDriftZ);
-                    }
-                }
-                // 墙边 0.05m 抖动点（距静态墙 x=3.025 <= wall_suppress_dist=0.08m，应被纯静态 ESDF 抑制）
-                for (double y = -1.2; y <= 1.2; y += 0.08) {
-                    for (double z = 0.25; z <= 0.65; z += 0.08) {
-                        pts.emplace_back(2.97, y, z + kDriftZ);
-                    }
-                }
-                // 静态墙体背景点（作为射线清除背景）
-                // 墙顶需覆盖最高动态体素在 x=3.025 处的投影：z_wall = 0.194 + (0.675-0.194)*3.025/1.725
-                // = 1.0375m；原 0.85+0.10=0.95m 不与该射线相交，导致顶层体素永远无“后方回波”。
-                for (double y = -1.2; y <= 1.2; y += 0.05) {
-                    for (double z = 0.15; z <= 1.10; z += 0.05) {
-                        pts.emplace_back(3.025, y, z + kDriftZ);
-                    }
-                }
-                // 已知限高杆点（z_corr = 0.26 >= 0.25 - 0.06，应被 terrain_prior 剥离）
-                for (double x = 1.05; x <= 1.45; x += 0.05) {
-                    for (double y = -1.45; y <= -0.55; y += 0.05) {
-                        pts.emplace_back(x, y, 0.26 + kDriftZ);
-                    }
-                }
-                // 动态障碍物簇（位于 (1.8, 0.0)，高度 0.25..0.55）
-                if (with_dyn) {
-                    for (double x = 1.72; x <= 1.88; x += 0.05) {
-                        for (double y = -0.10; y <= 0.10; y += 0.05) {
-                            for (double z = 0.25; z <= 0.55; z += 0.05) {
-                                pts.emplace_back(x, y, z + kDriftZ);
-                            }
-                        }
-                    }
-                }
+                append_plane_xy(pts, 0.6, 2.7, -1.5, 1.5, kDriftZ, 0.10); // 含 +0.10m 漂移地面
+                append_box_xyz(pts, 2.97, 2.97, -1.2, 1.2, 0.25 + kDriftZ, 0.65 + kDriftZ, 0.08, 0.08); // 墙边抖动
+                // 静态墙体背景（覆盖最高动态体素在 x=3.025 处的射线投影 z≈1.0375m）
+                append_box_xyz(pts, 3.025, 3.025, -1.2, 1.2, 0.15 + kDriftZ, 1.10 + kDriftZ, 0.05, 0.05);
+                append_plane_xy(pts, 1.05, 1.45, -1.45, -0.55, 0.26 + kDriftZ, 0.05); // 已知限高杆
+                if (with_dyn) append_box_xyz(pts, 1.72, 1.88, -0.10, 0.10, 0.25 + kDriftZ, 0.55 + kDriftZ);
                 return pts;
             };
 
@@ -1948,22 +1816,19 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             const auto ms_geom =
                 grid_map::GridGeometry::fromOriginAndSize(Eigen::Vector2d(0.0, 0.0), Eigen::Vector2i(4, 4), 0.05);
             ma_map::StaticTerrainBuilder ms_builder;
-            auto ms_grid = ma_map::StaticTerrainBuilder::VoxelColumnGrid::create(ms_geom, true, false);
-            for (int ix = 0; ix < 4; ++ix) {
-                for (int iy = 0; iy < 4; ++iy) {
-                    auto& spans = ms_grid.occ_spans[static_cast<size_t>(ix * 4 + iy)];
-                    spans.push_back({-0.05f, 0.0f});
-                    spans.push_back({0.10f, 0.0f}); // 倒置：应归一化为 [0.0, 0.10] 后与地面段合并
-                    if (ix == 0 && iy == 0) {
-                        spans.push_back({kNaN, kNaN});
-                        spans.push_back({kNaN, 0.20f});
-                    }
+            const auto ms_res = ms_builder.build(make_voxel_scene(
+                ms_geom,
+                true,
+                false,
+                {
+                    {0, 3, 0, 3, -0.05f, 0.0f},
+                    {0, 3, 0, 3, 0.10f, 0.0f}, // 倒置：应归一化为 [0.0, 0.10] 后与地面段合并
+                    {0, 0, 0, 0, kNaN, kNaN},
+                    {0, 0, 0, 0, kNaN, 0.20f},
                 }
-            }
-            const auto ms_res = ms_builder.build(ms_grid);
+            ));
             bool ms_ok = ms_res.free_count == 16 && ms_res.occupied_count == 0 && ms_res.unknown_count == 0;
-            for (int i = 0; i < 16; ++i) {
-                const float gz = ms_res.terrain_prior.ground_z[static_cast<size_t>(i)];
+            for (float gz: ms_res.terrain_prior.ground_z) {
                 ms_ok = ms_ok && std::isfinite(gz) && std::abs(gz - 0.10f) < 1e-4f;
             }
             ok &= check(ms_ok, "StaticTerrainBuilder mergeSpans filters NaN/Inf and normalizes inverted spans");
@@ -1973,11 +1838,8 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
         {
             const auto dg_geom =
                 grid_map::GridGeometry::fromOriginAndSize(Eigen::Vector2d(-1.0, -1.0), Eigen::Vector2i(100, 100), 0.05);
-            auto dprior =
-                std::make_shared<ma_map::StaticTerrainPrior>(ma_map::StaticTerrainPrior::createEmpty(dg_geom));
-            std::fill(dprior->ground_z.begin(), dprior->ground_z.end(), 0.0f);
             ma_map::StaticNavContext dctx;
-            dctx.terrain_prior = dprior;
+            dctx.terrain_prior = std::make_shared<ma_map::StaticTerrainPrior>(make_flat_prior(dg_geom, 0.0f));
 
             ma_map::DynamicStvlLayer::Config dcfg;
             dcfg.drift_max_abs = 0.60f; // 允许 0.30m 突跳落入宽门限
@@ -1990,11 +1852,7 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
 
             auto make_ground = [](double z_off) {
                 std::vector<Eigen::Vector3d> pts;
-                for (double x = 0.6; x <= 3.0 + 1e-9; x += 0.10) {
-                    for (double y = -1.5; y <= 1.5 + 1e-9; y += 0.10) {
-                        pts.emplace_back(x, y, z_off);
-                    }
-                }
+                append_plane_xy(pts, 0.6, 3.0 + 1e-9, -1.5, 1.5 + 1e-9, z_off, 0.10);
                 return pts;
             };
 
@@ -2082,16 +1940,17 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             }
         }
 
-        // 9d. GridMap：safe_threshold <= 0 时占据格仍判碰撞，相邻自由格不误判
+        // 9d/9e/9f 共用 21x21 单障碍 GridMap（occ(10,10)=1）
         {
             const auto g_geom =
                 grid_map::GridGeometry::fromOriginAndSize(Eigen::Vector2d(0.0, 0.0), Eigen::Vector2i(21, 21), 0.1);
             grid_map::RowMatrixXi occ = grid_map::RowMatrixXi::Zero(21, 21);
             occ(10, 10) = 1;
-            bool surf_ok = false;
-            const auto surf = make_grid_map(g_geom, grid_map::OutOfBoundsPolicy::FREE, occ, &surf_ok);
-            ok &= check(surf_ok, "GridMap single-obstacle ESDF for collision boundary test");
+            bool single_ok = false;
+            const auto surf = make_grid_map(g_geom, grid_map::OutOfBoundsPolicy::FREE, occ, &single_ok);
 
+            // 9d. GridMap：safe_threshold <= 0 时占据格仍判碰撞，相邻自由格不误判
+            ok &= check(single_ok, "GridMap single-obstacle ESDF for collision boundary test");
             const Eigen::Vector2d p_occ = cell_center(surf, 10, 10);
             const Eigen::Vector2d p_free = cell_center(surf, 11, 10);
             ok &= check(
@@ -2117,46 +1976,28 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                     && !border.isCollision(cell_center(border, 1, 0), 0.0),
                 "GridMap border obstacle collision at threshold 0 without adjacent free false positive"
             );
-        }
 
-        // 9e. GridMap::isLineOccupancy：精确终点 p2、对角内部障碍与自由线
-        {
-            const auto g_geom =
-                grid_map::GridGeometry::fromOriginAndSize(Eigen::Vector2d(0.0, 0.0), Eigen::Vector2i(21, 21), 0.1);
-            grid_map::RowMatrixXi occ = grid_map::RowMatrixXi::Zero(21, 21);
-            occ(10, 10) = 1;
-            bool line_ok = false;
-            const auto line_map = make_grid_map(g_geom, grid_map::OutOfBoundsPolicy::FREE, occ, &line_ok);
-            ok &= check(line_ok, "GridMap line-occupancy ESDF");
-
+            // 9e. GridMap::isLineOccupancy：精确终点 p2、对角内部障碍与自由线
+            ok &= check(single_ok, "GridMap line-occupancy ESDF");
             ok &= check(
-                line_map.isLineOccupancy(cell_center(line_map, 5, 10), cell_center(line_map, 10, 10)),
+                surf.isLineOccupancy(cell_center(surf, 5, 10), cell_center(surf, 10, 10)),
                 "GridMap isLineOccupancy checks exact endpoint p2"
             );
             ok &= check(
-                line_map.isLineOccupancy(cell_center(line_map, 6, 6), cell_center(line_map, 14, 14)),
+                surf.isLineOccupancy(cell_center(surf, 6, 6), cell_center(surf, 14, 14)),
                 "GridMap isLineOccupancy catches diagonal interior obstacle"
             );
             ok &= check(
-                !line_map.isLineOccupancy(cell_center(line_map, 5, 5), cell_center(line_map, 9, 9)),
+                !surf.isLineOccupancy(cell_center(surf, 5, 5), cell_center(surf, 9, 9)),
                 "GridMap isLineOccupancy free line remains clear"
             );
-        }
 
-        // 9f. GridMap ESDF：混合图全有限且对角距离精确；全空闲/全占据退化仍有限
-        {
-            const auto g_geom =
-                grid_map::GridGeometry::fromOriginAndSize(Eigen::Vector2d(0.0, 0.0), Eigen::Vector2i(21, 21), 0.1);
-            grid_map::RowMatrixXi occ = grid_map::RowMatrixXi::Zero(21, 21);
-            occ(10, 10) = 1;
-            bool mixed_ok = false;
-            const auto mixed = make_grid_map(g_geom, grid_map::OutOfBoundsPolicy::FREE, occ, &mixed_ok);
-            ok &= check(mixed_ok, "GridMap mixed ESDF");
-
+            // 9f. GridMap ESDF：混合图全有限且对角距离精确；全空闲/全占据退化仍有限
+            ok &= check(single_ok, "GridMap mixed ESDF");
             const double expected = std::sqrt(200.0) * 0.1;
             ok &= check(
-                esdf_all_match(mixed, [](double v) { return std::isfinite(v); })
-                    && std::abs(mixed.getDistance(cell_center(mixed, 0, 0)) - expected) < 1e-4,
+                esdf_all_match(surf, [](double v) { return std::isfinite(v); })
+                    && std::abs(surf.getDistance(cell_center(surf, 0, 0)) - expected) < 1e-4,
                 "GridMap fillESDF skips +inf sites without NaN and keeps exact diagonal distance"
             );
 
@@ -2239,10 +2080,7 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             aclk.storeSec(42.25);
             ok &= check(std::abs(aclk.asClock().nowSec() - 42.25) < 1e-6, "utils::AtomicClockSource store/load");
 
-            ma_map::SensorModel::Config sc;
-            sc.t_base_lidar = Eigen::Vector3d(0.0, 0.0, 0.15);
-            sc.rpy_deg = Eigen::Vector3d::Zero();
-            ma_map::SensorModel sm(sc);
+            const ma_map::SensorModel sm = make_mid360_sensor({0.0, 0.0, 0.15}, Eigen::Vector3d::Zero());
             const auto sp = sm.computePose(Eigen::Vector3d(0.0, 0.0, 0.06), Eigen::Quaterniond::Identity());
 
             ma_map::DynamicStvlLayer::Config dc;
@@ -2254,13 +2092,7 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
 
             ma_map::StaticNavContext empty_ctx;
             std::vector<Eigen::Vector3d> obs_pts;
-            for (double x = 1.6; x <= 1.8; x += 0.05) {
-                for (double y = -0.1; y <= 0.1; y += 0.05) {
-                    for (double z = 0.25; z <= 0.45; z += 0.05) {
-                        obs_pts.emplace_back(x, y, z);
-                    }
-                }
-            }
+            append_box_xyz(obs_pts, 1.6, 1.8, -0.1, 0.1, 0.25, 0.45);
             dl.update(obs_pts, sp, Eigen::Quaterniond::Identity(), sm, empty_ctx, -1.0);
             const size_t active_before = dl.activeVoxelCount();
             // 模拟仿真重置时钟回退：体素不应因负 dt 崩溃或异常消失
@@ -2286,73 +2118,48 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             sc.self_filter_min = Eigen::Vector3d(-0.35, -0.35, -0.10);
             sc.self_filter_max = Eigen::Vector3d(0.35, 0.35, 0.55);
             ma_map::SensorModel sm(sc);
-            const auto sp = sm.computePose(Eigen::Vector3d(0.0, 0.0, 0.0), Eigen::Quaterniond::Identity());
+            const Eigen::Quaterniond q_id = Eigen::Quaterniond::Identity();
+            const auto sp = sm.computePose(Eigen::Vector3d::Zero(), q_id);
 
             // 9i-1. OnlineTerrainMapper: filtered_cloud 与 extractStaticVoxelCloud + revision
-            ma_map::OnlineTerrainMapper::Config mc;
-            mc.resolution = 0.05;
+            auto mc = make_mapper_cfg(5.0, 8.0, 2, 4.0);
             mc.min_z = -0.5;
             mc.max_z = 2.0;
-            mc.trust_range = 5.0;
-            mc.static_min_hits = 2;
-            mc.preview_radius = 4.0;
             ma_map::OnlineTerrainMapper mapper(mc);
 
             const double dNaN = std::numeric_limits<double>::quiet_NaN();
-            std::vector<Eigen::Vector3d> map_pts;
-            map_pts.emplace_back(dNaN, 0.0, 0.0); // NaN：必须滤除
-            map_pts.emplace_back(0.1, 0.0, 0.2); // 自遮挡：必须滤除
-            map_pts.emplace_back(2.0, 0.0, 3.0); // 超 max_z：必须滤除
-            map_pts.emplace_back(6.5, 0.0, 0.3); // 超 trust_range：必须滤除
-            map_pts.emplace_back(2.0, 0.0, 0.3); // 有效点 1
-            map_pts.emplace_back(2.0, 0.5, 0.5); // 有效点 2
+            const std::vector<Eigen::Vector3d> map_pts = {
+                {dNaN, 0.0, 0.0}, // NaN：滤除
+                {0.1, 0.0, 0.2}, // 自遮挡：滤除
+                {2.0, 0.0, 3.0}, // 超 max_z：滤除
+                {6.5, 0.0, 0.3}, // 超 trust_range：滤除
+                {2.0, 0.0, 0.3}, // 有效点 1
+                {2.0, 0.5, 0.5}, // 有效点 2
+            };
 
             std::vector<Eigen::Vector3f> filtered;
             const uint64_t rev0 = mapper.revision();
-            mapper.integrateFrame(map_pts, sp, Eigen::Quaterniond::Identity(), sm, false, nullptr, &filtered);
+            mapper.integrateFrame(map_pts, sp, q_id, sm, false, nullptr, &filtered);
             const uint64_t rev1 = mapper.revision();
-            mapper.integrateFrame(map_pts, sp, Eigen::Quaterniond::Identity(), sm, false, nullptr, &filtered);
+            mapper.integrateFrame(map_pts, sp, q_id, sm, false, nullptr, &filtered);
             const uint64_t rev2 = mapper.revision();
-
             ok &= check(
                 rev0 == 0 && rev1 > rev0 && rev2 > rev1 && filtered.size() == 2,
                 "OnlineTerrainMapper filtered_cloud retains only valid in-range non-self points and bumps revision"
             );
 
-            std::vector<Eigen::Vector3f> static_voxels;
-            const uint64_t ext_rev = mapper.extractStaticVoxelCloud(
-                Eigen::Vector3d(-1.0, -1.0, -0.5),
-                Eigen::Vector3d(4.0, 1.0, 2.0),
-                static_voxels,
-                1000
-            );
-            std::vector<Eigen::Vector3f> capped_voxels;
-            mapper.extractStaticVoxelCloud(
-                Eigen::Vector3d(-1.0, -1.0, -0.5),
-                Eigen::Vector3d(4.0, 1.0, 2.0),
-                capped_voxels,
-                1
-            );
-            std::vector<Eigen::Vector3f> out_box_voxels;
-            mapper.extractStaticVoxelCloud(
-                Eigen::Vector3d(10.0, 10.0, 0.0),
-                Eigen::Vector3d(12.0, 12.0, 2.0),
-                out_box_voxels,
-                1000
-            );
+            std::vector<Eigen::Vector3f> static_voxels, capped_voxels, out_box_voxels, reset_voxels;
+            const Eigen::Vector3d box_lo(-1.0, -1.0, -0.5), box_hi(4.0, 1.0, 2.0);
+            const uint64_t ext_rev = mapper.extractStaticVoxelCloud(box_lo, box_hi, static_voxels, 1000);
+            mapper.extractStaticVoxelCloud(box_lo, box_hi, capped_voxels, 1);
+            mapper.extractStaticVoxelCloud({10.0, 10.0, 0.0}, {12.0, 12.0, 2.0}, out_box_voxels, 1000);
             ok &= check(
                 ext_rev == rev2 && static_voxels.size() == 2 && capped_voxels.size() == 1 && out_box_voxels.empty(),
                 "OnlineTerrainMapper extractStaticVoxelCloud honors AABB window and max_points cap"
             );
 
             mapper.reset();
-            std::vector<Eigen::Vector3f> reset_voxels;
-            const uint64_t reset_rev = mapper.extractStaticVoxelCloud(
-                Eigen::Vector3d(-1.0, -1.0, -0.5),
-                Eigen::Vector3d(4.0, 1.0, 2.0),
-                reset_voxels,
-                1000
-            );
+            const uint64_t reset_rev = mapper.extractStaticVoxelCloud(box_lo, box_hi, reset_voxels, 1000);
             ok &= check(
                 reset_rev > rev2 && reset_voxels.empty(),
                 "OnlineTerrainMapper reset bumps revision and clears static 3D voxels"
@@ -2367,44 +2174,26 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             ma_map::DynamicStvlLayer stvl(dc);
             ma_map::StaticNavContext empty_ctx;
 
-            std::vector<Eigen::Vector3d> nav_pts;
-            nav_pts.emplace_back(dNaN, 0.0, 0.0); // NaN：滤除
-            nav_pts.emplace_back(0.05, 0.0, 0.2); // 自遮挡：滤除
-            nav_pts.emplace_back(9.5, 0.0, 0.3); // 超 max_range：滤除
-            for (double x = 2.0; x <= 2.15; x += 0.05) {
-                for (double y = -0.05; y <= 0.05; y += 0.05) {
-                    for (double z = 0.25; z <= 0.45; z += 0.05) {
-                        nav_pts.emplace_back(x, y, z);
-                    }
-                }
-            }
+            std::vector<Eigen::Vector3d> nav_pts = {{dNaN, 0.0, 0.0}, {0.05, 0.0, 0.2}, {9.5, 0.0, 0.3}};
+            append_box_xyz(nav_pts, 2.0, 2.15, -0.05, 0.05, 0.25, 0.45);
             const size_t valid_nav_pts = nav_pts.size() - 3;
-            std::vector<Eigen::Vector3f> dyn_debug;
-            std::vector<Eigen::Vector3f> nav_filtered;
-            stvl.update(nav_pts, sp, Eigen::Quaterniond::Identity(), sm, empty_ctx, 1.0, &dyn_debug, &nav_filtered);
+            std::vector<Eigen::Vector3f> dyn_debug, nav_filtered;
+            stvl.update(nav_pts, sp, q_id, sm, empty_ctx, 1.0, &dyn_debug, &nav_filtered);
             ok &= check(
                 nav_filtered.size() == valid_nav_pts && !dyn_debug.empty(),
                 "DynamicStvlLayer outputs filtered 3D cloud and confirmed 3D dynamic voxels"
             );
             stvl.reset();
-            stvl.update({}, sp, Eigen::Quaterniond::Identity(), sm, empty_ctx, 2.0, &dyn_debug, &nav_filtered);
+            stvl.update({}, sp, q_id, sm, empty_ctx, 2.0, &dyn_debug, &nav_filtered);
             ok &= check(
                 nav_filtered.empty() && dyn_debug.empty(),
                 "DynamicStvlLayer clears filtered_cloud and debug_cloud on empty scan"
             );
 
             // 9i-3. LayeredMap::getStaticTerrainPrior 轻量快照与版本号
-            const auto tmp_dir = std::filesystem::temp_directory_path() / "ma_nav_viz_prior_test";
-            std::filesystem::create_directories(tmp_dir);
-            const auto tmp_map_base = tmp_dir / "prior_viz_map";
             {
-                ma_map::LayeredMap::Config lcfg;
-                lcfg.x_left = 2.0;
-                lcfg.x_right = 2.0;
-                lcfg.y_left = 2.0;
-                lcfg.y_right = 2.0;
-                lcfg.resolution = 0.1;
-                ma_map::LayeredMap lm(lcfg);
+                ScopedTempDir prior_tmp("ma_nav_viz_prior_test", true);
+                ma_map::LayeredMap lm(make_layered_config(2.0, 2.0, 2.0, 2.0, 0.1));
 
                 uint64_t prior_rev_init = 999;
                 const auto prior_init = lm.getStaticTerrainPrior(&prior_rev_init);
@@ -2420,17 +2209,15 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                     0.1
                 );
                 std::vector<ma_map::CellState> cells(geom.cellCount(), ma_map::CellState::FREE);
-                auto prior = ma_map::StaticTerrainPrior::createEmpty(geom);
-                for (int ix = 0; ix < 40; ++ix) {
-                    for (int iy = 0; iy < 40; ++iy) {
-                        prior.setGroundZ(ix, iy, 0.0f);
-                    }
-                }
+                auto prior = make_flat_prior(geom, 0.0f);
                 prior.setOverhangMinZ(20, 20, 1.2f);
-                ma_map::SaveOptions sopts;
-                sopts.crop_to_explored = false;
-                sopts.save_terrain_prior = true;
-                const auto saved = ma_map::MapIO::save(tmp_map_base.string(), geom, cells, sopts, &prior);
+                const auto saved = ma_map::MapIO::save(
+                    (prior_tmp.dir / "prior_viz_map").string(),
+                    geom,
+                    cells,
+                    make_save_opts(false, 0, false, true),
+                    &prior
+                );
                 const auto loaded =
                     saved ? lm.loadStaticMap(saved->yaml_path) : tl::make_unexpected(std::string("save failed"));
                 uint64_t prior_rev_loaded = 0;
@@ -2442,7 +2229,6 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                     "LayeredMap getStaticTerrainPrior returns valid snapshot and increments revision on load"
                 );
             }
-            std::filesystem::remove_all(tmp_dir);
 
             // 9i-4. MaMap 端到端按需采集：关闭时零采集，开启后可读取 filtered/dynamic_3d，关闭后立即清缓存
             const auto orig_mode = env.ma_map->mode();
@@ -2450,40 +2236,26 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             env.ma_map->set_mode(ma_map::MapMode::NAVIGATION);
             env.ma_map->set_viz_capture(ma_map::MaMap::VizCaptureFlags {false, false});
 
-            const rog_map::Pose pose_zero {Eigen::Vector3d(0.0, 0.0, 0.0), Eigen::Quaterniond::Identity()};
+            const rog_map::Pose pose_zero {Eigen::Vector3d::Zero(), q_id};
             rog_map::PointCloud pc;
-            for (double x = 2.0; x <= 2.15; x += 0.05) {
-                for (double y = -0.05; y <= 0.05; y += 0.05) {
-                    for (double z = 0.25; z <= 0.45; z += 0.05) {
-                        pcl::PointXYZI pt;
-                        pt.x = static_cast<float>(x);
-                        pt.y = static_cast<float>(y);
-                        pt.z = static_cast<float>(z);
-                        pt.intensity = 10.0f;
-                        pc.push_back(pt);
-                    }
-                }
-            }
-            // 自遮挡点，开启过滤采集后也必须被剔除
-            {
-                pcl::PointXYZI self_pt;
-                self_pt.x = 0.05f;
-                self_pt.y = 0.0f;
-                self_pt.z = 0.15f;
-                self_pt.intensity = 10.0f;
-                pc.push_back(self_pt);
-            }
+            append_pcl_box(pc, 2.0, 2.15, -0.05, 0.05, 0.25, 0.45);
+            append_pcl_box(pc, 0.05, 0.05, 0.0, 0.0, 0.15, 0.15); // 自遮挡点，必须被剔除
             const size_t expected_filtered_cnt = pc.size() - 1;
 
+            auto feed_and_copy = [&](double t, std::vector<Eigen::Vector3f>& f_out, std::vector<Eigen::Vector3f>& d_out
+                                 ) {
+                env.ma_map->update_odom(pose_zero, t);
+                env.ma_map->update_cloud(pc, t);
+                env.ma_map->update_map();
+                return std::pair<uint64_t, uint64_t> {
+                    env.ma_map->copy_filtered_cloud(f_out),
+                    env.ma_map->copy_dynamic_3d_cloud(d_out),
+                };
+            };
             const uint64_t f_rev_off0 = env.ma_map->filtered_cloud_revision();
             const uint64_t d_rev_off0 = env.ma_map->dynamic_3d_revision();
-            env.ma_map->update_odom(pose_zero, 100.0);
-            env.ma_map->update_cloud(pc, 100.0);
-            env.ma_map->update_map();
-            std::vector<Eigen::Vector3f> mm_filtered;
-            std::vector<Eigen::Vector3f> mm_dyn;
-            env.ma_map->copy_filtered_cloud(mm_filtered);
-            env.ma_map->copy_dynamic_3d_cloud(mm_dyn);
+            std::vector<Eigen::Vector3f> mm_filtered, mm_dyn;
+            feed_and_copy(100.0, mm_filtered, mm_dyn);
             ok &= check(
                 env.ma_map->filtered_cloud_revision() == f_rev_off0 && env.ma_map->dynamic_3d_revision() == d_rev_off0
                     && mm_filtered.empty() && mm_dyn.empty(),
@@ -2491,11 +2263,7 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             );
 
             env.ma_map->set_viz_capture(ma_map::MaMap::VizCaptureFlags {true, true});
-            env.ma_map->update_odom(pose_zero, 100.1);
-            env.ma_map->update_cloud(pc, 100.1);
-            env.ma_map->update_map();
-            const uint64_t f_rev_on = env.ma_map->copy_filtered_cloud(mm_filtered);
-            const uint64_t d_rev_on = env.ma_map->copy_dynamic_3d_cloud(mm_dyn);
+            const auto [f_rev_on, d_rev_on] = feed_and_copy(100.1, mm_filtered, mm_dyn);
             ok &= check(
                 f_rev_on > f_rev_off0 && d_rev_on > d_rev_off0 && mm_filtered.size() == expected_filtered_cnt
                     && !mm_dyn.empty(),
@@ -2593,15 +2361,17 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 fp.gate_brake_acc = 3.0;
                 fp.gate_stop_buffer = 0.15;
                 control::FoldGuard guard(fp);
+                auto step_at = [&](double x, double t_now) {
+                    const Eigen::Vector2d pos(x, 0.0);
+                    return guard.update(fg_map.get(), &fg_traj, fg_traj.nearest_time(pos), pos, t_now);
+                };
 
                 // 远离隧道：不触发折叠
                 const auto d_far = guard.update(fg_map.get(), &fg_traj, 0.0, Eigen::Vector2d(-5.0, 0.0), 10.0);
                 ok &= check(!d_far.fold_cmd && d_far.feedback_stale, "FoldGuard stays unfolded far from tunnel");
 
                 // 逼近隧道入口（T_in 左边界 x≈0.70）：未确认折叠时触发 fold_cmd 并激活门禁制动包络
-                const double t_approach = fg_traj.nearest_time(Eigen::Vector2d(-0.6, 0.0));
-                const auto d_approach =
-                    guard.update(fg_map.get(), &fg_traj, t_approach, Eigen::Vector2d(-0.6, 0.0), 10.1);
+                const auto d_approach = step_at(-0.6, 10.1);
                 ok &= check(
                     d_approach.fold_cmd && d_approach.cmd_changed && d_approach.gate_active
                         && std::isfinite(d_approach.max_speed) && d_approach.max_speed > 0.0,
@@ -2609,8 +2379,7 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 );
 
                 // 抵达门禁停车缓冲边界内（距 T_in 仅 0.10m < gate_stop_buffer=0.15m）：硬截停至零速
-                const double t_stop = fg_traj.nearest_time(Eigen::Vector2d(0.60, 0.0));
-                const auto d_stop = guard.update(fg_map.get(), &fg_traj, t_stop, Eigen::Vector2d(0.60, 0.0), 10.2);
+                const auto d_stop = step_at(0.60, 10.2);
                 Eigen::Vector2d v_cmd(2.0, 0.0);
                 const bool clamped_zero = control::FoldGuard::apply_velocity_gate(v_cmd, d_stop);
                 ok &= check(
@@ -2619,7 +2388,7 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 );
 
                 // 超过 fold_time + fold_timeout_margin 仍未到位：置 fold_timeout 并维持锁定
-                const auto d_timeout = guard.update(fg_map.get(), &fg_traj, t_stop, Eigen::Vector2d(0.60, 0.0), 12.0);
+                const auto d_timeout = step_at(0.60, 12.0);
                 ok &= check(
                     d_timeout.fold_timeout && d_timeout.gate_active && d_timeout.max_speed <= 1e-6,
                     "FoldGuard reports fold_timeout and keeps gate locked"
@@ -2627,15 +2396,14 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
 
                 // 收到新鲜确认反馈（DOWN）：门禁立即放行
                 guard.on_feedback(true, 12.1);
-                const auto d_go = guard.update(fg_map.get(), &fg_traj, t_stop, Eigen::Vector2d(0.60, 0.0), 12.15);
+                const auto d_go = step_at(0.60, 12.15);
                 ok &= check(
                     d_go.confirmed_folded && !d_go.feedback_stale && !d_go.fold_timeout && !d_go.gate_active,
                     "FoldGuard unlocks gate immediately upon fresh DOWN feedback"
                 );
 
                 // 洞内反馈超时：立即锁定零速并维持 fold_cmd=true
-                const double t_inside = fg_traj.nearest_time(Eigen::Vector2d(1.75, 0.0));
-                const auto d_lost = guard.update(fg_map.get(), &fg_traj, t_inside, Eigen::Vector2d(1.75, 0.0), 12.6);
+                const auto d_lost = step_at(1.75, 12.6);
                 ok &= check(
                     d_lost.fold_cmd && d_lost.feedback_stale && d_lost.gate_active && d_lost.max_speed <= 1e-6,
                     "FoldGuard locks zero speed if feedback goes stale inside tunnel"
@@ -2643,15 +2411,12 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
 
                 // 出洞但在 T_out 滞回带内（x=2.85 <= 2.5+0.5=3.0）：禁止抬升
                 guard.on_feedback(true, 12.7);
-                const double t_hyst = fg_traj.nearest_time(Eigen::Vector2d(2.85, 0.0));
-                const auto d_hyst = guard.update(fg_map.get(), &fg_traj, t_hyst, Eigen::Vector2d(2.85, 0.0), 12.75);
-                ok &= check(d_hyst.fold_cmd, "FoldGuard holds folded inside T_out hysteresis zone");
+                ok &= check(step_at(2.85, 12.75).fold_cmd, "FoldGuard holds folded inside T_out hysteresis zone");
 
                 // 离开 T_out 且前瞻无隧道：去抖期内维持折叠，满 unfold_confirm_time 后抬升
-                const double t_clear = fg_traj.nearest_time(Eigen::Vector2d(4.0, 0.0));
-                const auto d_deb1 = guard.update(fg_map.get(), &fg_traj, t_clear, Eigen::Vector2d(4.0, 0.0), 13.0);
+                const auto d_deb1 = step_at(4.0, 13.0);
                 guard.on_feedback(true, 13.4);
-                const auto d_deb2 = guard.update(fg_map.get(), &fg_traj, t_clear, Eigen::Vector2d(4.0, 0.0), 13.45);
+                const auto d_deb2 = step_at(4.0, 13.45);
                 ok &= check(
                     d_deb1.fold_cmd && !d_deb2.fold_cmd && d_deb2.cmd_changed,
                     "FoldGuard unfolds after unfold_confirm_time outside T_out"
@@ -3068,13 +2833,11 @@ auto register_benchmarks(BenchEnv* env) -> void {
         ma_map::DynamicStvlLayer stvl;
 
         const auto snap = env->gm_a;
-        const auto geom = snap->geometry();
-        auto prior = std::make_shared<ma_map::StaticTerrainPrior>(ma_map::StaticTerrainPrior::createEmpty(geom));
-        std::fill(prior->ground_z.begin(), prior->ground_z.end(), 0.0f);
-        ma_map::StaticNavContext sctx;
-        sctx.static_esdf = snap;
-        sctx.terrain_prior = prior;
-        sctx.current_snapshot = snap;
+        const ma_map::StaticNavContext sctx {
+            snap,
+            std::make_shared<ma_map::StaticTerrainPrior>(make_flat_prior(snap->geometry(), 0.0f)),
+            snap,
+        };
 
         const Eigen::Vector3d p_base(6.0, 4.0, 0.0);
         const Eigen::Quaterniond q_base = Eigen::Quaterniond::Identity();
@@ -3116,34 +2879,43 @@ auto register_benchmarks(BenchEnv* env) -> void {
         st.SetItemsProcessed(st.iterations());
     })->Unit(benchmark::kMillisecond);
 
-    benchmark::RegisterBenchmark("Perception/OnlineMapper_Integrate_15kPts_Moving", [](benchmark::State& st) {
-        const ma_map::SensorModel sm = make_mid360_sensor();
-        ma_map::OnlineTerrainMapper mapper;
+    auto shift_cloud = [](const std::vector<Eigen::Vector3d>& src,
+                          std::vector<Eigen::Vector3d>& dst,
+                          double ox,
+                          double oy,
+                          double oz = 0.0) {
+        dst.resize(src.size());
+        for (size_t i = 0; i < src.size(); ++i)
+            dst[i] = Eigen::Vector3d(src[i].x() + ox, src[i].y() + oy, src[i].z() + oz);
+    };
 
-        const Eigen::Quaterniond q_base = Eigen::Quaterniond::Identity();
-        const auto base_pts = make_ring_cloud(15000, 40, 0.18, 3.5, 0.02, 30);
+    benchmark::RegisterBenchmark(
+        "Perception/OnlineMapper_Integrate_15kPts_Moving",
+        [shift_cloud](benchmark::State& st) {
+            const ma_map::SensorModel sm = make_mid360_sensor();
+            ma_map::OnlineTerrainMapper mapper;
 
-        // 每帧移动 0.12m 并在边界内循环，保证持续触发新体素状态跳变、3D DDA 扫空与完整预览重建
-        std::vector<Eigen::Vector3d> shifted_pts(base_pts.size());
-        size_t step = 0;
-        for (auto _: st) {
-            const size_t cycle = step % 64;
-            const double ox = static_cast<double>(cycle % 16) * 0.12;
-            const double oy = static_cast<double>(cycle / 16) * 0.50;
-            const ma_map::SensorPose sp = sm.computePose(Eigen::Vector3d(ox, oy, 0.0), q_base);
-            const double dz_jitter = (step % 2 == 0) ? 0.0 : 0.008;
-            for (size_t i = 0; i < base_pts.size(); ++i) {
-                shifted_pts[i] =
-                    Eigen::Vector3d(base_pts[i].x() + ox, base_pts[i].y() + oy, base_pts[i].z() + dz_jitter);
+            const Eigen::Quaterniond q_base = Eigen::Quaterniond::Identity();
+            const auto base_pts = make_ring_cloud(15000, 40, 0.18, 3.5, 0.02, 30);
+
+            // 每帧移动 0.12m 并在边界内循环，保证持续触发新体素状态跳变、3D DDA 扫空与完整预览重建
+            std::vector<Eigen::Vector3d> shifted_pts(base_pts.size());
+            size_t step = 0;
+            for (auto _: st) {
+                const size_t cycle = step % 64;
+                const double ox = static_cast<double>(cycle % 16) * 0.12;
+                const double oy = static_cast<double>(cycle / 16) * 0.50;
+                const ma_map::SensorPose sp = sm.computePose(Eigen::Vector3d(ox, oy, 0.0), q_base);
+                shift_cloud(base_pts, shifted_pts, ox, oy, (step % 2 == 0) ? 0.0 : 0.008);
+                const auto fr = mapper.integrateFrame(shifted_pts, sp, q_base, sm, true);
+                benchmark::DoNotOptimize(fr);
+                ++step;
             }
-            const auto fr = mapper.integrateFrame(shifted_pts, sp, q_base, sm, true);
-            benchmark::DoNotOptimize(fr);
-            ++step;
+            st.SetItemsProcessed(st.iterations());
         }
-        st.SetItemsProcessed(st.iterations());
-    })->Unit(benchmark::kMillisecond);
+    )->Unit(benchmark::kMillisecond);
 
-    benchmark::RegisterBenchmark("Perception/OnlineMapper_BuildGlobalMap", [](benchmark::State& st) {
+    benchmark::RegisterBenchmark("Perception/OnlineMapper_BuildGlobalMap", [shift_cloud](benchmark::State& st) {
         const ma_map::SensorModel sm = make_mid360_sensor();
         ma_map::OnlineTerrainMapper mapper;
 
@@ -3154,11 +2926,8 @@ auto register_benchmarks(BenchEnv* env) -> void {
             for (int gy = 0; gy < 3; ++gy) {
                 const double ox = static_cast<double>(gx) * 2.5;
                 const double oy = static_cast<double>(gy) * 2.5;
-                const ma_map::SensorPose sp = sm.computePose(Eigen::Vector3d(ox, oy, 0.0), q_base);
-                for (size_t i = 0; i < base_pts.size(); ++i) {
-                    shifted_pts[i] = Eigen::Vector3d(base_pts[i].x() + ox, base_pts[i].y() + oy, base_pts[i].z());
-                }
-                integrate_frames(mapper, shifted_pts, sp, q_base, sm, 3);
+                shift_cloud(base_pts, shifted_pts, ox, oy);
+                integrate_frames(mapper, shifted_pts, sm.computePose({ox, oy, 0.0}, q_base), q_base, sm, 3);
             }
         }
         for (auto _: st) {

@@ -24,6 +24,7 @@
 #include "cv_show.hpp"
 #include "path_planning/post_processing.h"
 #include "path_planning/search/jps.h"
+#include "test_common.hpp"
 #include "traj_optimize/grid_map_esdf.hpp"
 #include "traj_optimize/ma_spline_opt/traj_optimizer.h"
 #include "utils/logger.hpp"
@@ -42,34 +43,36 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
-#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #ifndef ROOT_DIR
-#define ROOT_DIR "./"
+    #define ROOT_DIR "./"
 #endif
 
 namespace {
 
 namespace viz = test_utils::viz;
+using test_utils::median;
+using test_utils::ms_since;
+using test_utils::Query;
 using viz::strf;
 using PostProc = path_planning::PathPostProcessing;
 using Optimizer = ma_spline_opt::MaSplineTrajectoryOptimizer<minco_opt::GridMapESDF>;
 
 // ---------------- 测试参数 ----------------
-constexpr double kResolution = 0.05;  // 560x300 像素 <-> 28m x 15m 场地
-constexpr int kNumQueries = 20;       // 每张地图的查询数
+constexpr double kResolution = 0.05; // 560x300 像素 <-> 28m x 15m 场地
+constexpr int kNumQueries = 20; // 每张地图的查询数
 constexpr double kMinQueryDist = 8.0; // 起终点最小直线距离(m)
-constexpr int kRepeat = 5;            // 每次优化重复次数(取中位数)
+constexpr int kRepeat = 5; // 每次优化重复次数(取中位数)
 constexpr int kTimeoutMs = 2000;
 constexpr unsigned kSeed = 42;
 constexpr double kDrawScale = 2.0;
-constexpr double kSampleDt = 0.01;   // 轨迹检查采样间隔(s)
-constexpr double kDynTol = 0.10;     // 速度/加速度超限容差（软约束）
-constexpr double kInitSpeed = 1.5;   // init_vel 组的初速度(m/s)
+constexpr double kSampleDt = 0.01; // 轨迹检查采样间隔(s)
+constexpr double kDynTol = 0.10; // 速度/加速度超限容差（软约束）
+constexpr double kInitSpeed = 1.5; // init_vel 组的初速度(m/s)
 
 const std::string kImageDir = std::string(ROOT_DIR) + "images/";
 const std::string kOutputDir = kImageDir + "output/traj_optimize/";
@@ -82,10 +85,10 @@ const std::array<cv::Scalar, kNumModes> kModeColors = {viz::kBlue, viz::kOrange}
 
 const cv::Scalar kColorRefPoint = viz::kRed; // 后处理参考点
 const cv::Scalar kColorRefLine = viz::kBlue; // 参考点连线
-const cv::Scalar kColorRaw = viz::kGray;     // JPS 原始路径
+const cv::Scalar kColorRaw = viz::kGray; // JPS 原始路径
 
 // 统计 traj_optimize 日志中 "keep stage1"（stage2 失败回退）的次数
-class CountSink : public spdlog::sinks::base_sink<std::mutex> {
+class CountSink: public spdlog::sinks::base_sink<std::mutex> {
 public:
     std::atomic<int> stage2_fallback {0};
 
@@ -97,19 +100,14 @@ protected:
     void flush_() override {}
 };
 
-struct Query {
-    Eigen::Vector2d start;
-    Eigen::Vector2d goal;
-};
-
 struct Metrics {
     bool success = false;
     bool stage2_fallback = false;
     double opt_ms = 0.0;
     double cost = 0.0;
-    double duration = 0.0;     // 优化后总时长(s)
+    double duration = 0.0; // 优化后总时长(s)
     double ref_duration = 0.0; // 后处理参考总时长(s)
-    double length = 0.0;       // 优化轨迹长度(m)
+    double length = 0.0; // 优化轨迹长度(m)
     double max_v = 0.0;
     double max_a = 0.0;
     double min_esdf = 0.0;
@@ -161,57 +159,21 @@ auto load_opt_config(const YAML::Node& n) -> ma_spline_opt::MaSplineOptimizerCon
 
 // ---------------- 工具 ----------------
 
-auto median(std::vector<double> v) -> double {
-    if (v.empty()) return NAN;
-    std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
-    return v[v.size() / 2];
-}
-
-auto ms_since(std::chrono::steady_clock::time_point t0) -> double {
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-}
-
-// 采样起终点:自由栅格(ESDF 留出一格余量)、直线距离足够远、JPS 可达。
-auto sample_queries(Case& c, double safe, std::mt19937& rng) -> void {
-    const auto& m = *c.map;
-    const auto& gm = m.grid_map();
-    std::vector<Eigen::Vector2d> free_cells;
-    for (int row = 0; row < m.height(); ++row) {
-        for (int col = 0; col < m.width(); ++col) {
-            const Eigen::Vector2d p = m.pixel_to_world(col, row);
-            if (gm.getDistance(p) >= safe + kResolution) free_cells.push_back(p);
-        }
-    }
-    if (free_cells.empty()) return;
-    std::uniform_int_distribution<size_t> pick(0, free_cells.size() - 1);
-    for (int attempt = 0; attempt < kNumQueries * 200 && static_cast<int>(c.queries.size()) < kNumQueries;
-         ++attempt) {
-        const Query q {free_cells[pick(rng)], free_cells[pick(rng)]};
-        if ((q.goal - q.start).norm() < kMinQueryDist) continue;
-        auto path = c.jps.jps_search(*c.gm, q.start, q.goal, kTimeoutMs);
-        if (path.size() < 2) continue; // 不连通
-        c.queries.push_back(q);
-        c.raw_paths.push_back(std::move(path));
-    }
-}
-
 // 后处理（与 path_planning.cpp 顺序一致），start_vel 为起点速度向量
-auto post_process(const grid_map::GridMap& gm, const PostProc::PathPostProcessingParams& params, const Query& q,
-                  const std::vector<Eigen::Vector2d>& raw, const Eigen::Vector2d& start_vel) -> PostProc::Trajectory {
+auto post_process(
+    const grid_map::GridMap& gm,
+    const PostProc::PathPostProcessingParams& params,
+    const Query& q,
+    const std::vector<Eigen::Vector2d>& raw,
+    const Eigen::Vector2d& start_vel
+) -> PostProc::Trajectory {
     PostProc post;
     post.set_params(params);
     post.set_start_vel(start_vel.norm());
     post.set_end_vel(0.0);
     post.set_start_velocity_vector(Eigen::Vector3d(start_vel.x(), start_vel.y(), 0.0));
     post.set_end_velocity_vector(Eigen::Vector3d::Zero());
-
-    PostProc::Trajectory traj;
-    traj.raw_path = raw;
-    traj.optimized_path = post.optimize_path(gm, traj.raw_path);
-    traj.path_states = post.sample_path_states(traj.optimized_path);
-    post.assign_trajectory_timing(traj);
-    post.fill_additional_trajectory_info(traj, q.start, q.goal, 0.0, 0.0);
-    return traj;
+    return test_utils::run_post_process_pipeline(post, gm, q, raw);
 }
 
 // 沿剪枝后路径首段方向的单位向量
@@ -223,8 +185,12 @@ auto first_dir(const std::vector<Eigen::Vector2d>& path) -> Eigen::Vector2d {
     return Eigen::Vector2d::Zero();
 }
 
-auto evaluate(const ma_spline_opt::MAsplineOutput& out, const minco_opt::GridMapESDF& esdf,
-              const ma_spline_opt::MaSplineOptimizerConfig& cfg, Metrics& m) -> void {
+auto evaluate(
+    const ma_spline_opt::MAsplineOutput& out,
+    const minco_opt::GridMapESDF& esdf,
+    const ma_spline_opt::MaSplineOptimizerConfig& cfg,
+    Metrics& m
+) -> void {
     m.success = out.success && out.trajectory.isValid();
     if (!m.success) return;
     m.cost = out.cost;
@@ -261,8 +227,12 @@ auto evaluate(const ma_spline_opt::MAsplineOutput& out, const minco_opt::GridMap
     m.esdf_ok = m.min_esdf >= 0.0;
 }
 
-auto run_case(Case& c, const PostProc::PathPostProcessingParams& pp, const ma_spline_opt::MaSplineOptimizerConfig& oc,
-              CountSink& sink) -> void {
+auto run_case(
+    Case& c,
+    const PostProc::PathPostProcessingParams& pp,
+    const ma_spline_opt::MaSplineOptimizerConfig& oc,
+    CountSink& sink
+) -> void {
     for (int mode = 0; mode < kNumModes; ++mode) {
         auto& runs = c.runs[mode];
         runs.clear();
@@ -305,12 +275,6 @@ auto run_case(Case& c, const PostProc::PathPostProcessingParams& pp, const ma_sp
 
 // ---------------- 绘图 ----------------
 
-auto points_of(const PostProc::Trajectory& t) -> std::vector<Eigen::Vector2d> {
-    std::vector<Eigen::Vector2d> pts;
-    for (const auto& tp: t.timed_trajectory) pts.emplace_back(tp.state.x(), tp.state.y());
-    return pts;
-}
-
 auto draw_query_panel(const Case& c, int mode, size_t qi, double vmax) -> cv::Mat {
     const auto& m = *c.map;
     const auto& r = c.runs[mode][qi];
@@ -318,68 +282,69 @@ auto draw_query_panel(const Case& c, int mode, size_t qi, double vmax) -> cv::Ma
     cv::Mat img = viz::base_image(m, kDrawScale);
 
     viz::draw_path(img, m, c.raw_paths[qi], kColorRaw, 1, false, kDrawScale);
-    const auto ref = points_of(r.ref);
+    const auto ref = test_utils::timed_points(r.ref);
     viz::draw_path(img, m, ref, kColorRefLine, 1, false, kDrawScale);
     if (r.m.success) viz::draw_colored_path(img, m, r.m.p, r.m.v, 0.0, vmax, 3, kDrawScale);
     viz::draw_points(img, m, ref, kColorRefPoint, 4, kDrawScale);
     viz::draw_start_goal(img, m, q.start, q.goal, kDrawScale);
     viz::draw_colorbar(img, {img.cols - 80, 110}, 160, 0.0, vmax, "|v| m/s");
 
-    viz::draw_label(img,
-                    c.name + "  " + kModeNames[mode] + "  query #" + std::to_string(qi) +
-                        "  (gray=JPS, red pts+blue line=reference, colored=optimized)",
-                    {8, 20}, viz::kBlack);
+    std::vector<std::pair<std::string, cv::Scalar>> labels = {
+        {c.name + "  " + kModeNames[mode] + "  query #" + std::to_string(qi)
+             + "  (gray=JPS, red pts+blue line=reference, colored=optimized)",
+         viz::kBlack},
+    };
     if (!r.m.success) {
-        viz::draw_label(img, "OPT FAILED", {8, 42}, viz::kRed);
+        labels.emplace_back("OPT FAILED", viz::kRed);
     } else {
-        viz::draw_label(img,
-                        "opt " + strf("%.2f ms", r.m.opt_ms) + "  T " + strf("%.2f", r.m.ref_duration) + " -> " +
-                            strf("%.2f s", r.m.duration) + "  seg " + std::to_string(r.m.segments) +
-                            (r.m.stage2_fallback ? "  stage2 fallback" : ""),
-                        {8, 42}, viz::kBlack);
-        viz::draw_label(img,
-                        "max|v| " + strf("%.2f", r.m.max_v) + "  max|a| " + strf("%.2f", r.m.max_a) + "  min d " +
-                            strf("%.3f m", r.m.min_esdf) + "  d<safe " + strf("%.1f%%", 100.0 * r.m.unsafe_ratio),
-                        {8, 64}, (r.m.v_ok && r.m.a_ok && r.m.esdf_ok) ? viz::kBlack : viz::kRed);
+        labels.emplace_back(
+            "opt " + strf("%.2f ms", r.m.opt_ms) + "  T " + strf("%.2f", r.m.ref_duration) + " -> "
+                + strf("%.2f s", r.m.duration) + "  seg " + std::to_string(r.m.segments)
+                + (r.m.stage2_fallback ? "  stage2 fallback" : ""),
+            viz::kBlack
+        );
+        labels.emplace_back(
+            "max|v| " + strf("%.2f", r.m.max_v) + "  max|a| " + strf("%.2f", r.m.max_a) + "  min d "
+                + strf("%.3f m", r.m.min_esdf) + "  d<safe " + strf("%.1f%%", 100.0 * r.m.unsafe_ratio),
+            (r.m.v_ok && r.m.a_ok && r.m.esdf_ok) ? viz::kBlack : viz::kRed
+        );
     }
-    viz::draw_frame(img);
+    test_utils::finish_panel(img, labels);
     return img;
-}
-
-auto longest_queries(const Case& c, size_t n) -> std::vector<size_t> {
-    std::vector<size_t> idx(c.queries.size());
-    std::iota(idx.begin(), idx.end(), 0);
-    std::sort(idx.begin(), idx.end(), [&](size_t l, size_t r) {
-        return (c.queries[l].goal - c.queries[l].start).norm() > (c.queries[r].goal - c.queries[r].start).norm();
-    });
-    idx.resize(std::min(n, idx.size()));
-    return idx;
 }
 
 auto draw_profile(const Case& c, int mode, size_t qi, const ma_spline_opt::MaSplineOptimizerConfig& oc) -> cv::Mat {
     const auto& m = c.runs[mode][qi].m;
     const std::string head = c.name + " " + kModeNames[mode] + " query #" + std::to_string(qi);
-    const cv::Mat va = viz::draw_line_chart(head + "  speed / acceleration",
-                                            {{"|v|", viz::kBlue, m.t, m.v}, {"|a|", viz::kRed, m.t, m.a}},
-                                            {{"v_max", viz::kBlue, oc.v_max}, {"a_max", viz::kRed, oc.a_max}}, "t (s)",
-                                            "m/s, m/s^2", 1100, 340);
-    const cv::Mat d = viz::draw_line_chart(head + "  ESDF distance along trajectory", {{"d", viz::kGreen, m.t, m.d}},
-                                           {{"safe_distance", viz::kOrange, oc.safe_distance}, {"0", viz::kRed, 0.0}},
-                                           "t (s)", "m", 1100, 300);
+    const cv::Mat va = viz::draw_line_chart(
+        head + "  speed / acceleration",
+        {{"|v|", viz::kBlue, m.t, m.v}, {"|a|", viz::kRed, m.t, m.a}},
+        {{"v_max", viz::kBlue, oc.v_max}, {"a_max", viz::kRed, oc.a_max}},
+        "t (s)",
+        "m/s, m/s^2",
+        1100,
+        340
+    );
+    const cv::Mat d = viz::draw_line_chart(
+        head + "  ESDF distance along trajectory",
+        {{"d", viz::kGreen, m.t, m.d}},
+        {{"safe_distance", viz::kOrange, oc.safe_distance}, {"0", viz::kRed, 0.0}},
+        "t (s)",
+        "m",
+        1100,
+        300
+    );
     return viz::vstack({va, d});
 }
 
 // ---------------- 汇总 ----------------
 
 auto mean_ms(const std::vector<Run>& rs) -> double {
-    double s = 0.0;
-    int n = 0;
-    for (const auto& r: rs) {
-        if (!r.m.success) continue;
-        s += r.m.opt_ms;
-        ++n;
-    }
-    return n > 0 ? s / n : NAN;
+    return test_utils::mean_where(
+        rs,
+        [](const Run& r) { return r.m.success; },
+        [](const Run& r) { return r.m.opt_ms; }
+    );
 }
 
 auto print_summary(const Case& c, int mode) -> int {
@@ -402,12 +367,27 @@ auto print_summary(const Case& c, int mode) -> int {
     }
     std::sort(times.begin(), times.end());
     const double p90 = times.empty() ? NAN : times[std::min(times.size() - 1, times.size() * 9 / 10)];
-    std::printf("[%s/%s] queries %zu, success %d, stage2 fallback %d\n", c.name.c_str(), kModeNames[mode].c_str(),
-                rs.size(), ok, fb);
-    std::printf("  opt time  mean %.3f ms  p90 %.3f ms  max %.3f ms\n", mean_ms(rs), p90,
-                times.empty() ? NAN : times.back());
-    std::printf("  max|v| %.3f  max|a| %.3f  min ESDF %.3f m  mean d<safe %.1f%%\n", max_v, max_a, min_d,
-                ok > 0 ? 100.0 * unsafe / ok : 0.0);
+    std::printf(
+        "[%s/%s] queries %zu, success %d, stage2 fallback %d\n",
+        c.name.c_str(),
+        kModeNames[mode].c_str(),
+        rs.size(),
+        ok,
+        fb
+    );
+    std::printf(
+        "  opt time  mean %.3f ms  p90 %.3f ms  max %.3f ms\n",
+        mean_ms(rs),
+        p90,
+        times.empty() ? NAN : times.back()
+    );
+    std::printf(
+        "  max|v| %.3f  max|a| %.3f  min ESDF %.3f m  mean d<safe %.1f%%\n",
+        max_v,
+        max_a,
+        min_d,
+        ok > 0 ? 100.0 * unsafe / ok : 0.0
+    );
     std::printf("  checks: v over limit %d, a over limit %d, ESDF < 0 %d\n", vbad, abad, dbad);
     return (static_cast<int>(rs.size()) - ok) + vbad + abad + dbad;
 }
@@ -422,11 +402,11 @@ auto write_csv(const std::vector<std::unique_ptr<Case>>& cases) -> void {
             for (size_t i = 0; i < c->runs[mode].size(); ++i) {
                 const auto& q = c->queries[i];
                 const auto& m = c->runs[mode][i].m;
-                f << c->name << ',' << kModeNames[mode] << ',' << i << ',' << q.start.x() << ',' << q.start.y()
-                  << ',' << q.goal.x() << ',' << q.goal.y() << ',' << m.success << ',' << m.stage2_fallback << ','
-                  << m.opt_ms << ',' << m.cost << ',' << m.segments << ',' << m.ref_duration << ',' << m.duration
-                  << ',' << m.length << ',' << m.max_v << ',' << m.max_a << ',' << m.min_esdf << ','
-                  << m.unsafe_ratio << ',' << m.v_ok << ',' << m.a_ok << ',' << m.esdf_ok << '\n';
+                f << c->name << ',' << kModeNames[mode] << ',' << i << ',' << q.start.x() << ',' << q.start.y() << ','
+                  << q.goal.x() << ',' << q.goal.y() << ',' << m.success << ',' << m.stage2_fallback << ',' << m.opt_ms
+                  << ',' << m.cost << ',' << m.segments << ',' << m.ref_duration << ',' << m.duration << ',' << m.length
+                  << ',' << m.max_v << ',' << m.max_a << ',' << m.min_esdf << ',' << m.unsafe_ratio << ',' << m.v_ok
+                  << ',' << m.a_ok << ',' << m.esdf_ok << '\n';
             }
         }
     }
@@ -452,10 +432,18 @@ int main(int argc, char** argv) {
         std::printf("failed to load %s: %s\n", kConfigPath.c_str(), e.what());
         return 1;
     }
-    std::printf("opt params: safe %.2f m, v_max %.2f, a_max %.2f, K %d | stage1 w_obs %.0f iters %d | stage2 w_obs %.0f "
-                "iters %d\n",
-                oc.safe_distance, oc.v_max, oc.a_max, oc.integral_num_steps, oc.stage1.weight_obstacle,
-                oc.stage1.max_iterations, oc.stage2.weight_obstacle, oc.stage2.max_iterations);
+    std::printf(
+        "opt params: safe %.2f m, v_max %.2f, a_max %.2f, K %d | stage1 w_obs %.0f iters %d | stage2 w_obs %.0f "
+        "iters %d\n",
+        oc.safe_distance,
+        oc.v_max,
+        oc.a_max,
+        oc.integral_num_steps,
+        oc.stage1.weight_obstacle,
+        oc.stage1.max_iterations,
+        oc.stage2.weight_obstacle,
+        oc.stage2.max_iterations
+    );
 
     // 统计 stage2 回退；同时关掉控制台的 warn 刷屏
     auto sink = std::make_shared<CountSink>();
@@ -463,35 +451,22 @@ int main(int argc, char** argv) {
     logger::traj_opt->sinks().push_back(sink);
     logger::traj_opt->set_level(spdlog::level::warn);
 
-    std::vector<std::unique_ptr<Case>> cases;
-    for (const auto& name: kMapNames) {
-        auto c = std::make_unique<Case>();
-        c->name = name;
-        try {
-            test_utils::Cv2Map::Options opt;
-            opt.resolution = kResolution;
-            c->map = std::make_unique<test_utils::Cv2Map>(kImageDir + name + ".png", opt);
-        } catch (const std::exception& e) {
-            std::printf("skip %s: %s\n", name.c_str(), e.what());
-            continue;
-        }
-        c->gm = std::make_shared<const grid_map::GridMap>(c->map->grid_map());
-        c->esdf = std::make_unique<minco_opt::GridMapESDF>(c->gm);
-        c->jps.set_safe_threshold(pp.safe_threshold);
-        c->jps.set_max_snap_radius(pp.jps_start_snap_radius);
-
-        const auto level = logger::planning->level();
-        logger::planning->set_level(spdlog::level::off); // 不连通查询会打 error 日志
-        sample_queries(*c, pp.safe_threshold, rng);
-        logger::planning->set_level(level);
-        if (c->queries.empty()) {
-            std::printf("skip %s: no valid queries\n", name.c_str());
-            continue;
-        }
-        cases.push_back(std::move(c));
-    }
+    const test_utils::QuerySampleConfig sample_cfg {
+        pp.safe_threshold,
+        kResolution,
+        kNumQueries,
+        kMinQueryDist,
+        kTimeoutMs,
+        2,
+    };
+    auto cases = test_utils::load_map_cases<Case>(kImageDir, kMapNames, kResolution, [&](Case& c) {
+        c.gm = std::make_shared<const grid_map::GridMap>(c.map->grid_map());
+        c.esdf = std::make_unique<minco_opt::GridMapESDF>(c.gm);
+        c.jps.set_safe_threshold(pp.safe_threshold);
+        c.jps.set_max_snap_radius(pp.jps_start_snap_radius);
+        test_utils::sample_queries(*c.map, *c.gm, c.jps, sample_cfg, rng, c.queries, &c.raw_paths);
+    });
     if (cases.empty()) {
-        std::printf("no map loaded from %s\n", kImageDir.c_str());
         return 1;
     }
 
@@ -500,40 +475,58 @@ int main(int argc, char** argv) {
     int issues = 0;
     std::vector<std::string> map_labels;
     std::vector<viz::Series> summary;
-    for (int mode = 0; mode < kNumModes; ++mode) summary.push_back({kModeNames[mode], kModeColors[mode], {}});
+    for (int mode = 0; mode < kNumModes; ++mode)
+        summary.push_back({kModeNames[mode], kModeColors[mode], {}});
     for (auto& c: cases) {
         run_case(*c, pp, oc, *sink);
-        const auto top = longest_queries(*c, 4);
+        const auto top = test_utils::longest_query_indices(c->queries, 4);
         for (int mode = 0; mode < kNumModes; ++mode) {
             issues += print_summary(*c, mode);
-            std::vector<cv::Mat> panels;
-            for (size_t i: top) panels.push_back(draw_query_panel(*c, mode, i, oc.v_max));
-            viz::save(kOutputDir, c->name + "_" + kModeNames[mode] + "_traj.png", viz::mosaic_2x2(std::move(panels)));
+            viz::save(
+                kOutputDir,
+                c->name + "_" + kModeNames[mode] + "_traj.png",
+                test_utils::draw_longest_mosaic(
+                    c->queries,
+                    [&](size_t qi) { return draw_query_panel(*c, mode, qi, oc.v_max); }
+                )
+            );
             if (!top.empty() && c->runs[mode][top[0]].m.success) {
-                viz::save(kOutputDir, c->name + "_" + kModeNames[mode] + "_profile.png",
-                          draw_profile(*c, mode, top[0], oc));
+                viz::save(
+                    kOutputDir,
+                    c->name + "_" + kModeNames[mode] + "_profile.png",
+                    draw_profile(*c, mode, top[0], oc)
+                );
             }
             summary[mode].values.push_back(mean_ms(c->runs[mode]));
         }
 
-        std::vector<std::string> qlabels;
-        for (size_t i = 0; i < c->queries.size(); ++i) qlabels.push_back(std::to_string(i));
         std::vector<viz::Series> per_query;
         for (int mode = 0; mode < kNumModes; ++mode) {
-            viz::Series s {kModeNames[mode], kModeColors[mode], {}};
-            for (const auto& r: c->runs[mode]) s.values.push_back(r.m.success ? r.m.opt_ms : NAN);
-            per_query.push_back(std::move(s));
+            per_query.push_back(
+                {kModeNames[mode],
+                 kModeColors[mode],
+                 test_utils::to_series(
+                     c->runs[mode],
+                     [](const Run& r) { return r.m.success; },
+                     [](const Run& r) { return r.m.opt_ms; }
+                 )}
+            );
         }
-        viz::save(kOutputDir, c->name + "_time.png",
-                  viz::draw_grouped_bars(c->name + " trajectory optimization time per query   mean static " +
-                                             strf("%.2f", mean_ms(c->runs[0])) + " ms, init_vel " +
-                                             strf("%.2f", mean_ms(c->runs[1])) + " ms",
-                                         qlabels, per_query, true, "ms", 1400, 520, false));
+        test_utils::save_query_time_bars(
+            kOutputDir,
+            c->name + "_time.png",
+            c->name + " trajectory optimization time per query   mean static " + strf("%.2f", mean_ms(c->runs[0]))
+                + " ms, init_vel " + strf("%.2f", mean_ms(c->runs[1])) + " ms",
+            c->queries.size(),
+            per_query
+        );
         map_labels.push_back(c->name);
     }
-    viz::save(kOutputDir, "summary.png",
-              viz::draw_grouped_bars("Mean trajectory optimization time", map_labels, summary, false, "ms", 700, 450,
-                                     true));
+    viz::save(
+        kOutputDir,
+        "summary.png",
+        viz::draw_grouped_bars("Mean trajectory optimization time", map_labels, summary, false, "ms", 700, 450, true)
+    );
     write_csv(cases);
     std::printf("checks: %s (%d issue(s))\n", issues == 0 ? "PASS" : "FAIL", issues);
 
@@ -543,21 +536,22 @@ int main(int argc, char** argv) {
         for (int mode = 0; mode < kNumModes; ++mode) {
             Case* cp = c.get();
             const auto nq = static_cast<int64_t>(cp->queries.size());
-            benchmark::RegisterBenchmark(("TrajOpt/" + cp->name + "/" + kModeNames[mode]).c_str(),
-                                         [cp, mode, nq, oc](benchmark::State& st) {
-                                             Optimizer opt;
-                                             opt.set_config(oc);
-                                             opt.set_esdf_interface(cp->esdf.get());
-                                             for (auto _: st) {
-                                                 for (const auto& r: cp->runs[mode]) {
-                                                     auto o = opt.optimize(r.input);
-                                                     benchmark::DoNotOptimize(o.cost);
-                                                 }
-                                             }
-                                             st.SetItemsProcessed(st.iterations() * nq);
-                                             st.counters["queries"] = static_cast<double>(nq);
-                                         })
-                ->Unit(benchmark::kMillisecond);
+            benchmark::RegisterBenchmark(
+                ("TrajOpt/" + cp->name + "/" + kModeNames[mode]).c_str(),
+                [cp, mode, nq, oc](benchmark::State& st) {
+                    Optimizer opt;
+                    opt.set_config(oc);
+                    opt.set_esdf_interface(cp->esdf.get());
+                    for (auto _: st) {
+                        for (const auto& r: cp->runs[mode]) {
+                            auto o = opt.optimize(r.input);
+                            benchmark::DoNotOptimize(o.cost);
+                        }
+                    }
+                    st.SetItemsProcessed(st.iterations() * nq);
+                    st.counters["queries"] = static_cast<double>(nq);
+                }
+            )->Unit(benchmark::kMillisecond);
         }
     }
     std::printf("==== Google Benchmark (one iteration = all queries of a map) ====\n");

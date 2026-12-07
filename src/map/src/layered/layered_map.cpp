@@ -1,5 +1,6 @@
 #include "map/layered/layered_map.hpp"
 
+#include "../core/map_internal_utils.hpp"
 #include "utils/logger.hpp"
 
 #include <algorithm>
@@ -12,31 +13,23 @@ namespace ma_map {
 namespace {
 
     auto roundUpToChunk(int need, int chunk_cells) -> int {
-        if (need <= 0) {
-            return 0;
-        }
+        if (need <= 0) return 0;
         const int c = std::max(1, chunk_cells);
         return ((need + c - 1) / c) * c;
+    }
+
+    auto sanitizePositive(double& v, double fallback) -> void {
+        if (!std::isfinite(v) || v <= 0.0) v = fallback;
     }
 
 } // namespace
 
 LayeredMap::LayeredMap(const Config& config): config_(config) {
-    if (!std::isfinite(config_.resolution) || config_.resolution <= 0.0) {
-        config_.resolution = 0.05;
-    }
-    if (!std::isfinite(config_.expand_chunk_m) || config_.expand_chunk_m <= 0.0) {
-        config_.expand_chunk_m = 4.0;
-    }
-    if (!std::isfinite(config_.max_map_size_x) || config_.max_map_size_x <= 0.0) {
-        config_.max_map_size_x = 80.0;
-    }
-    if (!std::isfinite(config_.max_map_size_y) || config_.max_map_size_y <= 0.0) {
-        config_.max_map_size_y = 80.0;
-    }
-    if (config_.save_margin_cells < 0) {
-        config_.save_margin_cells = 0;
-    }
+    sanitizePositive(config_.resolution, 0.05);
+    sanitizePositive(config_.expand_chunk_m, 4.0);
+    sanitizePositive(config_.max_map_size_x, 80.0);
+    sanitizePositive(config_.max_map_size_y, 80.0);
+    if (config_.save_margin_cells < 0) config_.save_margin_cells = 0;
 
     geometry_ = grid_map::GridGeometry::fromBounds(
         config_.x_left,
@@ -309,6 +302,9 @@ auto LayeredMap::getSnapshot() const -> grid_map::GridMap::ConstPtr {
 }
 
 auto LayeredMap::getStaticNavContext() const -> StaticNavContext {
+    auto captureFrontLocked = [&]() {
+        return StaticNavContext {front_static_esdf_, front_terrain_prior_, front_snapshot_};
+    };
     if (static_esdf_dirty_.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> back_lock(back_mtx_);
         if (static_esdf_dirty_.load(std::memory_order_relaxed)) {
@@ -318,18 +314,10 @@ auto LayeredMap::getStaticNavContext() const -> StaticNavContext {
         // 重新获取 front_mtx_ 之前被写线程插入发布新快照导致上下文错位。
         // 锁序保持 back_mtx_ -> front_mtx_。
         std::lock_guard<std::mutex> front_lock(front_mtx_);
-        StaticNavContext ctx;
-        ctx.static_esdf = front_static_esdf_;
-        ctx.terrain_prior = front_terrain_prior_;
-        ctx.current_snapshot = front_snapshot_;
-        return ctx;
+        return captureFrontLocked();
     }
     std::lock_guard<std::mutex> lock(front_mtx_);
-    StaticNavContext ctx;
-    ctx.static_esdf = front_static_esdf_;
-    ctx.terrain_prior = front_terrain_prior_;
-    ctx.current_snapshot = front_snapshot_;
-    return ctx;
+    return captureFrontLocked();
 }
 
 auto LayeredMap::getStaticTerrainPrior(uint64_t* revision) const -> std::shared_ptr<const StaticTerrainPrior> {
@@ -352,16 +340,7 @@ auto LayeredMap::defaultSaveOptions() const -> SaveOptions {
 
 auto LayeredMap::getOccupancyMatrix() const -> grid_map::RowMatrixXi {
     std::lock_guard<std::mutex> lock(back_mtx_);
-    if (!geometry_.isValid()) {
-        return {};
-    }
-    grid_map::RowMatrixXi out(geometry_.voxel_num.x(), geometry_.voxel_num.y());
-    int* dst = out.data();
-    const size_t n = composed_occ_.size();
-    for (size_t i = 0; i < n; ++i) {
-        dst[i] = static_cast<int>(composed_occ_[i]);
-    }
-    return out;
+    return detail::occupancyToMatrix(geometry_, composed_occ_);
 }
 
 auto LayeredMap::getStaticOccupancyMatrix() const -> grid_map::RowMatrixXi {

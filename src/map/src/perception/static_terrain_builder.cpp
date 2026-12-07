@@ -1,5 +1,7 @@
 #include "map/perception/static_terrain_builder.hpp"
 
+#include "../core/map_internal_utils.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -10,6 +12,7 @@ namespace ma_map {
 
 namespace {
 
+    using detail::medianOf;
     constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
 
     enum class ColKind : uint8_t {
@@ -55,18 +58,6 @@ namespace {
         spans.resize(write + 1);
     }
 
-    auto medianOf(std::vector<float>& vals) -> float {
-        const size_t n = vals.size();
-        const size_t mid = n / 2;
-        std::nth_element(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(mid), vals.end());
-        const float hi = vals[mid];
-        if ((n & 1U) != 0U) {
-            return hi;
-        }
-        const float lo = *std::max_element(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(mid));
-        return 0.5f * (lo + hi);
-    }
-
     // 计算 [z_bot, z_top] 区间内被射线扫空的总有效覆盖厚度
     auto clearedCoverage(const std::vector<StaticTerrainBuilder::ZSpan>& cleared, float z_bot, float z_top) -> float {
         if (cleared.empty() || z_top <= z_bot) {
@@ -81,6 +72,43 @@ namespace {
             }
         }
         return total;
+    }
+
+    auto morphClose1Cell(
+        const std::vector<uint8_t>& src,
+        int lx,
+        int ly,
+        std::vector<uint8_t>& dil_buf,
+        std::vector<uint8_t>& out_buf
+    ) -> void {
+        const size_t ln = static_cast<size_t>(lx) * static_cast<size_t>(ly);
+        auto pass = [&](const std::vector<uint8_t>& in, std::vector<uint8_t>& dst, uint8_t target, bool keep_src) {
+            dst.assign(ln, 0);
+            for (int ix = 0; ix < lx; ++ix) {
+                const size_t row = static_cast<size_t>(ix) * static_cast<size_t>(ly);
+                for (int iy = 0; iy < ly; ++iy) {
+                    const size_t lidx = row + static_cast<size_t>(iy);
+                    if (keep_src && src[lidx] != 0) {
+                        dst[lidx] = 1;
+                        continue;
+                    }
+                    uint8_t val = (target != 0) ? 0 : 1;
+                    const detail::GridWindow w = detail::clampWindow(ix, iy, 1, lx, ly);
+                    for (int jx = w.x_lo; jx <= w.x_hi && val != target; ++jx) {
+                        const size_t jrow = static_cast<size_t>(jx) * static_cast<size_t>(ly);
+                        for (int jy = w.y_lo; jy <= w.y_hi; ++jy) {
+                            if ((in[jrow + static_cast<size_t>(jy)] != 0) == (target != 0)) {
+                                val = target;
+                                break;
+                            }
+                        }
+                    }
+                    dst[lidx] = val;
+                }
+            }
+        };
+        pass(src, dil_buf, 1, false);
+        pass(dil_buf, out_buf, 0, true);
     }
 
     // 2-pass O(N) 切比雪夫 (L_inf) 距离变换：mask==0 处为 0，mask!=0 处返回到最近背景或边界的格距，并返回最大格距。
@@ -354,29 +382,17 @@ auto StaticTerrainBuilder::build(const VoxelColumnGrid& grid) const -> BuildResu
                 }
                 inliers.clear();
                 int outlier_cnt = 0;
-                const int x_lo = std::max(0, ix - 2);
-                const int x_hi = std::min(nx - 1, ix + 2);
-                const int y_lo = std::max(0, iy - 2);
-                const int y_hi = std::min(ny - 1, iy + 2);
-                for (int jx = x_lo; jx <= x_hi; ++jx) {
-                    const size_t jrow = static_cast<size_t>(jx) * static_cast<size_t>(ny);
-                    for (int jy = y_lo; jy <= y_hi; ++jy) {
-                        const size_t jidx = jrow + static_cast<size_t>(jy);
-                        if (col_kind[jidx] == ColKind::HARD_OCC && has_cleared_below[jidx] == 0) {
-                            continue;
-                        }
-                        const float zz = lowest_occ_z[jidx];
-                        if (!std::isfinite(zz) || std::abs(zz - lo) > cfg_.max_surface_thickness) {
-                            continue;
-                        }
-                        const float d_xy = std::hypot(static_cast<float>(jx - ix), static_cast<float>(jy - iy)) * res;
-                        if (std::abs(zz - lo) > d_xy * tan_max_slope + cfg_.step_tol) {
-                            ++outlier_cnt;
-                        } else {
-                            inliers.push_back(zz);
-                        }
+                detail::forEachNeighbor(ix, iy, 2, nx, ny, true, [&](int jx, int jy, size_t jidx) {
+                    if (col_kind[jidx] == ColKind::HARD_OCC && has_cleared_below[jidx] == 0) return;
+                    const float zz = lowest_occ_z[jidx];
+                    if (!std::isfinite(zz) || std::abs(zz - lo) > cfg_.max_surface_thickness) return;
+                    const float d_xy = std::hypot(static_cast<float>(jx - ix), static_cast<float>(jy - iy)) * res;
+                    if (std::abs(zz - lo) > d_xy * tan_max_slope + cfg_.step_tol) {
+                        ++outlier_cnt;
+                    } else {
+                        inliers.push_back(zz);
                     }
-                }
+                });
                 if (inliers.size() >= 2 && outlier_cnt * 4 <= static_cast<int>(inliers.size())) {
                     std::sort(inliers.begin(), inliers.end());
                     const float span = (inliers.size() >= 5) ? (inliers[inliers.size() - 2] - inliers[1])
@@ -443,36 +459,25 @@ auto StaticTerrainBuilder::build(const VoxelColumnGrid& grid) const -> BuildResu
                 min_y = std::min(min_y, uy);
                 max_y = std::max(max_y, uy);
 
-                const int jx_lo = std::max(0, ux - 1);
-                const int jx_hi = std::min(nx - 1, ux + 1);
-                const int jy_lo = std::max(0, uy - 1);
-                const int jy_hi = std::min(ny - 1, uy + 1);
-                for (int jx = jx_lo; jx <= jx_hi; ++jx) {
-                    const size_t jrow = static_cast<size_t>(jx) * static_cast<size_t>(ny);
-                    for (int jy = jy_lo; jy <= jy_hi; ++jy) {
-                        if (jx == ux && jy == uy) {
-                            continue;
-                        }
-                        const size_t v = jrow + static_cast<size_t>(jy);
-                        if (visited[v] != 0) {
-                            continue;
-                        }
-                        float zv = kNan;
-                        if (std::isfinite(stacked_upper_z[v])) {
-                            zv = stacked_upper_z[v];
-                        } else if (col_kind[v] == ColKind::CANDIDATE_GROUND && has_cleared_below[v] == 0
-                                   && std::isfinite(raw_ground[v]))
-                        {
-                            zv = raw_ground[v];
-                        }
-                        if (std::isfinite(zv) && std::abs(zv - zu) <= cfg_.same_surface_dz
-                            && std::abs(zv - z_seed) <= 1.5f * cfg_.same_surface_dz)
-                        {
-                            visited[v] = 1;
-                            comp_q.push_back(v);
-                        }
+                detail::forEachNeighbor(ux, uy, 1, nx, ny, false, [&](int /*jx*/, int /*jy*/, size_t v) {
+                    if (visited[v] != 0) {
+                        return;
                     }
-                }
+                    float zv = kNan;
+                    if (std::isfinite(stacked_upper_z[v])) {
+                        zv = stacked_upper_z[v];
+                    } else if (col_kind[v] == ColKind::CANDIDATE_GROUND && has_cleared_below[v] == 0
+                               && std::isfinite(raw_ground[v]))
+                    {
+                        zv = raw_ground[v];
+                    }
+                    if (std::isfinite(zv) && std::abs(zv - zu) <= cfg_.same_surface_dz
+                        && std::abs(zv - z_seed) <= 1.5f * cfg_.same_surface_dz)
+                    {
+                        visited[v] = 1;
+                        comp_q.push_back(v);
+                    }
+                });
             }
 
             if (n_stacked < min_stacked_cells || comp_cells.size() < min_comp_cells) {
@@ -494,51 +499,7 @@ auto StaticTerrainBuilder::build(const VoxelColumnGrid& grid) const -> BuildResu
             }
 
             // 1 格形态学闭运算（膨胀后腐蚀，保留原前景），弥合 1-2 格扫描线缝后再评估有效站立宽度
-            dil_mask.assign(ln, 0);
-            for (int ix = 0; ix < lx; ++ix) {
-                const int x0 = std::max(0, ix - 1);
-                const int x1 = std::min(lx - 1, ix + 1);
-                for (int iy = 0; iy < ly; ++iy) {
-                    const int y0 = std::max(0, iy - 1);
-                    const int y1 = std::min(ly - 1, iy + 1);
-                    uint8_t any_on = 0;
-                    for (int jx = x0; jx <= x1 && any_on == 0; ++jx) {
-                        const size_t jrow = static_cast<size_t>(jx) * static_cast<size_t>(ly);
-                        for (int jy = y0; jy <= y1; ++jy) {
-                            if (local_mask[jrow + static_cast<size_t>(jy)] != 0) {
-                                any_on = 1;
-                                break;
-                            }
-                        }
-                    }
-                    dil_mask[static_cast<size_t>(ix) * static_cast<size_t>(ly) + static_cast<size_t>(iy)] = any_on;
-                }
-            }
-            closed_mask.assign(ln, 0);
-            for (int ix = 0; ix < lx; ++ix) {
-                const int x0 = std::max(0, ix - 1);
-                const int x1 = std::min(lx - 1, ix + 1);
-                for (int iy = 0; iy < ly; ++iy) {
-                    const size_t lidx = static_cast<size_t>(ix) * static_cast<size_t>(ly) + static_cast<size_t>(iy);
-                    if (local_mask[lidx] != 0) {
-                        closed_mask[lidx] = 1;
-                        continue;
-                    }
-                    const int y0 = std::max(0, iy - 1);
-                    const int y1 = std::min(ly - 1, iy + 1);
-                    uint8_t all_on = 1;
-                    for (int jx = x0; jx <= x1 && all_on != 0; ++jx) {
-                        const size_t jrow = static_cast<size_t>(jx) * static_cast<size_t>(ly);
-                        for (int jy = y0; jy <= y1; ++jy) {
-                            if (dil_mask[jrow + static_cast<size_t>(jy)] == 0) {
-                                all_on = 0;
-                                break;
-                            }
-                        }
-                    }
-                    closed_mask[lidx] = all_on;
-                }
-            }
+            morphClose1Cell(local_mask, lx, ly, dil_mask, closed_mask);
 
             if (chebyshevDt2d(closed_mask, lx, ly, dt_buf) < min_dt) {
                 continue;
@@ -659,36 +620,17 @@ auto StaticTerrainBuilder::build(const VoxelColumnGrid& grid) const -> BuildResu
 
                 for (int r = 1; r <= max_r; ++r) {
                     ring_vals.clear();
-                    const int x_lo = std::max(0, ix - r);
-                    const int x_hi = std::min(nx - 1, ix + r);
-                    const int y_lo = std::max(0, iy - r);
-                    const int y_hi = std::min(ny - 1, iy + r);
-                    for (int jx = x_lo; jx <= x_hi; ++jx) {
-                        const size_t jrow = static_cast<size_t>(jx) * static_cast<size_t>(ny);
-                        for (int jy = y_lo; jy <= y_hi; ++jy) {
-                            if (std::max(std::abs(jx - ix), std::abs(jy - iy)) != r) {
-                                continue;
-                            }
-                            const size_t jidx = jrow + static_cast<size_t>(jy);
-                            if (kind_snap[jidx] != ColKind::CANDIDATE_GROUND || has_cleared_below[jidx] != 0) {
-                                continue;
-                            }
-                            const float gz = ground_snap[jidx];
-                            if (std::isfinite(gz) && (z_lo - gz >= cfg_.min_overhang_clearance)) {
-                                ring_vals.push_back(gz);
-                                if (jx > ix) {
-                                    has_pos_x = true;
-                                } else if (jx < ix) {
-                                    has_neg_x = true;
-                                }
-                                if (jy > iy) {
-                                    has_pos_y = true;
-                                } else if (jy < iy) {
-                                    has_neg_y = true;
-                                }
-                            }
+                    detail::forEachRingCell(ix, iy, r, nx, ny, [&](int jx, int jy, size_t jidx) {
+                        if (kind_snap[jidx] != ColKind::CANDIDATE_GROUND || has_cleared_below[jidx] != 0) return;
+                        const float gz = ground_snap[jidx];
+                        if (std::isfinite(gz) && (z_lo - gz >= cfg_.min_overhang_clearance)) {
+                            ring_vals.push_back(gz);
+                            if (jx > ix) has_pos_x = true;
+                            else if (jx < ix) has_neg_x = true;
+                            if (jy > iy) has_pos_y = true;
+                            else if (jy < iy) has_neg_y = true;
                         }
-                    }
+                    });
                     if (!ring_vals.empty()) {
                         ref_g = medianOf(ring_vals);
                         found_r = r;
@@ -743,39 +685,22 @@ auto StaticTerrainBuilder::build(const VoxelColumnGrid& grid) const -> BuildResu
                 const int ux = static_cast<int>(u / static_cast<size_t>(ny));
                 const int uy = static_cast<int>(u % static_cast<size_t>(ny));
                 const float ref_g = raw_ground[u];
-                const int jx_lo = std::max(0, ux - 1);
-                const int jx_hi = std::min(nx - 1, ux + 1);
-                const int jy_lo = std::max(0, uy - 1);
-                const int jy_hi = std::min(ny - 1, uy + 1);
-                for (int jx = jx_lo; jx <= jx_hi; ++jx) {
-                    const size_t jrow = static_cast<size_t>(jx) * static_cast<size_t>(ny);
-                    for (int jy = jy_lo; jy <= jy_hi; ++jy) {
-                        if (jx == ux && jy == uy) {
-                            continue;
-                        }
-                        const size_t v = jrow + static_cast<size_t>(jy);
-                        if (ray_recovered[v] != 0 || has_cleared_below[v] == 0) {
-                            continue;
-                        }
-                        if (kind_snap[v] != ColKind::MAYBE_OVERHANG && kind_snap[v] != ColKind::CANDIDATE_GROUND) {
-                            continue;
-                        }
-                        const float z_lo = lowest_occ_z[v];
-                        if (!std::isfinite(z_lo) || (z_lo - ref_g < cfg_.min_overhang_clearance)) {
-                            continue;
-                        }
-                        merged_clr.assign(grid.cleared_spans[v].begin(), grid.cleared_spans[v].end());
-                        mergeSpans(merged_clr, 0.01f);
-                        const float real_clr = clearedCoverage(merged_clr, ref_g + 0.03f, z_lo - 0.02f);
-                        if (real_clr >= cfg_.min_cleared_overhang_span) {
-                            col_kind[v] = ColKind::CANDIDATE_GROUND;
-                            raw_ground[v] = ref_g;
-                            overhang_z[v] = z_lo;
-                            ray_recovered[v] = 1;
-                            bfs_q.push_back(v);
-                        }
+                detail::forEachNeighbor(ux, uy, 1, nx, ny, false, [&](int /*jx*/, int /*jy*/, size_t v) {
+                    if (ray_recovered[v] != 0 || has_cleared_below[v] == 0) return;
+                    if (kind_snap[v] != ColKind::MAYBE_OVERHANG && kind_snap[v] != ColKind::CANDIDATE_GROUND) return;
+                    const float z_lo = lowest_occ_z[v];
+                    if (!std::isfinite(z_lo) || (z_lo - ref_g < cfg_.min_overhang_clearance)) return;
+                    merged_clr.assign(grid.cleared_spans[v].begin(), grid.cleared_spans[v].end());
+                    mergeSpans(merged_clr, 0.01f);
+                    const float real_clr = clearedCoverage(merged_clr, ref_g + 0.03f, z_lo - 0.02f);
+                    if (real_clr >= cfg_.min_cleared_overhang_span) {
+                        col_kind[v] = ColKind::CANDIDATE_GROUND;
+                        raw_ground[v] = ref_g;
+                        overhang_z[v] = z_lo;
+                        ray_recovered[v] = 1;
+                        bfs_q.push_back(v);
                     }
-                }
+                });
             }
         }
 
@@ -810,51 +735,32 @@ auto StaticTerrainBuilder::build(const VoxelColumnGrid& grid) const -> BuildResu
                 if (!std::isfinite(ref_g) || !std::isfinite(ref_ov)) {
                     continue;
                 }
-                const int jx_lo = std::max(0, ux - 1);
-                const int jx_hi = std::min(nx - 1, ux + 1);
-                const int jy_lo = std::max(0, uy - 1);
-                const int jy_hi = std::min(ny - 1, uy + 1);
-                for (int jx = jx_lo; jx <= jx_hi; ++jx) {
-                    const size_t jrow = static_cast<size_t>(jx) * static_cast<size_t>(ny);
-                    for (int jy = jy_lo; jy <= jy_hi; ++jy) {
-                        if (jx == ux && jy == uy) {
-                            continue;
-                        }
-                        const size_t v = jrow + static_cast<size_t>(jy);
-                        if (edge_dist[v] != 255) {
-                            continue;
-                        }
-                        if (col_kind[v] != ColKind::CANDIDATE_GROUND && col_kind[v] != ColKind::MAYBE_OVERHANG) {
-                            continue;
-                        }
-                        if (std::isfinite(overhang_z[v])) {
-                            continue;
-                        }
-                        const float z_lo = lowest_occ_z[v];
-                        if (!std::isfinite(z_lo) || (z_lo - ref_g) < cfg_.min_overhang_clearance
-                            || std::abs(z_lo - ref_ov) > 0.08f)
-                        {
-                            continue;
-                        }
-                        // 第 2 步（du > 0）要求下方至少有 1 格真实射线净空，防止沿无净空实心结构盲目外扩
-                        if (du > 0) {
-                            float real_clr = 0.0f;
-                            if (!grid.cleared_spans[v].empty()) {
-                                merged_clr.assign(grid.cleared_spans[v].begin(), grid.cleared_spans[v].end());
-                                mergeSpans(merged_clr, 0.01f);
-                                real_clr = clearedCoverage(merged_clr, ref_g + 0.03f, z_lo - 0.02f);
-                            }
-                            if (real_clr < res) {
-                                continue;
-                            }
-                        }
-                        col_kind[v] = ColKind::CANDIDATE_GROUND;
-                        raw_ground[v] = ref_g;
-                        overhang_z[v] = z_lo;
-                        edge_dist[v] = static_cast<uint8_t>(du + 1);
-                        edge_q.push_back(v);
+                detail::forEachNeighbor(ux, uy, 1, nx, ny, false, [&](int /*jx*/, int /*jy*/, size_t v) {
+                    if (edge_dist[v] != 255) return;
+                    if (col_kind[v] != ColKind::CANDIDATE_GROUND && col_kind[v] != ColKind::MAYBE_OVERHANG) return;
+                    if (std::isfinite(overhang_z[v])) return;
+                    const float z_lo = lowest_occ_z[v];
+                    if (!std::isfinite(z_lo) || (z_lo - ref_g) < cfg_.min_overhang_clearance
+                        || std::abs(z_lo - ref_ov) > 0.08f)
+                    {
+                        return;
                     }
-                }
+                    // 第 2 步（du > 0）要求下方至少有 1 格真实射线净空，防止沿无净空实心结构盲目外扩
+                    if (du > 0) {
+                        float real_clr = 0.0f;
+                        if (!grid.cleared_spans[v].empty()) {
+                            merged_clr.assign(grid.cleared_spans[v].begin(), grid.cleared_spans[v].end());
+                            mergeSpans(merged_clr, 0.01f);
+                            real_clr = clearedCoverage(merged_clr, ref_g + 0.03f, z_lo - 0.02f);
+                        }
+                        if (real_clr < res) return;
+                    }
+                    col_kind[v] = ColKind::CANDIDATE_GROUND;
+                    raw_ground[v] = ref_g;
+                    overhang_z[v] = z_lo;
+                    edge_dist[v] = static_cast<uint8_t>(du + 1);
+                    edge_q.push_back(v);
+                });
             }
         }
     }
@@ -867,31 +773,15 @@ auto StaticTerrainBuilder::build(const VoxelColumnGrid& grid) const -> BuildResu
         for (int ix = 0; ix < nx; ++ix) {
             for (int iy = 0; iy < ny; ++iy) {
                 const size_t idx = static_cast<size_t>(ix) * static_cast<size_t>(ny) + static_cast<size_t>(iy);
-                if (col_kind[idx] != ColKind::CANDIDATE_GROUND || !std::isfinite(raw_ground[idx])) {
-                    continue;
-                }
+                if (col_kind[idx] != ColKind::CANDIDATE_GROUND || !std::isfinite(raw_ground[idx])) continue;
                 const float g0 = raw_ground[idx];
                 win.clear();
-                const int x_lo = std::max(0, ix - 1);
-                const int x_hi = std::min(nx - 1, ix + 1);
-                const int y_lo = std::max(0, iy - 1);
-                const int y_hi = std::min(ny - 1, iy + 1);
-                for (int jx = x_lo; jx <= x_hi; ++jx) {
-                    const size_t jrow = static_cast<size_t>(jx) * static_cast<size_t>(ny);
-                    for (int jy = y_lo; jy <= y_hi; ++jy) {
-                        const size_t jidx = jrow + static_cast<size_t>(jy);
-                        if (col_kind[jidx] != ColKind::CANDIDATE_GROUND) {
-                            continue;
-                        }
-                        const float gn = raw_ground[jidx];
-                        if (std::isfinite(gn) && std::abs(gn - g0) <= cfg_.same_surface_dz) {
-                            win.push_back(gn);
-                        }
-                    }
-                }
-                if (!win.empty()) {
-                    smooth_ground[idx] = medianOf(win);
-                }
+                detail::forEachNeighbor(ix, iy, 1, nx, ny, true, [&](int /*jx*/, int /*jy*/, size_t jidx) {
+                    if (col_kind[jidx] != ColKind::CANDIDATE_GROUND) return;
+                    const float gn = raw_ground[jidx];
+                    if (std::isfinite(gn) && std::abs(gn - g0) <= cfg_.same_surface_dz) win.push_back(gn);
+                });
+                if (!win.empty()) smooth_ground[idx] = medianOf(win);
             }
         }
     }
@@ -968,47 +858,28 @@ auto StaticTerrainBuilder::build(const VoxelColumnGrid& grid) const -> BuildResu
 
             // 4.2 5x5 同面局部平面拟合陡坡检查
             plane_pts.clear();
-            for (int dx = -2; dx <= 2; ++dx) {
-                const int jx = ix + dx;
-                if (jx < 0 || jx >= nx) {
-                    continue;
+            detail::forEachNeighbor(ix, iy, 2, nx, ny, true, [&](int jx, int jy, size_t jidx) {
+                if (col_kind[jidx] != ColKind::CANDIDATE_GROUND) return;
+                const float gn = smooth_ground[jidx];
+                if (!std::isfinite(gn)) return;
+                const int dx = jx - ix;
+                const int dy = jy - iy;
+                // 若距离为 2 格，禁止跨过中间硬墙列或步高台阶采样，避免平面拟合跨台阶糊边
+                if (std::max(std::abs(dx), std::abs(dy)) == 2) {
+                    const int step_x = (dx > 0) ? 1 : ((dx < 0) ? -1 : 0);
+                    const int step_y = (dy > 0) ? 1 : ((dy < 0) ? -1 : 0);
+                    const size_t midx =
+                        static_cast<size_t>(ix + step_x) * static_cast<size_t>(ny) + static_cast<size_t>(iy + step_y);
+                    if (col_kind[midx] != ColKind::CANDIDATE_GROUND || !std::isfinite(smooth_ground[midx])) return;
+                    const float d_step =
+                        std::hypot(static_cast<float>(dx - step_x), static_cast<float>(dy - step_y)) * res;
+                    if (std::abs(gn - smooth_ground[midx]) > d_step * tan_max_slope + cfg_.step_tol) return;
                 }
-                const size_t jrow = static_cast<size_t>(jx) * static_cast<size_t>(ny);
-                for (int dy = -2; dy <= 2; ++dy) {
-                    const int jy = iy + dy;
-                    if (jy < 0 || jy >= ny) {
-                        continue;
-                    }
-                    const size_t jidx = jrow + static_cast<size_t>(jy);
-                    if (col_kind[jidx] != ColKind::CANDIDATE_GROUND) {
-                        continue;
-                    }
-                    const float gn = smooth_ground[jidx];
-                    if (!std::isfinite(gn)) {
-                        continue;
-                    }
-                    // 若距离为 2 格，禁止跨过中间硬墙列或步高台阶采样，避免平面拟合跨台阶糊边
-                    if (std::max(std::abs(dx), std::abs(dy)) == 2) {
-                        const int step_x = (dx > 0) ? 1 : ((dx < 0) ? -1 : 0);
-                        const int step_y = (dy > 0) ? 1 : ((dy < 0) ? -1 : 0);
-                        const int mx = ix + step_x;
-                        const int my = iy + step_y;
-                        const size_t midx = static_cast<size_t>(mx) * static_cast<size_t>(ny) + static_cast<size_t>(my);
-                        if (col_kind[midx] != ColKind::CANDIDATE_GROUND || !std::isfinite(smooth_ground[midx])) {
-                            continue;
-                        }
-                        const float d_step =
-                            std::hypot(static_cast<float>(dx - step_x), static_cast<float>(dy - step_y)) * res;
-                        if (std::abs(gn - smooth_ground[midx]) > d_step * tan_max_slope + cfg_.step_tol) {
-                            continue;
-                        }
-                    }
-                    const float d_xy = std::hypot(static_cast<float>(dx), static_cast<float>(dy)) * res;
-                    if (std::abs(gn - g0) <= d_xy * tan_plane_include + 0.04f) {
-                        plane_pts.push_back(SamplePt {static_cast<float>(dx) * res, static_cast<float>(dy) * res, gn});
-                    }
+                const float d_xy = std::hypot(static_cast<float>(dx), static_cast<float>(dy)) * res;
+                if (std::abs(gn - g0) <= d_xy * tan_plane_include + 0.04f) {
+                    plane_pts.push_back(SamplePt {static_cast<float>(dx) * res, static_cast<float>(dy) * res, gn});
                 }
-            }
+            });
 
             if (plane_pts.size() >= 6) {
                 const float inv_n = 1.0f / static_cast<float>(plane_pts.size());

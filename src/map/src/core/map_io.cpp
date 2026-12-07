@@ -1,5 +1,6 @@
 #include "map/core/map_io.hpp"
 
+#include "map_internal_utils.hpp"
 #include "utils/logger.hpp"
 
 #include <yaml-cpp/yaml.h>
@@ -18,14 +19,11 @@ namespace ma_map {
 namespace {
 
     namespace fs = std::filesystem;
+    using detail::hasSuffix;
 
     constexpr uint8_t kPgmOccupied = 0;
     constexpr uint8_t kPgmUnknown = 205;
     constexpr uint8_t kPgmFree = 254;
-
-    auto hasSuffix(std::string_view s, std::string_view suffix) -> bool {
-        return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
-    }
 
     auto skipPgmHeaderSpace(std::ifstream& f) -> void {
         while (true) {
@@ -40,31 +38,13 @@ namespace {
         }
     }
 
-    auto writeFileAtomically(const fs::path& dst, const std::string& content, bool binary)
+    auto writeStringAtomically(const fs::path& dst, const std::string& content, bool binary)
         -> tl::expected<void, std::string> {
-        const fs::path tmp = fs::path(dst.string() + ".tmp");
-        const std::ios::openmode mode = binary ? (std::ios::binary | std::ios::trunc) : std::ios::trunc;
-        {
-            std::ofstream out(tmp, mode);
-            if (!out.is_open()) {
-                return tl::make_unexpected("Failed to open temp file for writing: " + tmp.string());
-            }
-            out.write(content.data(), static_cast<std::streamsize>(content.size()));
-            out.flush();
-            if (!out.good()) {
-                std::error_code ec;
-                fs::remove(tmp, ec);
-                return tl::make_unexpected("Failed while writing file: " + tmp.string());
-            }
-        }
-        std::error_code ec;
-        fs::rename(tmp, dst, ec);
-        if (ec) {
-            std::error_code rm_ec;
-            fs::remove(tmp, rm_ec);
-            return tl::make_unexpected("Failed to move temp file to " + dst.string() + ": " + ec.message());
-        }
-        return {};
+        return detail::writeFileAtomically(
+            dst,
+            binary ? std::ios::binary : std::ios::openmode {},
+            [&](std::ofstream& out) { out.write(content.data(), static_cast<std::streamsize>(content.size())); }
+        );
     }
 
     // 清理完全被 FREE 包围的内部孤立小 UNKNOWN 洞（4 连通，面积 <= max_pinhole_cells，
@@ -241,8 +221,7 @@ auto MapIO::load(std::string_view map_path, const LoadOptions& options) -> tl::e
 
     const size_t pixel_count = static_cast<size_t>(w) * static_cast<size_t>(h);
     std::vector<uint8_t> pixels(pixel_count);
-    f.read(reinterpret_cast<char*>(pixels.data()), static_cast<std::streamsize>(pixel_count));
-    if (f.gcount() != static_cast<std::streamsize>(pixel_count)) {
+    if (!detail::readSpan<uint8_t>(f, pixels)) {
         return tl::make_unexpected("PGM pixel data truncated: " + pgm_path.string());
     }
 
@@ -349,13 +328,8 @@ auto MapIO::save(
         yaml_path = dir / "global_map.yaml";
     }
 
-    const fs::path parent = pgm_path.parent_path();
-    if (!parent.empty()) {
-        std::error_code ec;
-        fs::create_directories(parent, ec);
-        if (ec) {
-            return tl::make_unexpected("Failed to create output directory " + parent.string() + ": " + ec.message());
-        }
+    if (auto dir_res = detail::ensureParentDir(pgm_path, "output"); !dir_res) {
+        return tl::make_unexpected(dir_res.error());
     }
 
     const int nx = geometry.voxel_num.x();
@@ -394,12 +368,7 @@ auto MapIO::save(
 
     const int crop_nx = x_max - x_min + 1;
     const int crop_ny = y_max - y_min + 1;
-    std::vector<CellState> cropped(static_cast<size_t>(crop_nx) * static_cast<size_t>(crop_ny), CellState::UNKNOWN);
-    for (int ix = 0; ix < crop_nx; ++ix) {
-        const size_t src_off = static_cast<size_t>(x_min + ix) * static_cast<size_t>(ny) + static_cast<size_t>(y_min);
-        const size_t dst_off = static_cast<size_t>(ix) * static_cast<size_t>(crop_ny);
-        std::copy_n(cells.data() + src_off, static_cast<size_t>(crop_ny), cropped.data() + dst_off);
-    }
+    std::vector<CellState> cropped = detail::cropGrid2D<CellState>(cells, ny, x_min, x_max, y_min, y_max);
 
     std::vector<CellState> pre_cleanup_cropped;
     if (write_prior && options.cleanup_free_pinholes && options.max_pinhole_cells > 0) {
@@ -454,7 +423,7 @@ auto MapIO::save(
         }
     }
 
-    auto pgm_res = writeFileAtomically(pgm_path, pgm_bytes, true);
+    auto pgm_res = writeStringAtomically(pgm_path, pgm_bytes, true);
     if (!pgm_res) {
         return tl::make_unexpected(pgm_res.error());
     }
@@ -469,7 +438,7 @@ auto MapIO::save(
     yaml_out << "free_thresh: 0.196\n";
     yaml_out << "mode: trinary\n";
 
-    auto yaml_res = writeFileAtomically(yaml_path, yaml_out.str(), false);
+    auto yaml_res = writeStringAtomically(yaml_path, yaml_out.str(), false);
     if (!yaml_res) {
         return tl::make_unexpected(yaml_res.error());
     }

@@ -68,6 +68,51 @@ namespace {
         return k;
     }
 
+    inline auto
+    tileOverlapsWindow(int32_t tx, int32_t ty, int32_t min_vx, int32_t max_vx, int32_t min_vy, int32_t max_vy) noexcept
+        -> bool {
+        const int32_t base_x = tx * kTileSize;
+        const int32_t base_y = ty * kTileSize;
+        return !(
+            base_x + kTileSize - 1 < min_vx || base_x > max_vx || base_y + kTileSize - 1 < min_vy || base_y > max_vy
+        );
+    }
+
+    template<typename TileT, typename Fn>
+    inline auto forEachTileColInWindow(
+        int32_t tx,
+        int32_t ty,
+        const TileT& tile,
+        int32_t min_vx,
+        int32_t max_vx,
+        int32_t min_vy,
+        int32_t max_vy,
+        Fn&& fn
+    ) -> bool {
+        const int32_t base_x = tx * kTileSize;
+        const int32_t base_y = ty * kTileSize;
+        const int32_t x_lo = std::max(base_x, min_vx);
+        const int32_t x_hi = std::min(base_x + kTileSize - 1, max_vx);
+        const int32_t y_lo = std::max(base_y, min_vy);
+        const int32_t y_hi = std::min(base_y + kTileSize - 1, max_vy);
+
+        const uint32_t ly_lo = static_cast<uint32_t>(y_lo - base_y);
+        const uint32_t ly_hi = static_cast<uint32_t>(y_hi - base_y);
+        const uint32_t y_clip_mask = (((1U << (ly_hi - ly_lo + 1U)) - 1U) << ly_lo) & 0xFFFFU;
+
+        for (int32_t vx = x_lo; vx <= x_hi; ++vx) {
+            const int32_t lx = vx - base_x;
+            uint32_t row_mask =
+                static_cast<uint32_t>((tile.non_empty_mask[lx >> 2] >> ((lx & 3) << 4)) & 0xFFFFU) & y_clip_mask;
+            while (row_mask != 0U) {
+                const int32_t ly = static_cast<int32_t>(std::countr_zero(row_mask));
+                row_mask &= (row_mask - 1U);
+                if (!fn(vx, base_y + ly, tile.cols[localColIndex(lx, ly)])) return false;
+            }
+        }
+        return true;
+    }
+
     inline auto toMillimeters(double z) -> int16_t {
         const long mm = std::lround(z * 1000.0);
         return static_cast<int16_t>(std::clamp(mm, -32000L, 32000L));
@@ -777,32 +822,17 @@ auto OnlineTerrainMapper::extractColumnGridLocked(
     const float res_f = static_cast<float>(cfg_.resolution);
 
     auto processTile = [&](int32_t tx, int32_t ty, const Tile& tile) {
-        const int32_t base_x = tx * kTileSize;
-        const int32_t base_y = ty * kTileSize;
-
-        const int32_t x_lo = std::max(base_x, min_vx);
-        const int32_t x_hi = std::min(base_x + kTileSize - 1, max_vx);
-        const int32_t y_lo = std::max(base_y, min_vy);
-        const int32_t y_hi = std::min(base_y + kTileSize - 1, max_vy);
-
-        const uint32_t ly_lo = static_cast<uint32_t>(y_lo - base_y);
-        const uint32_t ly_hi = static_cast<uint32_t>(y_hi - base_y);
-        const uint32_t y_clip_mask = (((1U << (ly_hi - ly_lo + 1U)) - 1U) << ly_lo) & 0xFFFFU;
-
-        for (int32_t vx = x_lo; vx <= x_hi; ++vx) {
-            const int32_t lx = vx - base_x;
-            uint32_t row_mask =
-                static_cast<uint32_t>((tile.non_empty_mask[lx >> 2] >> ((lx & 3) << 4)) & 0xFFFFU) & y_clip_mask;
-            if (row_mask == 0U) {
-                continue;
-            }
-            const size_t row_off = static_cast<size_t>(vx - min_vx) * static_cast<size_t>(ny);
-            while (row_mask != 0U) {
-                const int32_t ly = static_cast<int32_t>(std::countr_zero(row_mask));
-                row_mask &= (row_mask - 1U);
-                const int32_t vy = base_y + ly;
-                const size_t col_idx = row_off + static_cast<size_t>(vy - min_vy);
-                const ZColumn& col = tile.cols[localColIndex(lx, ly)];
+        forEachTileColInWindow(
+            tx,
+            ty,
+            tile,
+            min_vx,
+            max_vx,
+            min_vy,
+            max_vy,
+            [&](int32_t vx, int32_t vy, const ZColumn& col) {
+                const size_t col_idx =
+                    static_cast<size_t>(vx - min_vx) * static_cast<size_t>(ny) + static_cast<size_t>(vy - min_vy);
                 const ZEntry* entries = col.data();
                 auto& occ_vec = grid.occ_spans[col_idx];
                 auto& clr_vec = grid.cleared_spans[col_idx];
@@ -823,8 +853,9 @@ auto OnlineTerrainMapper::extractColumnGridLocked(
                         }
                     }
                 }
+                return true;
             }
-        }
+        );
     };
 
     const int32_t min_tx = floorDiv16(min_vx);
@@ -847,13 +878,7 @@ auto OnlineTerrainMapper::extractColumnGridLocked(
         for (const auto& kv: tiles_) {
             const int32_t tx = unpackX(kv.first);
             const int32_t ty = unpackY(kv.first);
-            const int32_t base_x = tx * kTileSize;
-            const int32_t base_y = ty * kTileSize;
-            if (base_x + kTileSize - 1 < min_vx || base_x > max_vx || base_y + kTileSize - 1 < min_vy
-                || base_y > max_vy)
-            {
-                continue;
-            }
+            if (!tileOverlapsWindow(tx, ty, min_vx, max_vx, min_vy, max_vy)) continue;
             processTile(tx, ty, *kv.second);
         }
     }
@@ -1364,56 +1389,35 @@ auto OnlineTerrainMapper::extractStaticVoxelCloud(
     for (const auto& kv: tiles_) {
         const int32_t tx = unpackX(kv.first);
         const int32_t ty = unpackY(kv.first);
-        const int32_t base_x = tx * kTileSize;
-        const int32_t base_y = ty * kTileSize;
-        if (base_x + kTileSize - 1 < min_vx || base_x > max_vx || base_y + kTileSize - 1 < min_vy || base_y > max_vy) {
-            continue;
-        }
-        const int32_t x_lo = std::max(base_x, min_vx);
-        const int32_t x_hi = std::min(base_x + kTileSize - 1, max_vx);
-        const int32_t y_lo = std::max(base_y, min_vy);
-        const int32_t y_hi = std::min(base_y + kTileSize - 1, max_vy);
-
-        const uint32_t ly_lo = static_cast<uint32_t>(y_lo - base_y);
-        const uint32_t ly_hi = static_cast<uint32_t>(y_hi - base_y);
-        const uint32_t y_clip_mask = (((1U << (ly_hi - ly_lo + 1U)) - 1U) << ly_lo) & 0xFFFFU;
+        if (!tileOverlapsWindow(tx, ty, min_vx, max_vx, min_vy, max_vy)) continue;
 
         const Tile& tile = *kv.second;
-        for (int32_t vx = x_lo; vx <= x_hi; ++vx) {
-            const int32_t lx = vx - base_x;
-            uint32_t row_mask =
-                static_cast<uint32_t>((tile.non_empty_mask[lx >> 2] >> ((lx & 3) << 4)) & 0xFFFFU) & y_clip_mask;
-            if (row_mask == 0U) {
-                continue;
-            }
-            const float wx = static_cast<float>((static_cast<double>(vx) + 0.5) * cfg_.resolution);
-            while (row_mask != 0U) {
-                const int32_t ly = static_cast<int32_t>(std::countr_zero(row_mask));
-                row_mask &= (row_mask - 1U);
-                const int32_t vy = base_y + ly;
+        const bool keep_going = forEachTileColInWindow(
+            tx,
+            ty,
+            tile,
+            min_vx,
+            max_vx,
+            min_vy,
+            max_vy,
+            [&](int32_t vx, int32_t vy, const ZColumn& col) {
+                const float wx = static_cast<float>((static_cast<double>(vx) + 0.5) * cfg_.resolution);
                 const float wy = static_cast<float>((static_cast<double>(vy) + 0.5) * cfg_.resolution);
-                const ZColumn& col = tile.cols[localColIndex(lx, ly)];
                 const ZEntry* entries = col.data();
                 for (uint16_t i = 0; i < col.size; ++i) {
                     const ZEntry& cell = entries[i];
-                    if (cell.vz < min_vz) {
-                        continue;
-                    }
-                    if (cell.vz > max_vz) {
-                        break;
-                    }
-                    if (!isStaticOccupiedLocked(vx, vy, cell.vz, cell, tx, ty, tile)) {
-                        continue;
-                    }
+                    if (cell.vz < min_vz) continue;
+                    if (cell.vz > max_vz) break;
+                    if (!isStaticOccupiedLocked(vx, vy, cell.vz, cell, tx, ty, tile)) continue;
                     const float wz = 0.0005f
                         * static_cast<float>(static_cast<int32_t>(cell.z_min_mm) + static_cast<int32_t>(cell.z_max_mm));
                     out.emplace_back(wx, wy, wz);
-                    if (max_points > 0 && out.size() >= max_points) {
-                        return rev;
-                    }
+                    if (max_points > 0 && out.size() >= max_points) return false;
                 }
+                return true;
             }
-        }
+        );
+        if (!keep_going) return rev;
     }
 
     return rev;

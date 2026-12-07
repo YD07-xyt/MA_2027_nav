@@ -1,5 +1,6 @@
 #include "map/layered/map_layers.hpp"
 
+#include "../core/map_internal_utils.hpp"
 #include "utils/logger.hpp"
 
 #include <algorithm>
@@ -8,41 +9,6 @@
 namespace ma_map {
 
 namespace {
-
-    template<typename T>
-    auto shiftGridBuffer(
-        const std::vector<T>& src,
-        int old_nx,
-        int old_ny,
-        int new_nx,
-        int new_ny,
-        const Eigen::Vector2i& shift,
-        const T& fill_val
-    ) -> std::vector<T> {
-        std::vector<T> dst(static_cast<size_t>(new_nx) * static_cast<size_t>(new_ny), fill_val);
-        if (old_nx <= 0 || old_ny <= 0 || new_nx <= 0 || new_ny <= 0
-            || src.size() != static_cast<size_t>(old_nx) * static_cast<size_t>(old_ny))
-        {
-            return dst;
-        }
-
-        const int x_begin = std::max(0, -shift.x());
-        const int x_end = std::min(old_nx, new_nx - shift.x());
-        const int y_begin = std::max(0, -shift.y());
-        const int y_end = std::min(old_ny, new_ny - shift.y());
-        if (x_begin >= x_end || y_begin >= y_end) {
-            return dst;
-        }
-
-        const size_t copy_len = static_cast<size_t>(y_end - y_begin);
-        for (int ox = x_begin; ox < x_end; ++ox) {
-            const size_t src_off = static_cast<size_t>(ox) * static_cast<size_t>(old_ny) + static_cast<size_t>(y_begin);
-            const size_t dst_off = static_cast<size_t>(ox + shift.x()) * static_cast<size_t>(new_ny)
-                + static_cast<size_t>(y_begin + shift.y());
-            std::copy_n(src.data() + src_off, copy_len, dst.data() + dst_off);
-        }
-        return dst;
-    }
 
     // 把 terrain 格中心映射到 2D 细格：向内收缩 1/4 细格避免边界浮点截断跳格，
     // 并直接跳过完全落在地图外的格，防止 OOB 点被 clamp 到边界产生幽灵障碍或误清边界。
@@ -53,29 +19,16 @@ namespace {
         double terrain_res,
         F&& fn
     ) -> void {
-        if (!geom.isValid() || cells.empty()) {
-            return;
-        }
+        if (!geom.isValid() || cells.empty()) return;
         const double half_span = std::max(0.0, 0.5 * terrain_res - 0.25 * geom.resolution);
-        const Eigen::Vector2i max_idx(geom.voxel_num.x() - 1, geom.voxel_num.y() - 1);
+        const Eigen::Vector2d half_vec(half_span, half_span);
         for (const auto& c: cells) {
-            if (!std::isfinite(c.x()) || !std::isfinite(c.y())) {
-                continue;
-            }
-            if (c.x() + half_span < geom.min_boundary.x() || c.y() + half_span < geom.min_boundary.y()
-                || c.x() - half_span >= geom.max_boundary.x() || c.y() - half_span >= geom.max_boundary.y())
-            {
-                continue;
-            }
-            Eigen::Vector2i lo = geom.posToIndex(Eigen::Vector2d(c.x() - half_span, c.y() - half_span));
-            Eigen::Vector2i hi = geom.posToIndex(Eigen::Vector2d(c.x() + half_span, c.y() + half_span));
-            if (hi.x() < 0 || hi.y() < 0 || lo.x() > max_idx.x() || lo.y() > max_idx.y()) {
-                continue;
-            }
-            lo = lo.cwiseMax(Eigen::Vector2i::Zero());
-            hi = hi.cwiseMin(max_idx);
-            for (int x = lo.x(); x <= hi.x(); ++x) {
-                for (int y = lo.y(); y <= hi.y(); ++y) {
+            if (!std::isfinite(c.x()) || !std::isfinite(c.y())) continue;
+            const Eigen::Vector2d center(c.x(), c.y());
+            const detail::GridWindow w = detail::worldBoxToGridWindow(geom, center - half_vec, center + half_vec);
+            if (w.empty()) continue;
+            for (int x = w.x_lo; x <= w.x_hi; ++x) {
+                for (int y = w.y_lo; y <= w.y_hi; ++y) {
                     fn(x, y);
                 }
             }
@@ -98,34 +51,11 @@ auto StaticMapLayer::resize(const grid_map::GridGeometry& new_geom, const Eigen:
         return;
     }
 
-    if (preserve_data && geom_.isValid()) {
-        occ_ = shiftGridBuffer<uint8_t>(
-            occ_,
-            geom_.voxel_num.x(),
-            geom_.voxel_num.y(),
-            new_geom.voxel_num.x(),
-            new_geom.voxel_num.y(),
-            shift,
-            0
-        );
-        cells_ = shiftGridBuffer<CellState>(
-            cells_,
-            geom_.voxel_num.x(),
-            geom_.voxel_num.y(),
-            new_geom.voxel_num.x(),
-            new_geom.voxel_num.y(),
-            shift,
-            CellState::UNKNOWN
-        );
-        terrain_prior_.reset();
-        from_binary_matrix_ = false;
-    } else {
-        occ_.assign(new_geom.cellCount(), 0);
-        cells_.assign(new_geom.cellCount(), CellState::UNKNOWN);
-        terrain_prior_.reset();
-        has_loaded_cells_ = false;
-        from_binary_matrix_ = false;
-    }
+    detail::resizeGridBuffer<uint8_t>(occ_, geom_, new_geom, shift, preserve_data, 0);
+    detail::resizeGridBuffer<CellState>(cells_, geom_, new_geom, shift, preserve_data, CellState::UNKNOWN);
+    terrain_prior_.reset();
+    from_binary_matrix_ = false;
+    if (!preserve_data || !geom_.isValid()) has_loaded_cells_ = false;
     geom_ = new_geom;
 }
 
@@ -223,16 +153,7 @@ auto StaticMapLayer::setOccupancyMatrix(const grid_map::RowMatrixXi& mat, bool* 
 }
 
 auto StaticMapLayer::toOccupancyMatrix() const -> grid_map::RowMatrixXi {
-    if (!geom_.isValid()) {
-        return {};
-    }
-    grid_map::RowMatrixXi out(geom_.voxel_num.x(), geom_.voxel_num.y());
-    int* dst = out.data();
-    const size_t n = occ_.size();
-    for (size_t i = 0; i < n; ++i) {
-        dst[i] = static_cast<int>(occ_[i]);
-    }
-    return out;
+    return detail::occupancyToMatrix(geom_, occ_);
 }
 
 // ==================== PersistentMapLayer ====================
@@ -252,23 +173,11 @@ auto PersistentMapLayer::resize(
         return;
     }
 
-    if (preserve_data && geom_.isValid()) {
-        const int old_nx = geom_.voxel_num.x();
-        const int old_ny = geom_.voxel_num.y();
-        const int new_nx = new_geom.voxel_num.x();
-        const int new_ny = new_geom.voxel_num.y();
-        cells_ = shiftGridBuffer<CellState>(cells_, old_nx, old_ny, new_nx, new_ny, shift, CellState::UNKNOWN);
-        occ_ = shiftGridBuffer<uint8_t>(occ_, old_nx, old_ny, new_nx, new_ny, shift, 0);
-        free_streak_ = shiftGridBuffer<int>(free_streak_, old_nx, old_ny, new_nx, new_ny, shift, 0);
-        free_last_frame_ = shiftGridBuffer<int>(free_last_frame_, old_nx, old_ny, new_nx, new_ny, shift, -10);
-    } else {
-        const size_t n = new_geom.cellCount();
-        cells_.assign(n, CellState::UNKNOWN);
-        occ_.assign(n, 0);
-        free_streak_.assign(n, 0);
-        free_last_frame_.assign(n, -10);
-        frame_id_ = 0;
-    }
+    detail::resizeGridBuffer<CellState>(cells_, geom_, new_geom, shift, preserve_data, CellState::UNKNOWN);
+    detail::resizeGridBuffer<uint8_t>(occ_, geom_, new_geom, shift, preserve_data, 0);
+    detail::resizeGridBuffer<int>(free_streak_, geom_, new_geom, shift, preserve_data, 0);
+    detail::resizeGridBuffer<int>(free_last_frame_, geom_, new_geom, shift, preserve_data, -10);
+    if (!preserve_data || !geom_.isValid()) frame_id_ = 0;
     geom_ = new_geom;
 }
 
@@ -348,26 +257,19 @@ auto PersistentMapLayer::update(const LocalTerrainFrame& frame) -> void {
     // 3. 机器人足迹覆盖：仅把车底盲区 UNKNOWN 标为 FREE，绝不擦除已确认 OCCUPIED。
     if (frame.has_robot_pos && frame.robot_footprint_radius > 0.0 && frame.robot_pos.allFinite()) {
         const double r = frame.robot_footprint_radius;
-        if (!(frame.robot_pos.x() + r < geom_.min_boundary.x() || frame.robot_pos.y() + r < geom_.min_boundary.y()
-              || frame.robot_pos.x() - r >= geom_.max_boundary.x()
-              || frame.robot_pos.y() - r >= geom_.max_boundary.y()))
-        {
+        const Eigen::Vector2d r_vec(r, r);
+        const detail::GridWindow w =
+            detail::worldBoxToGridWindow(geom_, frame.robot_pos - r_vec, frame.robot_pos + r_vec);
+        if (!w.empty()) {
             const double r2 = r * r;
-            const Eigen::Vector2i max_idx(geom_.voxel_num.x() - 1, geom_.voxel_num.y() - 1);
-            Eigen::Vector2i lo = geom_.posToIndex(frame.robot_pos - Eigen::Vector2d(r, r));
-            Eigen::Vector2i hi = geom_.posToIndex(frame.robot_pos + Eigen::Vector2d(r, r));
-            if (!(hi.x() < 0 || hi.y() < 0 || lo.x() > max_idx.x() || lo.y() > max_idx.y())) {
-                lo = lo.cwiseMax(Eigen::Vector2i::Zero());
-                hi = hi.cwiseMin(max_idx);
-                for (int x = lo.x(); x <= hi.x(); ++x) {
-                    for (int y = lo.y(); y <= hi.y(); ++y) {
-                        const Eigen::Vector2d center = geom_.indexToPos(Eigen::Vector2i(x, y));
-                        if ((center - frame.robot_pos).squaredNorm() <= r2) {
-                            const size_t idx = static_cast<size_t>(geom_.toAddress(x, y));
-                            if (cells_[idx] == CellState::UNKNOWN) {
-                                cells_[idx] = CellState::FREE;
-                                occ_[idx] = 0;
-                            }
+            for (int x = w.x_lo; x <= w.x_hi; ++x) {
+                for (int y = w.y_lo; y <= w.y_hi; ++y) {
+                    const Eigen::Vector2d center = geom_.indexToPos(Eigen::Vector2i(x, y));
+                    if ((center - frame.robot_pos).squaredNorm() <= r2) {
+                        const size_t idx = static_cast<size_t>(geom_.toAddress(x, y));
+                        if (cells_[idx] == CellState::UNKNOWN) {
+                            cells_[idx] = CellState::FREE;
+                            occ_[idx] = 0;
                         }
                     }
                 }
@@ -388,19 +290,7 @@ auto DynamicObstacleLayer::resize(
         occ_.clear();
         return;
     }
-    if (preserve_data && geom_.isValid()) {
-        occ_ = shiftGridBuffer<uint8_t>(
-            occ_,
-            geom_.voxel_num.x(),
-            geom_.voxel_num.y(),
-            new_geom.voxel_num.x(),
-            new_geom.voxel_num.y(),
-            shift,
-            0
-        );
-    } else {
-        occ_.assign(new_geom.cellCount(), 0);
-    }
+    detail::resizeGridBuffer<uint8_t>(occ_, geom_, new_geom, shift, preserve_data, 0);
     geom_ = new_geom;
 }
 
@@ -471,25 +361,13 @@ auto SemanticsLayer::rasterizeEntry(
     const Eigen::Vector2i& clip_lo,
     const Eigen::Vector2i& clip_hi
 ) -> bool {
-    if (!geom_.isValid() || polygon.size() < 3) {
-        return false;
-    }
-    if (max_p.x() < geom_.min_boundary.x() || max_p.y() < geom_.min_boundary.y() || min_p.x() >= geom_.max_boundary.x()
-        || min_p.y() >= geom_.max_boundary.y())
-    {
-        return false;
-    }
-    const Eigen::Vector2d clamped_min = min_p.cwiseMax(geom_.min_boundary);
-    const Eigen::Vector2d clamped_max = max_p.cwiseMin(geom_.max_boundary);
-    const Eigen::Vector2i lo = (geom_.posToIndex(clamped_min) - Eigen::Vector2i(1, 1)).cwiseMax(clip_lo);
-    const Eigen::Vector2i hi = (geom_.posToIndex(clamped_max) + Eigen::Vector2i(1, 1)).cwiseMin(clip_hi);
-    if (lo.x() > hi.x() || lo.y() > hi.y()) {
-        return false;
-    }
+    if (polygon.size() < 3) return false;
+    const detail::GridWindow w = detail::worldBoxToGridWindow(geom_, min_p, max_p, clip_lo, clip_hi, 1);
+    if (w.empty()) return false;
 
     bool changed = false;
-    for (int x = lo.x(); x <= hi.x(); ++x) {
-        for (int y = lo.y(); y <= hi.y(); ++y) {
+    for (int x = w.x_lo; x <= w.x_hi; ++x) {
+        for (int y = w.y_lo; y <= w.y_hi; ++y) {
             const Eigen::Vector2d pos = geom_.indexToPos(Eigen::Vector2i(x, y));
             if (pointInPolygon(pos, polygon)) {
                 const size_t idx = static_cast<size_t>(geom_.toAddress(x, y));
@@ -565,36 +443,18 @@ auto SemanticsLayer::setPolygon(const std::vector<Eigen::Vector2d>& polygon, gri
         polygons_.push_back(PolygonEntry {polygon, semantics, min_p, max_p});
     }
 
-    if (!geom_.isValid()) {
-        return false;
-    }
-
-    if (max_p.x() < geom_.min_boundary.x() || max_p.y() < geom_.min_boundary.y() || min_p.x() >= geom_.max_boundary.x()
-        || min_p.y() >= geom_.max_boundary.y())
-    {
-        return false;
-    }
-    const Eigen::Vector2i grid_lo = Eigen::Vector2i::Zero();
-    const Eigen::Vector2i grid_hi(geom_.voxel_num.x() - 1, geom_.voxel_num.y() - 1);
-    const Eigen::Vector2d clamped_min = min_p.cwiseMax(geom_.min_boundary);
-    const Eigen::Vector2d clamped_max = max_p.cwiseMin(geom_.max_boundary);
-    const Eigen::Vector2i aabb_lo = (geom_.posToIndex(clamped_min) - Eigen::Vector2i(1, 1)).cwiseMax(grid_lo);
-    const Eigen::Vector2i aabb_hi = (geom_.posToIndex(clamped_max) + Eigen::Vector2i(1, 1)).cwiseMin(grid_hi);
-    if (aabb_lo.x() > aabb_hi.x() || aabb_lo.y() > aabb_hi.y()) {
-        return false;
-    }
+    const detail::GridWindow aabb = detail::worldBoxToGridWindow(geom_, min_p, max_p, 1);
+    if (aabb.empty()) return false;
+    const Eigen::Vector2i aabb_lo(aabb.x_lo, aabb.y_lo);
+    const Eigen::Vector2i aabb_hi(aabb.x_hi, aabb.y_hi);
 
     bool changed = false;
     if (semantics == grid_map::GridMap::Semantics::NONE && !polygons_.empty()) {
         // 清除多边形且仍存在其他多边形时，先记录 AABB 旧值再在局部重栅格重叠多边形，保证交集不被误清。
-        const int sx = aabb_hi.x() - aabb_lo.x() + 1;
-        const int sy = aabb_hi.y() - aabb_lo.y() + 1;
-        std::vector<uint8_t> before(static_cast<size_t>(sx) * static_cast<size_t>(sy));
-        for (int dx = 0; dx < sx; ++dx) {
-            const size_t src = static_cast<size_t>(aabb_lo.x() + dx) * static_cast<size_t>(geom_.voxel_num.y())
-                + static_cast<size_t>(aabb_lo.y());
-            std::copy_n(buffer_.data() + src, static_cast<size_t>(sy), before.data() + static_cast<size_t>(dx * sy));
-        }
+        const int sx = aabb.x_hi - aabb.x_lo + 1;
+        const int sy = aabb.y_hi - aabb.y_lo + 1;
+        const std::vector<uint8_t> before =
+            detail::cropGrid2D<uint8_t>(buffer_, geom_.voxel_num.y(), aabb.x_lo, aabb.x_hi, aabb.y_lo, aabb.y_hi);
 
         rasterizeEntry(polygon, min_p, max_p, static_cast<uint8_t>(semantics), aabb_lo, aabb_hi);
         for (const auto& entry: polygons_) {
