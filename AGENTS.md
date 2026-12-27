@@ -11,6 +11,7 @@
 - 唯一修改工作区为本仓库根目录（本文件所在目录，即上级工作区的 `src/navigation/`）。工具以本仓库为根，不自动发现父目录或其他项目。用户明确指定的外部参考路径可按需只读查阅，不在其中修改文件或执行工具链。
 - **构建必须先取得用户明确许可**：包括 CMake 配置/探测、编译、链接、代码生成及 `colcon build`、`catkin build`、`catkin_make`、`make`、`ninja`、`cargo build/check`、`npm/yarn build` 等。CMake 配置也可能编译探测程序，不属于静态检查。不确定命令是否触发这些操作时先询问。
 - **离线基准采集同样受授权约束**：`bench_nav_pipeline` 的构建、运行和 `scripts/run_bench.py` 报告采集均须取得用户明确许可，不设常驻授权；只读静态检查与 `scripts/compare_bench.py` 对比保持无需额外许可。命令、协议与限制见 [工具链](docs/TOOLCHAIN.md)。Git 写操作限制不变。
+- **根 `justfile` 只是原脚本与命令的薄封装，不改变授权边界**：裸 `just` 等同 `just verify`（静态验证）；`just verify`、`just verify-full`、`just docs` 仅调用原静态脚本；`just format` 仅接受显式文件；`just configure`、`just build`、`just test`、`just check-core`、`just bench` 与原配置/构建/测试/采集命令同等需要授权；`just compare` 保持严格只读比较。`just` 为可选用工具，缺少时直接使用原脚本命令，不要求安装新依赖。
 - 无需构建授权的检查包括只读搜索、Git 状态/差异、Python AST、XML/YAML 解析、文档链接检查、静态验证入口与隔离工具测试。其他导航离线程序、基准运行、ROS 节点/launch、回放或实机运行须获得相应运行范围的明确授权；构建许可不自动包含运行许可。
 - **Agent 只修改工作区文件，不执行版本控制写操作**：禁止更改 Git 索引、历史、远端、分支、标签或通过 Git 命令覆盖工作区文件。包括 `git add/commit/push/tag/merge/rebase/cherry-pick/revert`、`git reset`、`git checkout`、`git restore`、`git clean`、分支写操作、`gh pr merge`、`gh release create` 等；用户授权构建不改变此限制。只读 `git status/diff/log/show` 等允许使用。
 - **禁止 writingplans 及类似计划说明工具**，不生成独立计划文件。需求与边界明确后直接执行，必要的简短说明不阻塞修改，事后补充审计记录。
@@ -42,7 +43,7 @@
 
 ## 4. 验证与交付底线
 
-- `./scripts/verify.sh` 默认仅做静态检查；参数不授予构建或运行许可。静态通过不代表编译、导航运行、并发、性能或实机验证通过。
+- `./scripts/verify.sh`（或 `just verify` / 裸 `just`）默认仅做静态检查；参数不授予构建或运行许可。静态通过不代表编译、导航运行、并发、性能或实机验证通过。
 - **核心代码改前/改后基准对比（必选，受授权边界约束）**：修改 `src/map/**`、`src/planner/**`、`src/utils/**` 的算法、数据结构、并发、内存或核心逻辑时，须在授权下按 [工作流](docs/WORKFLOW.md#3-修改与验证) 与 [工具链](docs/TOOLCHAIN.md) 完成改前/改后基准对比与回退核查；不可比报告不能验收，未获许可标记 `NOT_VERIFIED`，不得以静态通过替代。仅文档/注释/纯格式/静态脚本修改标记基准对比 `N/A`。
 - 修改完成后检查本次 diff 与受影响链路；记录触发条件、模板和交付格式统一见 [工作流](docs/WORKFLOW.md#4-审查记录与交付)。普通问答无需生成记录或套用修改交付模板。
 - 结果必须带范围。逐项使用 `PASS`（通过）、`NEEDS_FIX`（明确失败/缺陷）、`NOT_VERIFIED`（未验证）、`N/A`（不适用），不把缺失证据写成通过。

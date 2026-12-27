@@ -20,7 +20,7 @@
 
 按周边风格最小修改。文档、注释、格式等低影响修改不强制新增测试；算法、状态或工具行为变化选择能观察输入/输出和失败行为的场景。
 
-静态检查使用 `./scripts/verify.sh`（默认增量、无构建；选项、报告范围、工具范围与存量基线见 [TOOLCHAIN.md](TOOLCHAIN.md)）。静态入口不提供构建或动态验证，不能照搬参考项目的完整验证命令。
+静态检查使用 `./scripts/verify.sh`（或 `just verify`，裸 `just` 等价；默认增量、无构建）。`justfile` 只是原脚本与 `cmake`/`ctest`/基准脚本的薄封装，授权边界不变；`just` 可选，缺少时使用原命令。选项、报告范围、工具范围、任务映射与存量基线见 [TOOLCHAIN.md](TOOLCHAIN.md)。静态入口不提供构建或动态验证，不能照搬参考项目的完整验证命令。
 
 | 修改类型 | 证据要求 |
 | :--- | :--- |
@@ -34,7 +34,7 @@
 
 ### 改前/改后基准对比（核心代码必选）
 
-按 [AGENTS.md](../AGENTS.md) 授权边界执行；构建、采集与严格比较命令、协议/报告字段及工具限制统一见 [TOOLCHAIN.md](TOOLCHAIN.md)。流程：
+按 [AGENTS.md](../AGENTS.md) 授权边界执行；构建、采集与严格比较命令、协议/报告字段及工具限制统一见 [TOOLCHAIN.md](TOOLCHAIN.md)。`just configure`/`build`/`test`/`check-core`/`bench` 与原命令同等需要授权，`just compare` 保持只读严格比较。流程：
 
 1. **改前采集**：修改任何源码前，在授权下按 TOOLCHAIN 使用 `scripts/run_bench.py` 采集改前报告；默认 5 次重复（`--repetitions 5`），记录 filter 与唯一报告路径。
 2. **实施修改与静态检查**：完成最小改动后执行静态检查。

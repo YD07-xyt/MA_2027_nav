@@ -2,6 +2,25 @@
 
 工具根目录由 `scripts/` 自身位置解析，只面向本仓库。依赖 Python >= 3.10、PyYAML、clang-format 18、Git；当前环境验证为 Python 3.10、PyYAML 5.4.1、clang-format 18.1.8。静态入口不构建；构建、运行与基准采集按 [AGENTS.md](../AGENTS.md) 和上级规范取得授权。
 
+## 统一任务入口（可选 justfile）
+
+根 `justfile` 是现有脚本与离线核心命令的薄封装，在 NAV 仓库根目录执行。`just` 为可选工具，不要求直接使用 `scripts/` 的用户安装；没有 `just` 时使用下方原命令。
+
+| 任务 | 实际调用 | 授权与范围 |
+| :--- | :--- | :--- |
+| 裸 `just`、`just verify [args...]` | `bash scripts/verify.sh --static-only "$@"` | 纯静态；原解析器拒绝混用 `--format`/`--write-baseline`，保留显式 `--report` |
+| `just verify-full [args...]` | `bash scripts/verify.sh --full-scan "$@"` | 纯静态全量扫描；同样拒绝混用 `--format`/`--write-baseline` |
+| `just docs` | `python3 scripts/check_docs.py` | 纯静态文档链接检查 |
+| `just format <文件>...` | `bash scripts/format.sh "$@"` | 必须至少一个显式 `src/` C++ 文件；写文件，不是静态验证 |
+| `just configure` | `cmake -S . -B build/nav-core-release -DMA_NAV_WITH_ROS2=OFF -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release` | 配置，需授权 |
+| `just build` | `cmake --build build/nav-core-release --target bench_nav_pipeline -j` | 构建，需授权 |
+| `just test` | `ctest --test-dir build/nav-core-release -R '^nav_pipeline_sanity$' --no-tests=error --output-on-failure` | 运行测试，需授权；`--no-tests=error` 防止零测试通过 |
+| `just check-core` | 顺序执行 `configure`、`build`、`test` | 任一失败立即停止，整体需授权 |
+| `just bench <新报告路径> [filter]` | `python3 scripts/run_bench.py --build-dir build/nav-core-release --out "$1" --filter="$2" --repetitions 5` | 采集，需授权；filter 默认 `.*`，支持 `-` 开头的正则，显式新路径须在 `.cache/bench/` 下，不自动构建 |
+| `just compare <改前> <改后>` | `python3 scripts/compare_bench.py --strict -- "$1" "$2"` | 只读严格比较，不额外增加回退/过滤开关 |
+
+参数通过 `set positional-arguments` 与 `"$@"`/位置参数原样传递并传播非零退出码。`scripts/tests/test_justfile.py` 在临时目录复制 `justfile`，使用真实 `just` 与仅含 `sh` 及必要假工具的隔离 `PATH` 验证任务顺序、缺参拒绝、特殊字符不插值、原解析器互斥拒绝、失败阻断、退出码精确透传与只读性；未安装 `just` 时跳过该组用例，不引入安装依赖。
+
 ## 静态入口
 
 ```bash

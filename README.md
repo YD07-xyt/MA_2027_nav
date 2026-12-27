@@ -4,18 +4,35 @@ ROS 2 导航功能包 `ma_nav`（本目录即功能包，位于工作区 `src/na
 
 ## 快速开始
 
-以下命令在工作区根目录执行（包含 `src/navigation/` 的目录，而不是 `src/navigation/` 包目录内）。
+本仓库根目录指 NAV 包目录 `src/navigation/`；`justfile`、静态脚本与离线核心命令以该目录为基准执行。ROS 2 依赖安装、`colcon build` 与 `ros2 launch` 命令在工作区根目录（包含 `src/navigation/` 的目录）执行，下文分别注明。
 
 ### 依赖
 
 - ROS 2 Humble 及 `package.xml` 中的消息/组件依赖（`rclcpp`、`std_msgs`、`geometry_msgs`、`nav_msgs`、`sensor_msgs`、`visualization_msgs`、`std_srvs`、`rosgraph_msgs`、`pcl_conversions`、`tf2`、`tf2_ros`、`behaviortree_cpp` 等）与 C++20 工具链。
 - CMake 直接查找的核心库：Eigen3、yaml-cpp、spdlog、PCL、OpenCV、OSQP/OsqpEigen、qpOASES、Google Benchmark；`MA_NAV_WITH_ROS2=ON` 时还需 OMPL、BehaviorTree.CPP 及 ROS 2 依赖。安装线索见 [docs/3rd.md](docs/3rd.md)，本仓库不固定第三方版本。
-- 静态验证工具另需 Python 3.10+、PyYAML、clang-format 18、Git。
+- 静态验证工具另需 Python 3.10+、PyYAML、clang-format 18、Git。`just` 为可选的统一任务入口，不是运行原脚本的必要依赖；缺少 `just` 时直接使用 `scripts/` 与 `docs/TOOLCHAIN.md` 中的原命令。
 - 在已配置 ROS 2 的工作区根目录可用 `rosdep` 安装 ROS 依赖：
 
 ```sh
 rosdep install --from-paths src/navigation --ignore-src -r -y
 ```
+
+### 统一任务入口（可选）
+
+根 `justfile` 封装现有脚本与离线核心命令，需在 NAV 仓库根目录（`src/navigation/`）执行；授权边界与原命令一致。
+
+| 任务 | 对应命令 |
+| :--- | :--- |
+| `just` / `just verify [args...]` | `./scripts/verify.sh --static-only`（裸 `just` 默认仅做静态验证；原解析器拒绝混用 `--format`/`--write-baseline`，保留显式 `--report`） |
+| `just verify-full [args...]` | `./scripts/verify.sh --full-scan`（同上拒绝混用写/格式化选项） |
+| `just docs` | `python3 scripts/check_docs.py` |
+| `just format <文件>...` | `bash scripts/format.sh`，至少一个显式 `src/` C++ 文件 |
+| `just configure` | 离线 `build/nav-core-release` 配置（需授权） |
+| `just build` | 构建 `bench_nav_pipeline`（需授权） |
+| `just test` | 运行 `nav_pipeline_sanity` 且禁止零测试（需授权） |
+| `just check-core` | 依次 configure、build、test，失败立即停止（需授权） |
+| `just bench <新报告路径> [filter]` | 采集基准报告，默认 filter `.*`、5 次重复，不自动构建，支持 `-` 开头的 filter（需授权） |
+| `just compare <改前> <改后>` | `scripts/compare_bench.py --strict` 严格只读比较 |
 
 ### 构建与启动
 
