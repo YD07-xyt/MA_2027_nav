@@ -285,6 +285,7 @@ auto DynamicObstacleLayer::resize(
     const Eigen::Vector2i& shift,
     bool preserve_data
 ) -> void {
+    occupied_.clear();
     if (!new_geom.isValid()) {
         geom_ = grid_map::GridGeometry {};
         occ_.clear();
@@ -292,20 +293,44 @@ auto DynamicObstacleLayer::resize(
     }
     detail::resizeGridBuffer<uint8_t>(occ_, geom_, new_geom, shift, preserve_data, 0);
     geom_ = new_geom;
+    if (preserve_data) {
+        for (size_t i = 0; i < occ_.size(); ++i) {
+            if (occ_[i]) occupied_.push_back(i);
+        }
+    }
 }
 
 auto DynamicObstacleLayer::reset() -> void {
-    std::fill(occ_.begin(), occ_.end(), 0);
+    for (size_t i: occupied_)
+        occ_[i] = 0;
+    occupied_.clear();
 }
 
 auto DynamicObstacleLayer::update(const LocalTerrainFrame& frame) -> void {
+    updateChanged(frame);
+}
+
+auto DynamicObstacleLayer::updateChanged(const LocalTerrainFrame& frame) -> bool {
     if (!geom_.isValid()) {
-        return;
+        return false;
     }
-    std::fill(occ_.begin(), occ_.end(), 0);
+    next_.clear();
+    bool added = false;
+    // 2 只在本次光栅化期间表示已访问，兼容重复点和重叠投影。
     forEachTerrainCell(geom_, frame.obstacle_cells, frame.terrain_resolution, [&](int x, int y) {
-        occ_[static_cast<size_t>(geom_.toAddress(x, y))] = 1;
+        const size_t i = static_cast<size_t>(geom_.toAddress(x, y));
+        if (occ_[i] == 2) return;
+        added |= occ_[i] == 0;
+        next_.push_back(i);
+        occ_[i] = 2;
     });
+    const bool changed = added || occupied_.size() != next_.size();
+    for (size_t i: occupied_)
+        occ_[i] = 0;
+    for (size_t i: next_)
+        occ_[i] = 1;
+    occupied_.swap(next_);
+    return changed;
 }
 
 // ==================== SemanticsLayer ====================

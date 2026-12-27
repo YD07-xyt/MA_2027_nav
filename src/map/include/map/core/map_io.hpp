@@ -61,6 +61,7 @@ struct SaveReport {
 // 纯 C++ 静态地图持久化（P5 PGM + ROS map_server YAML + 可选伴随 .terrain.bin）。
 // 轴约定与既有 global_map 兼容：
 //   pgm_cols = voxel_num.y()（世界 Y 递增），pgm_rows = voxel_num.x()（顶行对应世界 X 最大，即 pgm_row = nx - 1 - ix）。
+// 组合保存使用同目录独占临时子目录暂存/备份，失败回滚；同进程 read/write 互斥，不提供跨进程事务或断电/落盘持久性保证。
 class MapIO {
 public:
     // 从 .pgm 或 .yaml 文件加载地图，严格继承文件内的 resolution、origin 与尺寸。

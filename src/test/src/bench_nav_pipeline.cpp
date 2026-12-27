@@ -17,9 +17,11 @@
  */
 
 #include "controller/fold_guard.hpp"
+#include "controller/input_gate.hpp"
 #include "controller/mpc.h"
 #include "controller/traj_interface.hpp"
 #include "cv2map.hpp"
+#include "../../map/src/core/map_io_test_hook.hpp"
 #include "map/core/grid_map.hpp"
 #include "map/core/map_io.hpp"
 #include "map/core/static_terrain_prior.hpp"
@@ -56,8 +58,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <random>
@@ -882,8 +886,237 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             fsm.plan(env.fsm_goal_a, env.fsm_start, env.gm_a),
             "FsmReplan preserves committed trajectory after null failure"
         );
+        fsm.request_replan();
+        ok &= check_plan_new(
+            fsm.plan(env.fsm_goal_a, env.fsm_start, env.gm_a),
+            "FsmReplan request_replan forces new trajectory for same goal retry/recovery"
+        );
+        ok &= check_plan_monitor(
+            fsm.plan(env.fsm_goal_a, env.fsm_start, env.gm_a),
+            "FsmReplan returns to monitoring fast path after forced replan"
+        );
         ok &= check_plan_new(fsm.plan(env.fsm_goal_b, env.fsm_start, env.gm_a), "FsmReplan replans on goal_b");
         ok &= check_plan_new(fsm.plan(env.fsm_goal_a, env.fsm_start, env.gm_a), "FsmReplan replans back on goal_a");
+    }
+
+    // 5a. FsmReplan new task generation resets cached goals/progress (near goal / multi-waypoint retry)
+    {
+        replan::FsmReplan near_fsm(env.planner_cfg);
+        ok &= check_plan_new(
+            near_fsm.plan(env.fsm_goal_a, env.fsm_start, env.gm_a),
+            "FsmReplan new generation baseline plan"
+        );
+        const Eigen::Vector2d old_goal_xy(env.fsm_goal_a.p.x(), env.fsm_goal_a.p.y());
+        const double safe_thr = env.planner_cfg.path_planning_params.safe_threshold;
+        Eigen::Vector2d near_xy = old_goal_xy;
+        bool near_found = false;
+        for (double dx: {-0.03, -0.02, 0.02, 0.03}) {
+            for (double dy: {-0.03, -0.02, 0.02, 0.03}) {
+                const Eigen::Vector2d cand(old_goal_xy.x() + dx, old_goal_xy.y() + dy);
+                if ((cand - old_goal_xy).norm() < env.planner_cfg.replan_params.goal_deviation.x()
+                    && env.gm_a->isInsideMap(cand) && !env.gm_a->isCollision(cand, safe_thr))
+                {
+                    near_xy = cand;
+                    near_found = true;
+                    break;
+                }
+            }
+            if (near_found) break;
+        }
+        ok &= check(
+            near_found && (near_xy - old_goal_xy).norm() < env.planner_cfg.replan_params.goal_deviation.x(),
+            "FsmReplan near-goal fixture within goal_deviation tolerance"
+        );
+        near_fsm.reset_task();
+        const auto r_near = near_fsm.plan(make_robot_state(near_xy), env.fsm_start, env.gm_a);
+        ok &= check_plan_new(r_near, "FsmReplan new generation force-plans near goal within old deviation tolerance");
+        if (r_near.has_value()) {
+            const Eigen::Vector2d final_xy = r_near->planning_traj.final_state_XYTheta.head<2>();
+            ok &= check(
+                (final_xy - near_xy).norm() < 1e-3,
+                "FsmReplan new generation targets new near goal instead of old cached goal"
+            );
+        }
+    }
+
+    // 5b. InputGate / odometry validity: atomic snapshots, timeout, rollback, commit epoch
+    {
+        using control::InputGate;
+        using control::PlanCommitResult;
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+
+        ok &= check(control::is_valid_odom_pose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0), "InputGate valid odom pose");
+        ok &= check(!control::is_valid_odom_pose(nan, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0), "InputGate rejects NaN position");
+        ok &=
+            check(!control::is_valid_odom_pose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), "InputGate rejects zero quaternion");
+        ok &= check(!control::is_valid_quaternion(0.0, 0.0, 0.0, inf), "InputGate rejects non-finite quaternion");
+        ok &= check(control::is_valid_odom_twist(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), "InputGate valid odom twist");
+        ok &= check(!control::is_valid_odom_twist(0.0, nan, 0.0, 0.0, 0.0, 0.0), "InputGate rejects NaN velocity");
+
+        utils::ManualClock gate_clk;
+        gate_clk.setSec(0.0);
+        InputGate disabled;
+        disabled.set_clock(gate_clk.asClock());
+        gate_clk.setSec(100.0);
+        auto snap = disabled.snapshot();
+        ok &= check(
+            snap.fresh && snap.control_odom_fresh && snap.cloud_fresh && !snap.recovery_required
+                && !disabled.timeouts_enabled(),
+            "InputGate default disabled fresh without data"
+        );
+        disabled.on_control_odom();
+        gate_clk.setSec(1000.0);
+        ok &= check(disabled.snapshot().fresh, "InputGate disabled ignores receive age");
+
+        InputGate invalid_cfg(-1.0, nan);
+        invalid_cfg.set_clock(gate_clk.asClock());
+        gate_clk.setSec(1001.0);
+        ok &= check(
+            !invalid_cfg.timeouts_enabled() && invalid_cfg.snapshot().fresh,
+            "InputGate negative/non-finite timeout disabled"
+        );
+
+        utils::ManualClock odom_clk;
+        odom_clk.setSec(1.0);
+        InputGate odom_only(0.5, 0.0);
+        odom_only.set_clock(odom_clk.asClock());
+        snap = odom_only.snapshot();
+        ok &= check(
+            !snap.control_odom_fresh && snap.cloud_fresh && !snap.fresh && snap.recovery_required,
+            "InputGate enabled odom not received stale while cloud disabled fresh"
+        );
+        const uint64_t epoch_after_not_received = snap.stale_epoch;
+        ok &= check(epoch_after_not_received > 0, "InputGate stale sets non-zero stale epoch");
+        odom_clk.setSec(2.0);
+        odom_only.on_control_odom();
+        snap = odom_only.snapshot();
+        ok &= check(
+            snap.fresh && snap.control_odom_fresh && snap.cloud_fresh && snap.recovery_required
+                && snap.stale_epoch == epoch_after_not_received,
+            "InputGate recovery latch waits for new plan"
+        );
+        ok &= check(
+            odom_only.commit_new_plan(epoch_after_not_received, inf) == PlanCommitResult::Accepted,
+            "InputGate fresh new plan clears recovery latch"
+        );
+        snap = odom_only.snapshot();
+        ok &= check(!snap.recovery_required, "InputGate recovery latch cleared after accepted commit");
+        odom_clk.setSec(2.4);
+        snap = odom_only.snapshot();
+        ok &= check(snap.fresh, "InputGate fresh inside timeout boundary");
+        ok &= check(
+            odom_only.commit_new_plan(snap.stale_epoch, 2.35) == PlanCommitResult::Expired,
+            "InputGate commit rejects expired deadline"
+        );
+        odom_clk.setSec(2.6);
+        snap = odom_only.snapshot();
+        ok &= check(!snap.fresh && snap.recovery_required, "InputGate timeout boundary exceeded");
+        const uint64_t epoch_after_timeout = snap.stale_epoch;
+        odom_clk.setSec(4.0);
+        odom_only.on_control_odom();
+        snap = odom_only.snapshot();
+        ok &= check(
+            snap.fresh && snap.recovery_required && snap.stale_epoch > epoch_after_timeout,
+            "InputGate receive after timeout gap requires new plan"
+        );
+        ok &= check(
+            odom_only.commit_new_plan(snap.stale_epoch, inf) == PlanCommitResult::Accepted,
+            "InputGate accepts fresh plan after timeout recovery"
+        );
+
+        // 10.0 收样、10.4 检查、回拨 10.2 仍晚于收样：仍需检测回拨，回拨后等待新输入且有效时钟连续
+        utils::ManualClock rollback_clk;
+        rollback_clk.setSec(10.0);
+        InputGate rollback_gate(0.5, 0.0);
+        rollback_gate.set_clock(rollback_clk.asClock());
+        rollback_gate.on_control_odom();
+        rollback_clk.setSec(10.4);
+        snap = rollback_gate.snapshot();
+        ok &= check(snap.fresh && !snap.clock_rollback && !snap.recovery_required, "InputGate rollback baseline fresh");
+        const uint64_t epoch_before_rollback = snap.stale_epoch;
+        rollback_clk.setSec(10.2);
+        snap = rollback_gate.snapshot();
+        ok &= check(
+            !snap.fresh && snap.clock_rollback && snap.recovery_required && snap.stale_epoch > epoch_before_rollback
+                && std::abs(snap.now_sec - 10.4) < 1e-6,
+            "InputGate detects rollback even when 10.2 is still later than 10.0 receive"
+        );
+        snap = rollback_gate.snapshot();
+        ok &= check(!snap.fresh && snap.recovery_required, "InputGate rollback waits for fresh input after rollback");
+        rollback_clk.setSec(10.3);
+        const double effective_now = rollback_gate.clock_now_sec();
+        ok &= check(
+            std::abs(effective_now - 10.5) < 1e-6,
+            "InputGate rollback keeps effective task clock continuous without extending time"
+        );
+        rollback_gate.on_control_odom();
+        snap = rollback_gate.snapshot();
+        ok &= check(
+            snap.fresh && snap.control_odom_fresh && snap.recovery_required && !snap.clock_rollback,
+            "InputGate new receive after rollback refreshes input but still requires new plan"
+        );
+        ok &= check(
+            rollback_gate.commit_new_plan(snap.stale_epoch, inf) == PlanCommitResult::Accepted,
+            "InputGate accepts post-rollback recovery plan with current epoch"
+        );
+        ok &= check(
+            rollback_gate.commit_new_plan(snap.stale_epoch - 1, inf) == PlanCommitResult::Rejected,
+            "InputGate commit rejects stale epoch"
+        );
+        rollback_clk.setSec(10.9);
+        snap = rollback_gate.snapshot();
+        ok &= check(
+            !snap.fresh && snap.recovery_required,
+            "InputGate post-rollback timeout uses effective clock (not extended by rollback)"
+        );
+
+        // /clock 回调即时 observe_clock：两次门控采样之间 10.4 -> 10.2 -> 10.5 仍检测回拨
+        utils::ManualClock sim_clk;
+        sim_clk.setSec(10.0);
+        InputGate sim_gate(0.5, 0.0);
+        sim_gate.set_clock(sim_clk.asClock());
+        sim_gate.on_control_odom();
+        sim_clk.setSec(10.4);
+        snap = sim_gate.snapshot();
+        const uint64_t sim_epoch_before = snap.stale_epoch;
+        const uint64_t sim_rollback_before = snap.rollback_epoch;
+        sim_clk.setSec(10.2);
+        const auto rollback_obs = sim_gate.observe_clock();
+        ok &= check(
+            rollback_obs.rollback && rollback_obs.rollback_epoch > sim_rollback_before,
+            "InputGate immediate clock observation detects rollback between snapshots"
+        );
+        sim_clk.setSec(10.5);
+        snap = sim_gate.snapshot();
+        ok &= check(
+            !snap.fresh && snap.recovery_required && snap.stale_epoch > sim_epoch_before
+                && snap.rollback_epoch > sim_rollback_before,
+            "InputGate consumer after intermediate rollback still rejects stale input"
+        );
+        sim_gate.on_control_odom();
+        snap = sim_gate.snapshot();
+        ok &= check(
+            snap.fresh && snap.recovery_required,
+            "InputGate first post-rollback odom accepted but recovery plan required"
+        );
+
+        utils::ManualClock cloud_clk;
+        cloud_clk.setSec(5.0);
+        InputGate cloud_only(0.0, 0.3);
+        cloud_only.set_clock(cloud_clk.asClock());
+        snap = cloud_only.snapshot();
+        ok &= check(
+            snap.control_odom_fresh && !snap.cloud_fresh && !snap.fresh,
+            "InputGate cloud timeout independent enable"
+        );
+        cloud_clk.setSec(5.1);
+        cloud_only.on_cloud();
+        snap = cloud_only.snapshot();
+        ok &= check(snap.fresh && snap.cloud_fresh && snap.control_odom_fresh, "InputGate cloud fresh after receive");
+        cloud_clk.setSec(5.5);
+        snap = cloud_only.snapshot();
+        ok &= check(!snap.cloud_fresh && snap.control_odom_fresh && !snap.fresh, "InputGate cloud timeout age check");
     }
 
     // 6. Controller: 线性 MPC 求解成功且控制量有限、在限幅内
@@ -1802,6 +2035,568 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 f4.obstacle_cells.empty() && stvl.activeVoxelCount() == 0,
                 "DynamicStvlLayer ray-clears vanished dynamic obstacle within 2 frames (zero ghosting)"
             );
+
+            // 快速确认后下一帧未命中仍保持输出，直到清除或过期（不因 confirm_min_frames 重新判定丢失）
+            ma_map::DynamicStvlLayer::Config fast_cfg;
+            fast_cfg.confirm_min_frames = 4;
+            fast_cfg.fast_confirm_with_neighbor = true;
+            fast_cfg.decay_in_fov_sec = 0.30f;
+            fast_cfg.decay_blind_sec = 0.30f;
+            ma_map::DynamicStvlLayer fast_layer(fast_cfg);
+            (void)fast_layer.update(nav_static_only, sp, q_base, sm, sctx, 0.0);
+            const auto ff1 = fast_layer.update(nav_with_dyn, sp, q_base, sm, sctx, 0.1);
+            const auto ff2 = fast_layer.update(nav_static_only, sp, q_base, sm, sctx, 0.2);
+            ok &= check(
+                !ff1.obstacle_cells.empty() && !ff2.obstacle_cells.empty() && fast_layer.activeVoxelCount() > 0,
+                "DynamicStvlLayer fast-confirmed obstacle persists across unmatched frame until clear/expire"
+            );
+
+            // 射线穿透计数被无穿透证据的帧打断，非连续两帧穿透不得清除体素
+            ma_map::DynamicStvlLayer::Config ray_cfg = fast_cfg;
+            ray_cfg.miss_clear_frames = 2;
+            ma_map::DynamicStvlLayer ray_layer(ray_cfg);
+            (void)ray_layer.update(nav_static_only, sp, q_base, sm, sctx, 0.0);
+            (void)ray_layer.update(nav_with_dyn, sp, q_base, sm, sctx, 0.1);
+            (void)ray_layer.update(nav_static_only, sp, q_base, sm, sctx, 0.2);
+            (void)ray_layer.update({}, sp, q_base, sm, sctx, 0.3);
+            const auto rf = ray_layer.update(nav_static_only, sp, q_base, sm, sctx, 0.4);
+            ok &= check(
+                !rf.obstacle_cells.empty() && ray_layer.activeVoxelCount() > 0,
+                "DynamicStvlLayer non-consecutive ray penetration keeps voxel alive"
+            );
+
+            // 倾角暂停帧不写入/清除/衰减，同时打断连续射线清除证据
+            ma_map::DynamicStvlLayer tilt_layer(ray_cfg);
+            (void)tilt_layer.update(nav_static_only, sp, q_base, sm, sctx, 0.0);
+            (void)tilt_layer.update(nav_with_dyn, sp, q_base, sm, sctx, 0.1);
+            (void)tilt_layer.update(nav_static_only, sp, q_base, sm, sctx, 0.2);
+            const Eigen::Quaterniond q_tilt(
+                Eigen::AngleAxisd(10.0 * 3.14159265358979323846 / 180.0, Eigen::Vector3d::UnitY())
+            );
+            const auto th1 = tilt_layer.update(nav_static_only, sp, q_tilt, sm, sctx, 0.3);
+            const bool th1_held = tilt_layer.tiltHeld();
+            const auto th2 = tilt_layer.update(nav_static_only, sp, q_tilt, sm, sctx, 0.31);
+            const auto th3 = tilt_layer.update(nav_static_only, sp, q_tilt, sm, sctx, 0.7);
+            const auto tr = tilt_layer.update(nav_static_only, sp, q_tilt, sm, sctx, 0.71);
+            ok &= check(
+                th1_held && !tilt_layer.tiltHeld() && th1.obstacle_cells.empty() && th2.obstacle_cells.empty()
+                    && th3.obstacle_cells.empty() && !tr.obstacle_cells.empty() && tilt_layer.activeVoxelCount() > 0,
+                "DynamicStvlLayer tilt pause interrupts ray-clear evidence and keeps voxel"
+            );
+        }
+
+        // 8f. 地图回归：稀疏动态层、MapIO 组合保存、MaMap 帧门控/时间源/有界导出
+        {
+            // 稀疏动态层：重复点/重复刷新/带数据 resize/reset/清空与模式切换
+            ma_map::DynamicObstacleLayer dyn;
+            const auto dg1 =
+                grid_map::GridGeometry::fromOriginAndSize(Eigen::Vector2d(0.0, 0.0), Eigen::Vector2i(10, 10), 0.1);
+            dyn.resize(dg1, Eigen::Vector2i::Zero(), false);
+            const auto dyn_frame = make_terrain_frame(0.1, {{0.25, 0.25, 0.0}, {0.25, 0.25, 0.0}, {0.55, 0.55, 0.0}});
+            auto dyn_count = [&dyn]() {
+                return static_cast<size_t>(
+                    std::count(dyn.occupancy().begin(), dyn.occupancy().end(), static_cast<uint8_t>(1))
+                );
+            };
+            const bool d_ch1 = dyn.updateChanged(dyn_frame);
+            const bool d_ch2 = dyn.updateChanged(dyn_frame);
+            const bool d_dup = d_ch1 && !d_ch2 && dyn_count() == 2;
+            const auto dg2 =
+                grid_map::GridGeometry::fromOriginAndSize(Eigen::Vector2d(-0.1, -0.1), Eigen::Vector2i(12, 12), 0.1);
+            dyn.resize(dg2, Eigen::Vector2i(1, 1), true);
+            const bool d_resize = dyn_count() == 2 && dyn.occupancy()[static_cast<size_t>(dg2.toAddress(3, 3))] == 1
+                && dyn.occupancy()[static_cast<size_t>(dg2.toAddress(6, 6))] == 1;
+            const bool d_clear1 = dyn.updateChanged(make_terrain_frame(0.1));
+            const bool d_clear2 = dyn.updateChanged(make_terrain_frame(0.1));
+            const bool d_clear = d_clear1 && !d_clear2 && dyn_count() == 0;
+            (void)dyn.updateChanged(make_terrain_frame(0.1, {{0.25, 0.25, 0.0}}));
+            dyn.reset();
+            ok &= check(
+                d_dup && d_resize && d_clear && dyn_count() == 0,
+                "DynamicObstacleLayer sparse duplicate/resize/reset/clear equivalence"
+            );
+
+            const auto dup_frame = make_terrain_frame(0.1, {{0.25, 0.25, 0.0}, {0.25, 0.25, 0.0}, {-0.25, -0.25, 0.0}});
+            ma_map::LayeredMap sp_lm(make_layered_config(1.0, 1.0, 1.0, 1.0, 0.1));
+            sp_lm.setMode(ma_map::MapMode::NAVIGATION);
+            sp_lm.updateFromPerception(dup_frame);
+            const auto sp_same = sp_lm.getSnapshot();
+            sp_lm.updateFromPerception(dup_frame);
+            const bool sp_dup_stable = sp_lm.getSnapshot() == sp_same && snapshot_is_occ(sp_same, 0.25, 0.25)
+                && snapshot_is_occ(sp_same, -0.25, -0.25);
+            sp_lm.setMode(ma_map::MapMode::MAPPING);
+            sp_lm.setMode(ma_map::MapMode::NAVIGATION);
+            const bool sp_mode_clear = !snapshot_is_occ(sp_lm.getSnapshot(), 0.25, 0.25)
+                && !snapshot_is_occ(sp_lm.getSnapshot(), -0.25, -0.25);
+            sp_lm.updateFromPerception(dup_frame);
+            sp_lm.updateFromPerception(make_terrain_frame(0.1));
+            const bool sp_clear = !snapshot_is_occ(sp_lm.getSnapshot(), 0.25, 0.25)
+                && !snapshot_is_occ(sp_lm.getSnapshot(), -0.25, -0.25);
+            ok &= check(
+                sp_dup_stable && sp_mode_clear && sp_clear,
+                "LayeredMap dynamic duplicate keeps snapshot and clear/mode-switch equivalent"
+            );
+
+            // 语义更新复用已匹配槽位时跳过 ESDF/占据复制，逐轮核对 ESDF、槽位复用、快照不可变与 FoldGuard 门禁
+            ma_map::LayeredMap sem_lm(make_layered_config(1.0, 1.0, 1.0, 1.0, 0.1));
+            const auto sem_geom = sem_lm.getSnapshot()->geometry();
+            grid_map::RowMatrixXi sem_occ = grid_map::RowMatrixXi::Zero(sem_geom.voxel_num.x(), sem_geom.voxel_num.y());
+            fill_occ_rect(sem_occ, 4, 8, 3, 7);
+            sem_lm.setGlobalOccupancy(sem_occ);
+            const std::vector<Eigen::Vector2d> sem_poly = {
+                {0.05, 0.05},
+                {0.45, 0.05},
+                {0.45, 0.45},
+                {0.05, 0.45},
+            };
+            const bool sem_set0 = sem_lm.setSemanticsPolygon(sem_poly, grid_map::GridMap::Semantics::TUNNEL);
+            const auto sem_front0 = sem_lm.getSnapshot();
+            const bool sem_base_ok = sem_set0 && sem_front0 && sem_front0->equalsOccupancy(sem_occ)
+                && sem_front0->is_tunnel(Eigen::Vector2d(0.25, 0.25));
+            const uint64_t sem_esdf_rev = sem_base_ok ? sem_front0->esdf_revision() : 0;
+            const uint64_t sem_rev0 = sem_base_ok ? sem_front0->revision() : 0;
+            std::vector<double> sem_esdf0;
+            std::vector<uint8_t> sem_sem0;
+            if (sem_base_ok) {
+                sem_esdf0.assign(sem_front0->esdfData().begin(), sem_front0->esdfData().end());
+                sem_sem0.assign(sem_front0->semanticsData().begin(), sem_front0->semanticsData().end());
+            }
+            control::FoldParams sem_fold_params;
+            sem_fold_params.unfold_confirm_time = 0.0;
+            control::FoldGuard sem_guard(sem_fold_params);
+            const Eigen::Vector2d sem_pos(0.25, 0.25);
+            const auto sem_fd0 = sem_base_ok ? sem_guard.update(sem_front0.get(), nullptr, 0.0, sem_pos, 20.0)
+                                             : control::FoldDecision {};
+            bool sem_ok = sem_base_ok && sem_fd0.fold_cmd && sem_fd0.gate_active && sem_fd0.max_speed <= 1e-9;
+            uint64_t prev_rev = sem_rev0;
+            const grid_map::GridMap* round_ptrs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+            for (int i = 0; i < 5 && sem_ok; ++i) {
+                const bool expect_tunnel = (i % 2 == 1);
+                const auto sem =
+                    expect_tunnel ? grid_map::GridMap::Semantics::TUNNEL : grid_map::GridMap::Semantics::NONE;
+                sem_lm.setSemanticsPolygon(sem_poly, sem);
+                const auto snap = sem_lm.getSnapshot();
+                round_ptrs[i] = snap ? snap.get() : nullptr;
+                sem_ok = snap && snap->equalsOccupancy(sem_occ) && snap->esdf_revision() == sem_esdf_rev
+                    && snap->revision() > prev_rev && snap->is_tunnel(sem_pos) == expect_tunnel;
+                if (sem_ok) {
+                    const auto esdf_now = snap->esdfData();
+                    sem_ok = esdf_now.size() == sem_esdf0.size()
+                        && std::equal(esdf_now.begin(), esdf_now.end(), sem_esdf0.begin());
+                }
+                if (sem_ok) {
+                    const auto fd =
+                        sem_guard.update(snap.get(), nullptr, 0.0, sem_pos, 20.1 + 0.1 * static_cast<double>(i));
+                    sem_ok = fd.fold_cmd == expect_tunnel && fd.gate_active == expect_tunnel && fd.cmd_changed
+                        && (expect_tunnel ? fd.max_speed <= 1e-9 : std::isinf(fd.max_speed));
+                    prev_rev = snap->revision();
+                }
+            }
+            // 槽位循环复用发生；旧快照占据/语义/ESDF 逐字节不变，同一 FoldGuard 消费旧快照仍按旧语义门禁
+            sem_ok = sem_ok && round_ptrs[2] == round_ptrs[0] && round_ptrs[3] == round_ptrs[1]
+                && round_ptrs[4] == round_ptrs[0] && sem_front0 && sem_front0->revision() == sem_rev0
+                && sem_front0->is_tunnel(sem_pos) && sem_front0->equalsOccupancy(sem_occ)
+                && sem_front0->esdf_revision() == sem_esdf_rev && sem_front0->esdfData().size() == sem_esdf0.size()
+                && std::equal(sem_front0->esdfData().begin(), sem_front0->esdfData().end(), sem_esdf0.begin())
+                && sem_front0->semanticsData().size() == sem_sem0.size()
+                && std::equal(sem_front0->semanticsData().begin(), sem_front0->semanticsData().end(), sem_sem0.begin());
+            if (sem_ok && sem_front0) {
+                const auto old_fd = sem_guard.update(sem_front0.get(), nullptr, 0.0, sem_pos, 21.0);
+                sem_ok = old_fd.fold_cmd && old_fd.gate_active && old_fd.max_speed <= 1e-9 && old_fd.cmd_changed;
+            }
+            ok &= check(
+                sem_ok,
+                "LayeredMap semantics toggle reuses slots with per-round ESDF/FoldGuard checks and immutable old snapshot"
+            );
+
+            // MapIO：无先验重存清除同名旧先验；组合保存失败保留旧 pgm/yaml/prior 并清理临时文件
+            auto read_bytes = [](const std::filesystem::path& p) -> std::string {
+                std::ifstream f(p, std::ios::binary);
+                return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            };
+            auto write_marker = [](const std::filesystem::path& p, const std::string& marker) {
+                std::ofstream f(p, std::ios::binary | std::ios::trunc);
+                f << marker;
+            };
+            const auto keep_other = tmp_dir / "keep_other.terrain.bin";
+            write_marker(keep_other, "KEEP");
+            const auto with_prior = ma_map::MapIO::save(
+                (tmp_dir / "noprior_rt").string(),
+                p_geom,
+                p_cells,
+                make_save_opts(true, 1, true, true),
+                &prior
+            );
+            const std::string old_prior_path = with_prior ? with_prior->terrain_prior_path : std::string();
+            const bool with_prior_ok = with_prior.has_value() && with_prior->saved_terrain_prior
+                && !old_prior_path.empty() && std::filesystem::exists(old_prior_path);
+            const auto no_prior_save = ma_map::MapIO::save(
+                (tmp_dir / "noprior_rt").string(),
+                p_geom,
+                p_cells,
+                make_save_opts(true, 1, true, false),
+                &prior
+            );
+            const auto no_prior_load = no_prior_save ? ma_map::MapIO::load(no_prior_save->pgm_path)
+                                                     : tl::make_unexpected(std::string("save failed"));
+            ok &= check(
+                with_prior_ok && no_prior_save.has_value() && !no_prior_save->saved_terrain_prior
+                    && !std::filesystem::exists(old_prior_path) && no_prior_load.has_value()
+                    && !no_prior_load->terrain_prior.has_value() && read_bytes(keep_other) == "KEEP",
+                "MapIO no-prior resave removes stale companion prior without touching unrelated files"
+            );
+
+            auto stage_dirs_left = [&]() {
+                for (const auto& entry: std::filesystem::directory_iterator(tmp_dir)) {
+                    if (entry.path().filename().string().rfind(".ma_map_save_", 0) == 0) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            // 首次有/无先验保存（新文件 not_found 不得误报错误）
+            const auto first_prior = ma_map::MapIO::save(
+                (tmp_dir / "first_prior").string(),
+                p_geom,
+                p_cells,
+                make_save_opts(true, 1, true, true),
+                &prior
+            );
+            const auto first_prior_load = first_prior ? ma_map::MapIO::load(first_prior->pgm_path)
+                                                      : tl::make_unexpected(std::string("save failed"));
+            const auto first_noprior = ma_map::MapIO::save(
+                (tmp_dir / "first_noprior").string(),
+                p_geom,
+                p_cells,
+                make_save_opts(true, 1, true, false),
+                nullptr
+            );
+            const auto first_noprior_load = first_noprior ? ma_map::MapIO::load(first_noprior->pgm_path)
+                                                          : tl::make_unexpected(std::string("save failed"));
+            ok &= check(
+                first_prior.has_value() && first_prior->saved_terrain_prior && first_prior_load.has_value()
+                    && first_prior_load->terrain_prior.has_value() && first_noprior.has_value()
+                    && !first_noprior->saved_terrain_prior && first_noprior_load.has_value()
+                    && !first_noprior_load->terrain_prior.has_value()
+                    && !std::filesystem::exists(ma_map::StaticTerrainPrior::companionPath(first_noprior->pgm_path)),
+                "MapIO first save with/without prior succeeds on new-file not_found"
+            );
+
+            const std::string long_stem(240, 'x');
+            const auto long_pgm = tmp_dir / (long_stem + ".pgm");
+            const auto long_saved =
+                ma_map::MapIO::save(long_pgm.string(), p_geom, p_cells, make_save_opts(true, 1, true, true), &prior);
+            const auto long_loaded = long_saved ? ma_map::MapIO::load(long_saved->pgm_path)
+                                                : tl::make_unexpected(std::string("save failed"));
+            ok &= check(
+                long_saved.has_value() && long_saved->saved_terrain_prior && long_loaded.has_value()
+                    && long_loaded->terrain_prior.has_value() && read_bytes(long_pgm).rfind("P5\n", 0) == 0
+                    && !stage_dirs_left(),
+                "MapIO long target filenames save via short-named temp subdir without leftovers"
+            );
+
+            // 提交阶段失败隔离注入：旧 pgm/yaml/prior 逐字节恢复且无临时目录残留
+            const auto trx_saved = ma_map::MapIO::save(
+                (tmp_dir / "trx_fail.pgm").string(),
+                p_geom,
+                p_cells,
+                make_save_opts(true, 1, true, true),
+                &prior
+            );
+            const bool trx_old_ok = trx_saved.has_value() && trx_saved->saved_terrain_prior;
+            const std::string trx_old_pgm = trx_old_ok ? read_bytes(trx_saved->pgm_path) : std::string();
+            const std::string trx_old_yaml = trx_old_ok ? read_bytes(trx_saved->yaml_path) : std::string();
+            const std::string trx_old_prior = trx_old_ok ? read_bytes(trx_saved->terrain_prior_path) : std::string();
+            auto commit_fail_hook = [](std::string_view stage, std::string_view target) {
+                return stage == "commit" && target.size() >= 5 && target.substr(target.size() - 5) == ".yaml";
+            };
+            struct FaultHookScope {
+                ma_map::detail::MapIOSaveFaultHook prev;
+                explicit FaultHookScope(ma_map::detail::MapIOSaveFaultHook hook):
+                    prev(ma_map::detail::setMapIOSaveFaultHookForTest(hook)) {}
+                ~FaultHookScope() {
+                    (void)ma_map::detail::setMapIOSaveFaultHookForTest(prev);
+                }
+            };
+            const std::vector<ma_map::CellState> changed_cells(p_geom.cellCount(), ma_map::CellState::OCCUPIED);
+            const auto commit_failed = [&]() {
+                FaultHookScope hook_scope(commit_fail_hook);
+                return ma_map::MapIO::save(
+                    (tmp_dir / "trx_fail.pgm").string(),
+                    p_geom,
+                    changed_cells,
+                    make_save_opts(true, 1, true, true),
+                    &prior
+                );
+            }();
+            ok &= check(
+                trx_old_ok && !commit_failed.has_value()
+                    && commit_failed.error().find("Injected commit failure") != std::string::npos
+                    && read_bytes(trx_saved->pgm_path) == trx_old_pgm
+                    && read_bytes(trx_saved->yaml_path) == trx_old_yaml
+                    && read_bytes(trx_saved->terrain_prior_path) == trx_old_prior && !stage_dirs_left(),
+                "MapIO commit-phase failure injection restores old pgm/yaml/prior byte-for-byte"
+            );
+
+            // 目标为符号链接（含悬空链接）时拒绝覆盖，失败后链接与原目标保持不变
+            const auto sym_target = tmp_dir / "sym_old.pgm";
+            write_marker(sym_target, "SYM_OLD");
+            const auto sym_link = tmp_dir / "sym_map.pgm";
+            std::error_code sym_ec;
+            std::filesystem::create_symlink(sym_target.filename(), sym_link, sym_ec);
+            const auto sym_saved =
+                ma_map::MapIO::save(sym_link.string(), p_geom, p_cells, make_save_opts(true, 1, true, false), nullptr);
+            const auto dangling_link = tmp_dir / "dangling_map.pgm";
+            std::error_code dangling_ec;
+            std::filesystem::create_symlink("missing_target.pgm", dangling_link, dangling_ec);
+            const auto dangling_saved = ma_map::MapIO::save(
+                dangling_link.string(),
+                p_geom,
+                p_cells,
+                make_save_opts(true, 1, true, false),
+                nullptr
+            );
+            ok &= check(
+                !sym_saved.has_value() && !dangling_saved.has_value() && !sym_ec
+                    && std::filesystem::is_symlink(sym_link)
+                    && std::filesystem::read_symlink(sym_link) == sym_target.filename()
+                    && read_bytes(sym_target) == "SYM_OLD" && !dangling_ec && std::filesystem::is_symlink(dangling_link)
+                    && std::filesystem::read_symlink(dangling_link) == std::filesystem::path("missing_target.pgm")
+                    && !stage_dirs_left(),
+                "MapIO rejects symlink targets and preserves old symlink on failure"
+            );
+
+            // 建图有效帧复用 mapper hit/clear 判据：10m 回波（超出 clear/trust）不写脚印/版本；离线脚印直接调用保持兼容
+            ma_map::OnlineTerrainMapper map_gate(make_mapper_cfg(4.0, 8.0, 2));
+            const ma_map::SensorModel map_gate_sm = make_mid360_sensor();
+            const Eigen::Quaterniond q_map_gate = Eigen::Quaterniond::Identity();
+            const auto map_gate_sp = map_gate_sm.computePose(Eigen::Vector3d::Zero(), q_map_gate);
+            std::vector<Eigen::Vector3d> far10_pts = {{10.0, 0.0, 0.3}};
+            bool map_obs = true;
+            const auto far10_frame =
+                map_gate
+                    .integrateFrame(far10_pts, map_gate_sp, q_map_gate, map_gate_sm, true, nullptr, nullptr, &map_obs);
+            ok &= check(
+                !far10_frame.has_value() && !map_obs && map_gate.revision() == 0
+                    && map_gate.stats().footprint_cells == 0,
+                "OnlineTerrainMapper rejects 10m-only echo as invalid frame without footprint/revision"
+            );
+            ma_map::OnlineTerrainMapper footprint_mapper(make_mapper_cfg(4.0, 8.0, 2));
+            std::vector<Eigen::Vector3d> empty_pts;
+            (void)footprint_mapper.integrateFrame(empty_pts, map_gate_sp, q_map_gate, map_gate_sm, false);
+            ok &= check(
+                footprint_mapper.stats().footprint_cells > 0,
+                "OnlineTerrainMapper direct footprint-only offline interface remains compatible"
+            );
+
+            // MaMap：无效 odom/不同步/空或全无效点拒绝；有效帧不依赖占据变化；时间源切换跟随注入时钟；超限拒绝并保留旧文件
+            utils::ManualClock mm_clk;
+            mm_clk.setSec(5.0);
+            std::unique_ptr<ma_map::MaMap> mm_ptr;
+            {
+                ScopedSilenceStdout silence;
+                mm_ptr = std::make_unique<ma_map::MaMap>(kMapConfigPath);
+            }
+            ma_map::MaMap& mm = *mm_ptr;
+            mm.set_clock(mm_clk.asClock());
+            mm.set_mode(ma_map::MapMode::NAVIGATION);
+            mm.set_viz_capture(ma_map::MaMap::VizCaptureFlags {false, true});
+            const Eigen::Quaterniond q_gate = Eigen::Quaterniond::Identity();
+            const rog_map::Pose gate_pose {Eigen::Vector3d::Zero(), q_gate};
+            auto make_gate_pc = [](bool obstacle) {
+                rog_map::PointCloud pc;
+                if (obstacle) {
+                    append_pcl_box(pc, 2.0, 2.15, -0.05, 0.05, 0.25, 0.45);
+                } else {
+                    pcl::PointXYZI pt;
+                    pt.x = 2.0f;
+                    pt.y = 0.0f;
+                    pt.z = -0.10f;
+                    pt.intensity = 10.0f;
+                    pc.push_back(pt);
+                }
+                return pc;
+            };
+            const double gate_nan = std::numeric_limits<double>::quiet_NaN();
+            const auto snap_init = mm.get_grid_map();
+            std::vector<Eigen::Vector3f> dyn_vec;
+            const bool no_odom_rejected =
+                !mm.process_cloud(make_gate_pc(true), 1000.0) && mm.get_grid_map() == snap_init;
+            mm.update_odom(rog_map::Pose {Eigen::Vector3d::Zero(), Eigen::Quaterniond(0.0, 0.0, 0.0, 0.0)}, 1000.0);
+            const bool zero_quat_rejected = !mm.process_cloud(make_gate_pc(true), 1000.0)
+                && mm.get_grid_map() == snap_init && !mm.get_robot_position().has_value();
+            mm.update_odom(rog_map::Pose {Eigen::Vector3d(gate_nan, 0.0, 0.0), q_gate}, 1000.0);
+            const bool nan_pos_rejected =
+                !mm.process_cloud(make_gate_pc(true), 1000.0) && mm.get_grid_map() == snap_init;
+            mm.update_odom(gate_pose, 1000.0);
+            const bool sync_rejected = !mm.process_cloud(make_gate_pc(true), 1000.5) && mm.get_grid_map() == snap_init;
+            const bool valid_accepted = mm.process_cloud(make_gate_pc(true), 1000.0);
+            (void)mm.copy_dynamic_3d_cloud(dyn_vec);
+            const bool obstacle_written = valid_accepted && !dyn_vec.empty();
+            const bool duplicate_same_occ = mm.process_cloud(make_gate_pc(true), 1000.0)
+                && mm.copy_dynamic_3d_cloud(dyn_vec) > 0 && !dyn_vec.empty();
+            const bool empty_rejected = !mm.process_cloud(rog_map::PointCloud {}, 1000.0);
+            rog_map::PointCloud nan_pc;
+            pcl::PointXYZI nan_pt;
+            nan_pt.x = static_cast<float>(gate_nan);
+            nan_pt.y = 0.0f;
+            nan_pt.z = 0.0f;
+            nan_pt.intensity = 10.0f;
+            nan_pc.push_back(nan_pt);
+            const bool invalid_pts_rejected = !mm.process_cloud(std::move(nan_pc), 1000.0);
+            ok &= check(
+                no_odom_rejected && zero_quat_rejected && nan_pos_rejected && sync_rejected && obstacle_written
+                    && duplicate_same_occ && empty_rejected && invalid_pts_rejected,
+                "MaMap process_cloud gates invalid odom/sync/empty/all-invalid and accepts valid frame without occupancy change"
+            );
+
+            mm_clk.setSec(5.0);
+            mm.update_odom(gate_pose, gate_nan);
+            const bool switched_valid = mm.process_cloud(make_gate_pc(false), gate_nan);
+            (void)mm.copy_dynamic_3d_cloud(dyn_vec);
+            const bool still_present = switched_valid && !dyn_vec.empty();
+            mm_clk.advanceSec(0.6);
+            mm.update_odom(gate_pose, gate_nan);
+            const bool decayed_valid = mm.process_cloud(make_gate_pc(false), gate_nan);
+            (void)mm.copy_dynamic_3d_cloud(dyn_vec);
+            ok &= check(
+                still_present && decayed_valid && dyn_vec.empty(),
+                "MaMap no-event frame switch uses injected clock for STVL decay"
+            );
+
+            mm.set_mode(ma_map::MapMode::MAPPING);
+            const auto map_snap0 = mm.get_grid_map();
+            const uint64_t map_rev0 = mm.static_3d_revision();
+            mm.update_odom(gate_pose, 1999.0);
+            rog_map::PointCloud echo10;
+            append_pcl_box(echo10, 10.0, 10.0, 0.0, 0.0, 0.3, 0.3);
+            const bool echo_rejected = !mm.process_cloud(std::move(echo10), 1999.0)
+                && mm.static_3d_revision() == map_rev0 && mm.get_grid_map() == map_snap0;
+            ok &= check(
+                echo_rejected,
+                "MaMap mapping 10m-only echo is rejected without refreshing frame or writing footprint"
+            );
+            mm.update_odom(gate_pose, 2000.0);
+            const bool map_a = mm.process_cloud(make_gate_pc(true), 2000.0);
+            const rog_map::Pose far_pose {Eigen::Vector3d(100.0, 0.0, 0.0), q_gate};
+            rog_map::PointCloud far_pc;
+            append_pcl_box(far_pc, 101.0, 101.15, -0.05, 0.05, 0.25, 0.45);
+            mm.update_odom(far_pose, 2000.1);
+            const bool map_b = mm.process_cloud(std::move(far_pc), 2000.1);
+            const auto old_pgm = tmp_dir / "over_old.pgm";
+            const auto old_yaml = tmp_dir / "over_old.yaml";
+            const auto old_prior = tmp_dir / "over_old.terrain.bin";
+            write_marker(old_pgm, "OLD_PGM");
+            write_marker(old_yaml, "OLD_YAML");
+            write_marker(old_prior, "OLD_PRIOR");
+            const auto over_saved = mm.save_explored_map(old_pgm.string(), make_save_opts(true, 1, true, true));
+            ok &= check(
+                map_a && map_b && !over_saved.has_value() && read_bytes(old_pgm) == "OLD_PGM"
+                    && read_bytes(old_yaml) == "OLD_YAML" && read_bytes(old_prior) == "OLD_PRIOR",
+                "MaMap bounded map export rejects over-limit extent and preserves old files"
+            );
+
+            const auto inv_snap = mm.get_grid_map();
+            mm.update_odom(gate_pose, 4000.0);
+            mm.update_cloud(make_gate_pc(true), 4000.0);
+            mm.invalidate_odom();
+            mm.update_map();
+            ok &= check(
+                !mm.process_cloud(make_gate_pc(true), 4000.0) && !mm.get_robot_position().has_value()
+                    && mm.get_grid_map() == inv_snap,
+                "MaMap invalidate_odom clears old odom and pending cloud frame"
+            );
+
+            // 实际链路：障碍→穿透→空/全无效帧→穿透；倾角暂停同样打断连续射线证据且不刷新有效帧
+            std::unique_ptr<ma_map::MaMap> chain_ptr;
+            {
+                ScopedSilenceStdout silence;
+                chain_ptr = std::make_unique<ma_map::MaMap>(kMapConfigPath);
+            }
+            ma_map::MaMap& chain = *chain_ptr;
+            chain.set_mode(ma_map::MapMode::NAVIGATION);
+            chain.set_viz_capture(ma_map::MaMap::VizCaptureFlags {false, true});
+            auto make_bg_pc = []() {
+                rog_map::PointCloud pc;
+                append_pcl_box(pc, 6.0, 6.0, -0.5, 0.5, -0.5, 1.5, 0.1);
+                return pc;
+            };
+            auto make_obs_bg_pc = [&]() {
+                rog_map::PointCloud pc = make_bg_pc();
+                append_pcl_box(pc, 2.0, 2.15, -0.05, 0.05, 0.25, 0.45);
+                return pc;
+            };
+            auto feed_chain = [&](const rog_map::Pose& pose, rog_map::PointCloud&& pc, double t) {
+                chain.update_odom(pose, t);
+                return chain.process_cloud(std::move(pc), t);
+            };
+            const rog_map::Pose chain_pose {Eigen::Vector3d::Zero(), q_gate};
+            const bool c1 = feed_chain(chain_pose, make_obs_bg_pc(), 3000.0);
+            (void)chain.copy_dynamic_3d_cloud(dyn_vec);
+            const bool c1_dyn = c1 && !dyn_vec.empty();
+            const bool c2 = feed_chain(chain_pose, make_bg_pc(), 3000.01);
+            const bool c3 = feed_chain(chain_pose, rog_map::PointCloud {}, 3000.02);
+            const bool c4 = feed_chain(chain_pose, make_bg_pc(), 3000.03);
+            (void)chain.copy_dynamic_3d_cloud(dyn_vec);
+            const bool c4_kept = c4 && !dyn_vec.empty();
+            rog_map::PointCloud bad_pc;
+            pcl::PointXYZI bad_pt;
+            bad_pt.x = static_cast<float>(gate_nan);
+            bad_pt.y = 0.0f;
+            bad_pt.z = 0.0f;
+            bad_pt.intensity = 10.0f;
+            bad_pc.push_back(bad_pt);
+            const bool c5 = feed_chain(chain_pose, std::move(bad_pc), 3000.04);
+            const bool c6 = feed_chain(chain_pose, make_bg_pc(), 3000.05);
+            (void)chain.copy_dynamic_3d_cloud(dyn_vec);
+            const bool c6_kept = c6 && !dyn_vec.empty();
+            const bool c7 = feed_chain(chain_pose, make_bg_pc(), 3000.06);
+            (void)chain.copy_dynamic_3d_cloud(dyn_vec);
+            ok &= check(
+                c1_dyn && c2 && !c3 && c4 && c4_kept && !c5 && c6_kept && c7 && dyn_vec.empty(),
+                "MaMap process_cloud empty/all-invalid frames interrupt consecutive ray-clear evidence"
+            );
+
+            chain.set_mode(ma_map::MapMode::MAPPING);
+            chain.set_mode(ma_map::MapMode::NAVIGATION);
+            const bool t1 = feed_chain(chain_pose, make_obs_bg_pc(), 3001.0);
+            const bool t2 = feed_chain(chain_pose, make_bg_pc(), 3001.01);
+            const Eigen::Quaterniond q_tilt(
+                Eigen::AngleAxisd(10.0 * 3.14159265358979323846 / 180.0, Eigen::Vector3d::UnitY())
+            );
+            const rog_map::Pose tilt_pose {Eigen::Vector3d::Zero(), q_tilt};
+            const bool t3 = feed_chain(tilt_pose, make_bg_pc(), 3001.02);
+            const bool t4 = feed_chain(tilt_pose, make_bg_pc(), 3001.03);
+            const bool t5 = feed_chain(tilt_pose, make_bg_pc(), 3002.03);
+            const bool t6 = feed_chain(chain_pose, make_bg_pc(), 3002.04);
+            const bool t7 = feed_chain(chain_pose, make_bg_pc(), 3002.05);
+            const bool t8 = feed_chain(chain_pose, make_bg_pc(), 3002.06);
+            const bool t9 = feed_chain(chain_pose, make_bg_pc(), 3002.07);
+            (void)chain.copy_dynamic_3d_cloud(dyn_vec);
+            ok &= check(
+                t1 && t2 && !t3 && !t4 && !t5 && !t6 && !t7 && !t8 && t9 && !dyn_vec.empty(),
+                "MaMap process_cloud tilt hold interrupts evidence and returns false while paused"
+            );
+
+            // MaMap 默认关闭超时：同步空/全无效帧超过衰减期后仍推进 STVL 衰减并清除障碍，但不返回有效帧
+            chain.set_mode(ma_map::MapMode::MAPPING);
+            chain.set_mode(ma_map::MapMode::NAVIGATION);
+            const bool d1 = feed_chain(chain_pose, make_obs_bg_pc(), 4000.0);
+            (void)chain.copy_dynamic_3d_cloud(dyn_vec);
+            const bool d1_dyn = d1 && !dyn_vec.empty();
+            const bool d_empty = feed_chain(chain_pose, rog_map::PointCloud {}, 4001.0);
+            (void)chain.copy_dynamic_3d_cloud(dyn_vec);
+            const bool d_empty_decayed = !d_empty && dyn_vec.empty();
+            const bool d2 = feed_chain(chain_pose, make_obs_bg_pc(), 4002.0);
+            rog_map::PointCloud bad_decay_pc;
+            bad_decay_pc.push_back(bad_pt);
+            const bool d_invalid = feed_chain(chain_pose, std::move(bad_decay_pc), 4003.0);
+            (void)chain.copy_dynamic_3d_cloud(dyn_vec);
+            ok &= check(
+                d1_dyn && d_empty_decayed && d2 && !d_invalid && dyn_vec.empty(),
+                "MaMap empty/all-invalid navigation frames advance STVL decay beyond expiration"
+            );
         }
     }
 
@@ -2552,6 +3347,22 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                         && r_wp1->remaining_goals == wp_goals.size() - r_wp1->active_goal_index,
                     "FsmReplan advances passed via point without triggering replan"
                 );
+                if (r_wp1.has_value()) {
+                    // 失败重试/超时恢复请求强制新规划，且不得丢失多点已推进进度
+                    wp_fsm.request_replan();
+                    const auto r_wp_replanned = wp_fsm.plan(wp_goals, make_robot_state(p_past), wp_gm);
+                    ok &= check(
+                        r_wp_replanned.has_value() && r_wp_replanned->is_new_trajectory
+                            && r_wp_replanned->ma_spline_traj.success
+                            && r_wp_replanned->active_goal_index >= r_wp1->active_goal_index
+                            && r_wp_replanned->remaining_goals <= wp_goals.size() - r_wp1->active_goal_index,
+                        "FsmReplan forced replan on same multi-waypoint task preserves progress"
+                    );
+                    ok &= check_plan_monitor(
+                        wp_fsm.plan(wp_goals, make_robot_state(p_past), wp_gm),
+                        "FsmReplan multi-waypoint forced replan then monitoring"
+                    );
+                }
 
                 // 仅通过中间点后抵达最终点才返回 remaining_goals == 0
                 const auto r_wp_mid2 = wp_fsm.plan(wp_goals, wp_goals[1], wp_gm);
@@ -2560,6 +3371,15 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                     r_wp_mid2.has_value() && r_wp_done.has_value() && r_wp_done->remaining_goals == 0
                         && r_wp_done->path_state == replan::FsmReplan::PathState::SUCCESSED,
                     "FsmReplan finishes multi-waypoint mission at final goal"
+                );
+
+                // 新任务代次必须重置多点进度：重试不得跳过首个航点
+                wp_fsm.reset_task();
+                const auto r_wp_new_gen = wp_fsm.plan(wp_goals, wp_start, wp_gm);
+                ok &= check(
+                    r_wp_new_gen.has_value() && r_wp_new_gen->is_new_trajectory && r_wp_new_gen->ma_spline_traj.success
+                        && r_wp_new_gen->active_goal_index == 0 && r_wp_new_gen->remaining_goals == wp_goals.size(),
+                    "FsmReplan reset_task resets multi-waypoint progress for new generation retry"
                 );
             }
         }

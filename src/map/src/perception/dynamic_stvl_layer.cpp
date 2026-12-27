@@ -62,6 +62,12 @@ auto DynamicStvlLayer::setConfig(const Config& cfg) -> void {
     emitted_xy_scratch_.reserve(std::min<size_t>(cfg_.max_active_voxels, 4096));
 }
 
+auto DynamicStvlLayer::interruptEvidence() -> void {
+    for (auto& kv: active_voxels_) {
+        kv.second.miss_in_fov = 0;
+    }
+}
+
 auto DynamicStvlLayer::reset() -> void {
     active_voxels_.clear();
     std::fill(range_img_.begin(), range_img_.end(), 0.0f);
@@ -79,6 +85,7 @@ auto DynamicStvlLayer::reset() -> void {
     has_prev_pose_ = false;
     prev_q_base_w_ = Eigen::Quaterniond::Identity();
     tilt_hold_left_ = 0;
+    tilt_held_ = false;
     has_last_time_ = false;
     last_time_was_explicit_ = false;
     last_explicit_sec_ = 0.0;
@@ -297,25 +304,33 @@ auto DynamicStvlLayer::update(
     }
 
     if (!pose.p_base_w.allFinite() || !pose.p_lidar_w.allFinite()) {
+        tilt_held_ = false;
+        interruptEvidence();
         return frame;
     }
 
     sensor.checkExtrinsicsOnce(pts_world, pose);
     const float effective_dt = computeEffectiveDt(now_sec);
 
-    // 1. 姿态跳变门控
-    if (has_prev_pose_) {
+    // 1. 姿态跳变门控（无效四元数按单位姿态处理，且不触发跳变）
+    const bool q_finite = q_base_w.coeffs().allFinite();
+    if (has_prev_pose_ && q_finite) {
         const double tilt_deg = SensorModel::tiltAngleDeg(prev_q_base_w_, q_base_w);
         if (tilt_deg > cfg_.tilt_jump_deg) {
             tilt_hold_left_ = std::max(tilt_hold_left_, cfg_.tilt_hold_frames);
         }
     }
-    prev_q_base_w_ = (q_base_w.squaredNorm() > 1e-12) ? q_base_w.normalized() : Eigen::Quaterniond::Identity();
+    prev_q_base_w_ =
+        (q_finite && q_base_w.squaredNorm() > 1e-12) ? q_base_w.normalized() : Eigen::Quaterniond::Identity();
     has_prev_pose_ = true;
 
     const bool tilt_held = (tilt_hold_left_ > 0);
+    tilt_held_ = tilt_held;
     if (tilt_held) {
         --tilt_hold_left_;
+        // 倾角暂停帧不写入、不清除、不衰减活跃体素，但打断连续射线清除证据。
+        interruptEvidence();
+        return frame;
     }
 
     ++frame_seq_;
@@ -325,7 +340,7 @@ auto DynamicStvlLayer::update(
     const uint32_t cur_frame = frame_seq_;
 
     // 2. 非倾角跳变帧：更新 Z 漂移、填充极坐标深度图，并按静态先验差分写入活跃动态体素
-    if (!tilt_held) {
+    {
         updateDriftEstimate(pts_world, pose, sensor, static_ctx);
 
         std::fill(range_img_.begin(), range_img_.end(), 0.0f);
@@ -491,15 +506,16 @@ auto DynamicStvlLayer::update(
         const bool in_fov = sensor.inFov(pl, cfg_.nav_max_range);
         // 射线清除不再受名义 inFov() 硬门控：只要极坐标深度图在体素方向存在严格更远的真实回波，
         // 该激光束就物理穿过了体素（即使落在视场边界容差附近）。in_fov 仍只用于选择衰减时间常数。
-        if (!tilt_held && pl.allFinite()) {
+        bool penetrated = false;
+        if (pl.allFinite()) {
             int az_idx = 0;
             int el_idx = 0;
             lidarDirToBins(pl, az_idx, el_idx);
             const float voxel_r = static_cast<float>(pl.norm());
-            if (isRayClearedInRangeImage(az_idx, el_idx, voxel_r)) {
-                ++dv.miss_in_fov;
-            }
+            penetrated = isRayClearedInRangeImage(az_idx, el_idx, voxel_r);
         }
+        dv.miss_in_fov =
+            penetrated ? static_cast<uint16_t>(std::min<int>(static_cast<int>(dv.miss_in_fov) + 1, 65535)) : 0;
 
         const bool ray_erased = (static_cast<int>(dv.miss_in_fov) >= cfg_.miss_clear_frames);
         const bool time_expired = in_fov ? (dv.age_sec > cfg_.decay_in_fov_sec) : (dv.age_sec > cfg_.decay_blind_sec);
@@ -519,11 +535,12 @@ auto DynamicStvlLayer::update(
     }
     confirmed_voxels_scratch_.clear();
 
-    for (const auto& kv: active_voxels_) {
+    for (auto& kv: active_voxels_) {
         const VoxelKey& key = kv.first;
-        const DynamicVoxel& dv = kv.second;
-        bool confirmed = (static_cast<int>(dv.hit_frames) >= cfg_.confirm_min_frames);
-        if (!confirmed && cfg_.fast_confirm_with_neighbor && dv.last_hit_frame == cur_frame && dv.pts_in_frame >= 1) {
+        DynamicVoxel& dv = kv.second;
+        dv.confirmed = dv.confirmed || static_cast<int>(dv.hit_frames) >= cfg_.confirm_min_frames;
+        if (!dv.confirmed && cfg_.fast_confirm_with_neighbor && dv.last_hit_frame == cur_frame && dv.pts_in_frame >= 1)
+        {
             int neighbor_hits = 0;
             for (int dx = -1; dx <= 1 && neighbor_hits < 2; ++dx) {
                 for (int dy = -1; dy <= 1 && neighbor_hits < 2; ++dy) {
@@ -538,10 +555,10 @@ auto DynamicStvlLayer::update(
                     }
                 }
             }
-            confirmed = (neighbor_hits >= 2);
+            dv.confirmed = (neighbor_hits >= 2);
         }
 
-        if (!confirmed) {
+        if (!dv.confirmed) {
             continue;
         }
 

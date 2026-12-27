@@ -68,7 +68,9 @@ public:
     // - 对距离 <= clear_range 的有效回波执行 3D DDA 扫空（优先遍历已分配 chunk；当下方 chunk 正上方已有静态命中块
     //   且位于 trust_range 与 min_ground_height 之上时，按需分配以记录无地面悬空结构的下沿净空）；
     // - 当 build_local_preview=true 时，同步提取车周 preview_radius 内的 LocalTerrainFrame 用于实时 2D 预览；
-    // - 当 filtered_cloud != nullptr 时，输出本帧通过前端过滤（finite/Z/自滤/min_range/trust_range）后写入体素的 3D 点云。
+    // - 当 filtered_cloud != nullptr 时，输出本帧通过前端过滤（finite/Z/自滤/min_range/trust_range）后写入体素的 3D 点云；
+    // - 当 observed != nullptr 时按本帧真实 hit(<=trust_range)/clear(<=clear_range) 判据输出是否有效观测；
+    //   无有效观测时不写脚印、不递增 revision 并返回 nullopt；observed==nullptr 保持离线脚印建图兼容行为。
     auto integrateFrame(
         std::span<const Eigen::Vector3d> pts_world,
         const SensorPose& pose,
@@ -76,7 +78,8 @@ public:
         const SensorModel& sensor,
         bool build_local_preview = true,
         std::vector<Eigen::Vector3f>* preview_cloud = nullptr,
-        std::vector<Eigen::Vector3f>* filtered_cloud = nullptr
+        std::vector<Eigen::Vector3f>* filtered_cloud = nullptr,
+        bool* observed = nullptr
     ) -> std::optional<LocalTerrainFrame>;
 
     // 在世界系 AABB [box_min, box_max] 内提取满足静态判据（hits >= static_min_hits 且未被射线扫空）的 3D 体素点云。
@@ -96,6 +99,11 @@ public:
     // 全量扫描所有已累积 3D 稀疏块与脚印地面，统一通过 StaticTerrainBuilder 构建全局三态 2D 图 + 2.5D 地形先验。
     // 无任何有效静态数据时返回 std::nullopt。
     auto buildGlobalStaticMap() const -> std::optional<StaticTerrainBuilder::BuildResult>;
+
+    // 与 buildGlobalStaticMap 相同，但在全局稠密分配前按 max_size_x/max_size_y（米）限制导出范围；
+    // 无静态数据时返回 nullopt；超限、尺寸溢出或非法上限时返回错误字符串（不进行稠密分配）。
+    auto buildBoundedStaticMap(double max_size_x, double max_size_y) const
+        -> tl::expected<std::optional<StaticTerrainBuilder::BuildResult>, std::string>;
 
     auto hasData() const -> bool;
     auto stats() const -> Stats;
@@ -214,6 +222,9 @@ private:
         const Tile& tile
     ) const -> bool;
     auto columnHasStaticOccupiedLocked(int32_t vx, int32_t vy) const -> bool;
+
+    auto buildStaticMapImpl(bool enforce_bounds, double max_size_x, double max_size_y) const
+        -> tl::expected<std::optional<StaticTerrainBuilder::BuildResult>, std::string>;
 
     auto castClearRayLocked(
         const Eigen::Vector3d& origin,

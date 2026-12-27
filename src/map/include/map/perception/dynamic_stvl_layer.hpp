@@ -54,6 +54,10 @@ public:
     auto setConfig(const Config& cfg) -> void;
     auto setClock(utils::Clock clock) -> void {
         clock_ = clock;
+        // 时钟源替换后旧本地时间基线不再可比，下一帧按标称 dt 重新建立基线。
+        has_last_time_ = false;
+        last_time_was_explicit_ = false;
+        last_wall_sec_ = 0.0;
     }
     auto config() const -> const Config& {
         return cfg_;
@@ -63,7 +67,7 @@ public:
 
     // 处理一帧导航模式世界系点云：
     // - now_sec >= 0 时使用调用方提供的仿真/回放时间 (s)；now_sec < 0 时自动读取注入的 clock_。
-    // - 输出仅包含本帧已确认动态障碍的 LocalTerrainFrame（供 DynamicObstacleLayer 整帧覆盖）。
+    // - 快速确认和跨帧确认均保持到清除或过期；无穿透证据会打断连续清除计数。
     // - debug_cloud != nullptr 时输出已确认的 3D 动态障碍体素中心；
     // - filtered_cloud != nullptr 时输出本帧通过前端过滤（finite/自滤/min_range/max_range）的 3D 点云。
     auto update(
@@ -84,6 +88,14 @@ public:
     auto activeVoxelCount() const -> size_t {
         return active_voxels_.size();
     }
+
+    // 上一帧是否因倾角跳变门控被暂停处理（暂停写入/清除/衰减）。
+    auto tiltHeld() const -> bool {
+        return tilt_held_;
+    }
+
+    // 无有效观测/被跳过的帧打断连续射线清除证据，不修改活跃体素或衰减计时。
+    auto interruptEvidence() -> void;
 
 private:
     static constexpr int kAzBins = 360;
@@ -116,6 +128,7 @@ private:
         uint16_t hit_frames = 0;
         uint16_t pts_in_frame = 0;
         uint16_t miss_in_fov = 0;
+        bool confirmed = false;
         float age_sec = 0.0f;
     };
 
@@ -152,6 +165,7 @@ private:
     bool has_prev_pose_ = false;
     Eigen::Quaterniond prev_q_base_w_ = Eigen::Quaterniond::Identity();
     int tilt_hold_left_ = 0;
+    bool tilt_held_ = false;
 
     bool has_last_time_ = false;
     bool last_time_was_explicit_ = false;

@@ -120,7 +120,7 @@ private:
     int frame_id_ = 0;
 };
 
-// 导航模式动态障碍层：每帧清空并按当前局部感知结果重建，严格裁剪到固定静态图范围内。
+// 导航模式动态障碍层：整帧覆盖，仅访问上帧和本帧涉及的栅格。
 class DynamicObstacleLayer final: public MapLayer {
 public:
     auto name() const -> std::string_view override {
@@ -132,6 +132,7 @@ public:
     auto reset() -> void override;
 
     auto update(const LocalTerrainFrame& frame) -> void;
+    auto updateChanged(const LocalTerrainFrame& frame) -> bool;
 
     auto occupancy() const -> std::span<const uint8_t> {
         return occ_;
@@ -140,6 +141,8 @@ public:
 private:
     grid_map::GridGeometry geom_;
     std::vector<uint8_t> occ_;
+    std::vector<size_t> occupied_;
+    std::vector<size_t> next_;
 };
 
 // 语义标记层（例如隧道区域）：保留世界系多边形列表，支持扩图/重载后自动重栅格化，并仅在 AABB 内增量光栅化。

@@ -86,6 +86,29 @@ namespace {
         );
     }
 
+    auto make_nav_feedback_msg(replan::FsmReplan::PathState state) -> std_msgs::msg::Int16 {
+        std_msgs::msg::Int16 msg;
+        switch (state) {
+            case replan::FsmReplan::PathState::IDLE:
+                msg.data = 0;
+                logger::info(logger::ros2, "nav_feedback:msg:IDLE");
+                break;
+            case replan::FsmReplan::PathState::RUNNING:
+                msg.data = 1;
+                //logger::info(logger::ros2, "nav_feedback:msg:RUNNING");
+                break;
+            case replan::FsmReplan::PathState::FAILED:
+                msg.data = 2;
+                logger::info(logger::ros2, "nav_feedback:msg:FAILED");
+                break;
+            case replan::FsmReplan::PathState::SUCCESSED:
+                logger::info(logger::ros2, "nav_feedback:msg:SUCCESSED");
+                msg.data = 3;
+                break;
+        }
+        return msg;
+    }
+
     auto compute_nav_deadline(
         double seg_start,
         const std::optional<double>& plan_start,
@@ -234,20 +257,27 @@ GlobalPlanner2d::GlobalPlanner2d(rclcpp::Node::SharedPtr nh_, std::string params
     }
     nh->get_parameter("use_sim_time", use_sim_time_);
     if (use_sim_time_) {
-        sim_clock_sub_ = nh->create_subscription<rosgraph_msgs::msg::Clock>(
-            "/clock",
-            rclcpp::ClockQoS(),
-            [this](const rosgraph_msgs::msg::Clock::SharedPtr msg) {
-                sim_clock_source_.storeNs(rclcpp::Time(msg->clock).nanoseconds());
-            }
-        );
         clock_ = sim_clock_source_.asClock();
-        logger::info(logger::ros2, "use_sim_time=true, clock follows /clock");
     } else {
         clock_ = utils::Clock::steady();
     }
     ma_map_->set_clock(clock_);
     fsm_replanner.set_clock(clock_);
+    input_gate_.set_clock(clock_);
+    input_gate_.configure(config.control_odom_timeout_sec, config.cloud_timeout_sec);
+    if (use_sim_time_) {
+        // 订阅在时钟与门控初始化后创建；回调内串行写入并立即观测，保证中间回拨不被后续前跳掩盖。
+        sim_clock_sub_ = nh->create_subscription<rosgraph_msgs::msg::Clock>(
+            "/clock",
+            rclcpp::ClockQoS(),
+            [this](const rosgraph_msgs::msg::Clock::SharedPtr msg) {
+                std::lock_guard<std::mutex> lock(sim_clock_mtx_);
+                sim_clock_source_.storeNs(rclcpp::Time(msg->clock).nanoseconds());
+                (void)input_gate_.observe_clock();
+            }
+        );
+        logger::info(logger::ros2, "use_sim_time=true, clock follows /clock");
+    }
 
     map_cb_group_ = nh->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     planner_cb_group_ = nh->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
@@ -416,8 +446,51 @@ void GlobalPlanner2d::finish_nav_task(replan::FsmReplan::PathState state, uint64
         plan_start_time_sec_.reset();
         segment_start_time_sec_.reset();
         last_active_goal_idx_ = 0;
+        if (state == replan::FsmReplan::PathState::FAILED) {
+            // 失败允许上层重发相同目标重试；成功保留去重缓存。
+            old_goal_pose_.reset();
+            old_waypoints_.clear();
+        }
+        {
+            std::lock_guard<std::mutex> traj_lock(traj_handoff_mtx_);
+            clear_pending_handoff_locked();
+        }
+        // 持锁构建并发布终态反馈，确保终态先于新任务接收被发布。
+        const auto terminal_msg = make_nav_feedback_msg(state);
+        nav_feedback_pub_->publish(terminal_msg);
     }
-    nav_feedback_pub_->publish(pub_nav_feedback());
+}
+
+void GlobalPlanner2d::revoke_active_trajectory() {
+    ma_traj_interface_.reset();
+    mpc_.set_trajectory(std::shared_ptr<control::MaSplineTrajectoryInterface> {});
+    active_traj_task_gen_ = 0;
+    t_track_ = 0.0;
+    emergency_stop_until_sec_.reset();
+    zero_cmd_required_ = true;
+}
+
+void GlobalPlanner2d::clear_pending_handoff_locked() {
+    pending_traj_.reset();
+    pending_traj_task_gen_ = 0;
+    active_traj_gen_ = pending_traj_gen_;
+}
+
+void GlobalPlanner2d::publish_zero_cmd() {
+    geometry_msgs::msg::Twist zero;
+    cmd_vel_pub_->publish(zero);
+    last_vx_world_cmd_ = 0.0;
+    last_vy_world_cmd_ = 0.0;
+    has_last_mpc_cmd_ = true;
+}
+
+void GlobalPlanner2d::sync_mapping_clock_generation(uint64_t rollback_epoch) {
+    if (rollback_epoch == mapping_clock_generation_) {
+        return;
+    }
+    mapping_clock_generation_ = rollback_epoch;
+    mapping_odom_ready_ = false;
+    ma_map_->invalidate_odom();
 }
 
 void GlobalPlanner2d::fold_feedback_callback(const std_msgs::msg::Bool::SharedPtr& msg) {
@@ -447,6 +520,7 @@ void GlobalPlanner2d::publish_fold_cmd_if_due(const control::FoldDecision& decis
 }
 
 void GlobalPlanner2d::controller_callback() {
+    const double now_sec = clock_.nowSec();
     std::optional<Eigen::Vector3d> current_xytheta;
     std::optional<utils::RobotState> current_pose_snapshot;
     {
@@ -455,33 +529,74 @@ void GlobalPlanner2d::controller_callback() {
         current_pose_snapshot = current_pose;
     }
     if (!current_xytheta.has_value() || !current_pose_snapshot.has_value()) {
+        const auto gate_snapshot = input_gate_.snapshot();
+        // 无位姿时仍维持折叠电平心跳；任务零速锁存或输入失效时发布零速。
+        const auto fold_decision = fold_guard_.update(nullptr, nullptr, 0.0, Eigen::Vector2d::Zero(), now_sec);
+        publish_fold_cmd_if_due(fold_decision, now_sec);
+        if (!gate_snapshot.fresh || gate_snapshot.recovery_required || zero_cmd_required_) {
+            publish_zero_cmd();
+        }
         return;
     }
 
-    const double now_sec = clock_.nowSec();
     const Eigen::Vector2d pos(current_xytheta->x(), current_xytheta->y());
 
-    // 1. 消费 planner 组下发的最新不可变轨迹快照（control 组独占更新 mpc_/t_track_/急停状态）
+    // 1. 在 nav -> traj -> gate 同一临界区内捕获快照并处理轨迹交接，
+    //    与规划组提交/清恢复锁存互斥，避免旧 recovery 快照误清刚交接的新轨迹。
+    control::InputSnapshot gate_snapshot;
+    uint64_t task_gen = 0;
     std::shared_ptr<control::MaSplineTrajectoryInterface> incoming_traj;
-    uint64_t incoming_gen = 0;
+    uint64_t incoming_task_gen = 0;
+    bool has_incoming = false;
     {
-        std::lock_guard<std::mutex> lock(traj_handoff_mtx_);
-        if (pending_traj_gen_ != active_traj_gen_) {
+        std::lock_guard<std::mutex> nav_lock(nav_task_mtx_);
+        std::lock_guard<std::mutex> traj_lock(traj_handoff_mtx_);
+        gate_snapshot = input_gate_.snapshot();
+        task_gen = goal_poses_.empty() ? 0 : nav_task_gen_;
+        if (!gate_snapshot.fresh || gate_snapshot.recovery_required) {
+            // 超时/恢复待新规划期间撤销待交接轨迹，禁止旧轨迹重新送入。
+            clear_pending_handoff_locked();
+        } else if (pending_traj_gen_ != active_traj_gen_) {
             incoming_traj = pending_traj_;
-            incoming_gen = pending_traj_gen_;
+            incoming_task_gen = pending_traj_task_gen_;
+            active_traj_gen_ = pending_traj_gen_;
+            pending_traj_.reset();
+            pending_traj_task_gen_ = 0;
+            has_incoming = true;
         }
     }
-    if (incoming_gen != 0 && incoming_traj && incoming_traj->valid()) {
-        ma_traj_interface_ = std::move(incoming_traj);
-        active_traj_gen_ = incoming_gen;
-        mpc_.set_trajectory(ma_traj_interface_);
-        t_track_ = ma_traj_interface_->nearest_time(pos);
-        if (ma_traj_interface_->brake_emergency()) {
-            const auto brake_ms = static_cast<int64_t>(ma_traj_interface_->brake_duration() * 1000.0);
-            emergency_stop_until_sec_ = now_sec + static_cast<double>(brake_ms) * 1e-3;
-            logger::warn(logger::ros2, "brake distance not enough, emergency stop {} ms", brake_ms);
-        } else {
-            emergency_stop_until_sec_.reset();
+    const bool inputs_fresh = gate_snapshot.fresh;
+    const bool need_new_plan = gate_snapshot.recovery_required;
+    const uint64_t gate_epoch = gate_snapshot.stale_epoch;
+
+    if (has_incoming) {
+        const bool accept = inputs_fresh && !need_new_plan && task_gen != 0 && incoming_task_gen == task_gen
+            && incoming_traj && incoming_traj->valid();
+        if (accept) {
+            ma_traj_interface_ = std::move(incoming_traj);
+            active_traj_task_gen_ = incoming_task_gen;
+            mpc_.set_trajectory(ma_traj_interface_);
+            t_track_ = ma_traj_interface_->nearest_time(pos);
+            if (ma_traj_interface_->brake_emergency()) {
+                const auto brake_ms = static_cast<int64_t>(ma_traj_interface_->brake_duration() * 1000.0);
+                emergency_stop_until_sec_ = gate_snapshot.now_sec + static_cast<double>(brake_ms) * 1e-3;
+                logger::warn(logger::ros2, "brake distance not enough, emergency stop {} ms", brake_ms);
+            } else {
+                emergency_stop_until_sec_.reset();
+            }
+            zero_cmd_required_ = false;
+        } else if (task_gen != 0 && incoming_task_gen == task_gen) {
+            // 当前任务的新轨迹无效：撤销活动轨迹并要求零速，等待后续有效规划。
+            revoke_active_trajectory();
+        }
+    }
+
+    // 任务结束/抢占/输入失效时撤销活动旧轨迹，避免继续跟踪或发布旧速度。
+    if (ma_traj_interface_) {
+        const bool active_valid = ma_traj_interface_->valid();
+        const bool active_current = (task_gen != 0 && active_traj_task_gen_ == task_gen);
+        if (!active_valid || !active_current || !inputs_fresh || need_new_plan) {
+            revoke_active_trajectory();
         }
     }
 
@@ -490,7 +605,7 @@ void GlobalPlanner2d::controller_callback() {
     // 2. 更新急停状态与轨迹跟踪游标（保证 FoldGuard 读取到与本周期一致的 t_track_）
     bool in_emergency_stop = false;
     if (has_valid_traj && emergency_stop_until_sec_.has_value()) {
-        if (now_sec < emergency_stop_until_sec_.value()) {
+        if (gate_snapshot.now_sec < emergency_stop_until_sec_.value()) {
             in_emergency_stop = true;
         } else {
             // 急停结束：跳过刹车段，从样条上离机器人最近的点开始跟踪
@@ -511,7 +626,7 @@ void GlobalPlanner2d::controller_callback() {
         }
     }
 
-    // 3. 闭环云台折叠状态机与虚拟门禁（无轨迹/急停期间照常运行，保障电平心跳、出洞抬升与洞口锁定）
+    // 3. 闭环云台折叠状态机与虚拟门禁（无轨迹/急停/撤销期间照常运行，保障电平心跳、出洞抬升与洞口锁定）
     const auto fold_map = ma_map_->get_grid_map();
     const auto fold_decision =
         fold_guard_.update(fold_map.get(), has_valid_traj ? ma_traj_interface_.get() : nullptr, t_track_, pos, now_sec);
@@ -533,7 +648,12 @@ void GlobalPlanner2d::controller_callback() {
         warn_fold_gate_throttled();
     }
 
+    const bool zero_required =
+        !inputs_fresh || zero_cmd_required_ || (task_gen != 0 && (!has_valid_traj || need_new_plan));
     if (!has_valid_traj) {
+        if (zero_required) {
+            publish_zero_cmd();
+        }
         return;
     }
 
@@ -542,13 +662,25 @@ void GlobalPlanner2d::controller_callback() {
         if (!in_emergency_stop) {
             warn_fold_gate_throttled();
         }
-        geometry_msgs::msg::Twist zero;
-        cmd_vel_pub_->publish(zero);
-        last_vx_world_cmd_ = 0.0;
-        last_vy_world_cmd_ = 0.0;
-        has_last_mpc_cmd_ = true;
+        publish_zero_cmd();
         return;
     }
+
+    // 异常出口复核：任务/输入失效时撤销轨迹；任何无法生成安全指令的出口都发零速。
+    auto abort_command = [&]() {
+        bool still_allowed = false;
+        {
+            std::lock_guard<std::mutex> nav_lock(nav_task_mtx_);
+            const auto commit_snapshot = input_gate_.snapshot();
+            still_allowed = !goal_poses_.empty() && nav_task_gen_ == task_gen && active_traj_task_gen_ == task_gen
+                && ma_traj_interface_ && ma_traj_interface_->valid() && commit_snapshot.fresh
+                && !commit_snapshot.recovery_required && commit_snapshot.stale_epoch == gate_epoch;
+        }
+        if (!still_allowed) {
+            revoke_active_trajectory();
+        }
+        publish_zero_cmd();
+    };
 
     const double t_now = t_track_;
 
@@ -589,11 +721,13 @@ void GlobalPlanner2d::controller_callback() {
     if (!mpc_.solve(x0, t_now, u_cmd, predicted_states, predicted_inputs)) {
         // 调试时打印 x0，确认是不是速度导致 infeasible
         logger::warn(logger::ros2, "MPC solve failed, x0=[{:.3f}, {:.3f}, {:.3f}, {:.3f}]", x0(0), x0(1), x0(2), x0(3));
+        abort_command();
         return;
     }
 
     // 用预测的下一时刻状态作为速度指令
     if (predicted_states.size() < 2) {
+        abort_command();
         return;
     }
 
@@ -615,22 +749,35 @@ void GlobalPlanner2d::controller_callback() {
     // 异常保护
     if (!is_twist_valid(twist)) {
         logger::warn(logger::ros2, "x:{},y:{},w:{}", twist.linear.x, twist.linear.y, twist.angular.z);
+        abort_command();
         return;
     }
 
-    cmd_vel_pub_->publish(twist);
+    // 发布前在同一锁内用一次原子快照复核任务代次、轨迹有效性、输入新鲜度与预期 epoch。
+    bool publish_allowed = false;
+    {
+        std::lock_guard<std::mutex> nav_lock(nav_task_mtx_);
+        const auto commit_snapshot = input_gate_.snapshot();
+        publish_allowed = !goal_poses_.empty() && nav_task_gen_ == task_gen && active_traj_task_gen_ == task_gen
+            && ma_traj_interface_ && ma_traj_interface_->valid() && commit_snapshot.fresh
+            && !commit_snapshot.recovery_required && commit_snapshot.stale_epoch == gate_epoch;
+        if (publish_allowed) {
+            cmd_vel_pub_->publish(twist);
+        }
+    }
+    if (!publish_allowed) {
+        revoke_active_trajectory();
+        publish_zero_cmd();
+    }
 }
 
 void GlobalPlanner2d::planner_callback() {
     GlobalPlanner2d::plan_omni();
 }
 void GlobalPlanner2d::plan_omni() {
-    const auto current_pose_snapshot = get_current_pose();
-    if (!current_pose_snapshot.has_value()) {
-        logger::debug(logger::ros2, "no current_pose");
-        return;
-    }
-    const double now = clock_.nowSec();
+    // 在读取位姿与地图前捕获一次原子输入快照（新鲜度/恢复锁存/epoch/回拨补偿时钟）。
+    const auto input_snapshot = input_gate_.snapshot();
+    const double now = input_snapshot.now_sec;
     std::vector<utils::RobotState> goals_snapshot;
     uint64_t task_gen = 0;
     size_t active_idx_before = 0;
@@ -653,9 +800,31 @@ void GlobalPlanner2d::plan_omni() {
         deadline =
             compute_nav_deadline(segment_start_time_sec_.value(), plan_start_time_sec_, goals_snapshot.size(), config);
     }
+    if (task_gen != fsm_task_gen_) {
+        // 新任务代次：重置 FsmReplan 任务缓存与多点进度；只有同代次恢复才保留进度。
+        fsm_replanner.reset_task();
+        fsm_task_gen_ = task_gen;
+    }
+    // 任务计时不因输入超时/缺位姿中断；到截止时间仍按失败收尾。
     if (now >= deadline) {
         logger::warn(logger::ros2, "navigation task exceeded timeout -> nav:failed");
         finish_nav_task(replan::FsmReplan::PathState::FAILED, task_gen);
+        return;
+    }
+
+    if (!input_snapshot.fresh) {
+        // 超时或未收到有效输入：禁止规划与旧轨迹交接；作废 Fsm 缓存，恢复后必须重新规划。
+        fsm_replanner.request_replan();
+        {
+            std::lock_guard<std::mutex> traj_lock(traj_handoff_mtx_);
+            clear_pending_handoff_locked();
+        }
+        return;
+    }
+
+    const auto current_pose_snapshot = get_current_pose();
+    if (!current_pose_snapshot.has_value()) {
+        logger::debug(logger::ros2, "no current_pose");
         return;
     }
 
@@ -671,14 +840,29 @@ void GlobalPlanner2d::plan_omni() {
 
     // 本次规划全程使用同一份地图快照（双缓冲），地图线程的更新不会改写它。
     const auto plan_map = ma_map_->get_grid_map();
+    if (input_snapshot.recovery_required) {
+        // 恢复待新规划：丢弃旧缓存确保本次产生新轨迹，而不是仅监控旧结果。
+        fsm_replanner.request_replan();
+    }
+    const uint64_t expected_epoch = input_snapshot.stale_epoch;
     auto result = fsm_replanner.plan(goals_snapshot, current_pose_snapshot.value(), plan_map);
     if (!is_nav_task_current(task_gen)) {
         return;
     }
-    const double finished_at = clock_.nowSec();
+    const auto post_snapshot = input_gate_.snapshot();
+    const double finished_at = post_snapshot.now_sec;
     if (finished_at >= deadline) {
         logger::warn(logger::ros2, "planning result arrived after timeout -> nav:failed");
         finish_nav_task(replan::FsmReplan::PathState::FAILED, task_gen);
+        return;
+    }
+    // 规划期间发生输入超时/时钟倒退/恢复事件时，此次结果不得交接，恢复后重新规划。
+    if (post_snapshot.stale_epoch != expected_epoch || !post_snapshot.fresh) {
+        fsm_replanner.request_replan();
+        {
+            std::lock_guard<std::mutex> traj_lock(traj_handoff_mtx_);
+            clear_pending_handoff_locked();
+        }
         return;
     }
     auto mark_running_if_current = [&]() {
@@ -716,121 +900,197 @@ void GlobalPlanner2d::plan_omni() {
         return;
     }
 
-    // 交接前再次检查，过期或已被新任务抢占的结果不能下发给控制器。
-    if (!is_nav_task_current(task_gen)) {
+    const bool can_handoff = path_result.is_new_trajectory && path_result.ma_spline_traj.success
+        && path_result.ma_spline_traj.trajectory.isValid();
+    if (!can_handoff && post_snapshot.recovery_required) {
+        // 恢复后必须等新规划轨迹；不得把旧缓存监控结果当作恢复后的新轨迹。
+        fsm_replanner.request_replan();
         return;
     }
-    if (clock_.nowSec() >= deadline) {
-        logger::warn(logger::ros2, "planning result expired before handoff -> nav:failed");
-        finish_nav_task(replan::FsmReplan::PathState::FAILED, task_gen);
-        return;
-    }
-
-    visualizer.PubGlobalPath(path_result.planning_traj.raw_path, frame_id);
-    visualizer.PubOptPath(path_result.ma_spline_traj.trajectory, frame_id);
 
     std::vector<Eigen::Vector3d> route;
     for (auto point: path_result.planning_traj.optimized_path) {
         route.emplace_back(point.x(), point.y(), 0.0);
     }
 
-    // 新轨迹下发：通过不可变快照原子交接给 control 组，由控制回调独占更新 MPC、游标与急停状态。
-    if (path_result.is_new_trajectory && path_result.ma_spline_traj.success
-        && path_result.ma_spline_traj.trajectory.isValid())
-    {
+    if (can_handoff) {
         auto new_traj = std::make_shared<control::MaSplineTrajectoryInterface>(path_result.ma_spline_traj);
+        bool handoff_expired = false;
+        bool handoff_rejected = false;
+        bool handed_off = false;
         {
-            std::lock_guard<std::mutex> lock(traj_handoff_mtx_);
-            pending_traj_ = std::move(new_traj);
-            ++pending_traj_gen_;
+            std::lock_guard<std::mutex> nav_lock(nav_task_mtx_);
+            if (nav_task_gen_ != task_gen || goal_poses_.empty()) {
+                return;
+            }
+            std::lock_guard<std::mutex> traj_lock(traj_handoff_mtx_);
+            // 同一临界区内按预期 epoch、新鲜度与截止时间复核，通过后才清除恢复锁存。
+            const auto commit_result = input_gate_.commit_new_plan(expected_epoch, deadline);
+            if (commit_result == control::PlanCommitResult::Accepted) {
+                pending_traj_ = std::move(new_traj);
+                pending_traj_task_gen_ = task_gen;
+                ++pending_traj_gen_;
+                handed_off = true;
+            } else if (commit_result == control::PlanCommitResult::Expired) {
+                clear_pending_handoff_locked();
+                handoff_expired = true;
+            } else {
+                clear_pending_handoff_locked();
+                handoff_rejected = true;
+            }
         }
-
+        if (handoff_expired) {
+            logger::warn(logger::ros2, "planning result expired before handoff -> nav:failed");
+            finish_nav_task(replan::FsmReplan::PathState::FAILED, task_gen);
+            return;
+        }
+        if (handoff_rejected) {
+            fsm_replanner.request_replan();
+            return;
+        }
+        if (!handed_off) {
+            return;
+        }
+        visualizer.PubGlobalPath(path_result.planning_traj.raw_path, frame_id);
+        visualizer.PubOptPath(path_result.ma_spline_traj.trajectory, frame_id);
         // 可视化（保留隧道段高亮，不再输出旧静态折叠事件点）
         visualizer.visualizeTunnelAndFold(path_result.ma_spline_traj, route, *plan_map, {}, {}, frame_id);
+    } else {
+        visualizer.PubGlobalPath(path_result.planning_traj.raw_path, frame_id);
+        visualizer.PubOptPath(path_result.ma_spline_traj.trajectory, frame_id);
     }
     auto msg = pub_nav_feedback();
 
     nav_feedback_pub_->publish(msg);
 }
 auto GlobalPlanner2d::pub_nav_feedback() -> std_msgs::msg::Int16 {
-    std_msgs::msg::Int16 msg;
-    switch (copy_locked(nav_task_mtx_, nav_state)) {
-        case replan::FsmReplan::PathState::IDLE:
-            msg.data = 0;
-            logger::info(logger::ros2, "nav_feedback:msg:IDLE");
-            break;
-        case replan::FsmReplan::PathState::RUNNING:
-            msg.data = 1;
-            //logger::info(logger::ros2, "nav_feedback:msg:RUNNING");
-            break;
-        case replan::FsmReplan::PathState::FAILED:
-            msg.data = 2;
-            logger::info(logger::ros2, "nav_feedback:msg:FAILED");
-            break;
-        case replan::FsmReplan::PathState::SUCCESSED:
-            logger::info(logger::ros2, "nav_feedback:msg:SUCCESSED");
-            msg.data = 3;
-            break;
-    }
-    return msg;
+    return make_nav_feedback_msg(copy_locked(nav_task_mtx_, nav_state));
 }
 
 void GlobalPlanner2d::odom_callback(const nav_msgs::msg::Odometry::SharedPtr& msg) {
     warn_frame_mismatch_once(odom_frame_warned_, config.odom_topic_name, msg->header.frame_id, frame_id);
+    const auto& pos = msg->pose.pose.position;
     const auto& quat = msg->pose.pose.orientation;
-    tf2::Quaternion tf_quat(quat.x, quat.y, quat.z, quat.w);
+    const auto& twist = msg->twist.twist;
+    if (!control::is_valid_odom_pose(pos.x, pos.y, pos.z, quat.x, quat.y, quat.z, quat.w)
+        || !control::is_valid_odom_twist(
+            twist.linear.x,
+            twist.linear.y,
+            twist.linear.z,
+            twist.angular.x,
+            twist.angular.y,
+            twist.angular.z
+        ))
+    {
+        const double now_sec = clock_.nowSec();
+        if (now_sec < last_odom_invalid_warn_sec_ || (now_sec - last_odom_invalid_warn_sec_) >= 1.0) {
+            last_odom_invalid_warn_sec_ = now_sec;
+            logger::warn(logger::ros2, "Reject invalid control odometry (non-finite pose/twist or invalid quaternion)");
+        }
+        const auto clock_obs = input_gate_.observe_clock();
+        sync_mapping_clock_generation(clock_obs.rollback_epoch);
+        if (config.map_odom_topic_name.empty()) {
+            // 共享源：同一里程计同时供给建图，必须作废地图侧缓存。
+            ma_map_->invalidate_odom();
+            mapping_odom_ready_ = false;
+        }
+        return;
+    }
+    Eigen::Quaterniond q_eigen(quat.w, quat.x, quat.y, quat.z);
+    q_eigen.normalize();
+    tf2::Quaternion tf_quat(q_eigen.x(), q_eigen.y(), q_eigen.z(), q_eigen.w());
     double roll, pitch, yaw;
     tf2::Matrix3x3(tf_quat).getRPY(roll, pitch, yaw);
 
     // 在局部构造完整快照后一次性替换，避免控制/规划线程看到半更新的位姿。
     utils::RobotState pose_state {};
-    pose_state.p.x() = msg->pose.pose.position.x;
-    pose_state.p.y() = msg->pose.pose.position.y;
-    pose_state.p.z() = msg->pose.pose.position.z;
-    const auto& twist = msg->twist.twist;
+    pose_state.p.x() = pos.x;
+    pose_state.p.y() = pos.y;
+    pose_state.p.z() = pos.z;
     pose_state.v.x() = twist.linear.x;
     pose_state.v.y() = twist.linear.y;
     pose_state.v.z() = twist.linear.z;
     pose_state.yaw = yaw;
     pose_state.wz = twist.angular.z;
-    const Eigen::Vector3d xytheta(msg->pose.pose.position.x, msg->pose.pose.position.y, yaw);
+    const Eigen::Vector3d xytheta(pos.x, pos.y, yaw);
     set_current_state(pose_state, xytheta);
+    const auto control_clock = input_gate_.on_control_odom();
+    sync_mapping_clock_generation(control_clock.rollback_epoch);
 
     // 建图位姿走独立话题时，控制状态仍由本回调更新，地图改由 map_odom_callback 更新。
     if (config.map_odom_topic_name.empty()) {
         rog_map::Pose pose;
-        pose.first = Eigen::Vector3d(msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z);
-        pose.second = Eigen::Quaterniond(quat.w, quat.x, quat.y, quat.z);
+        pose.first = Eigen::Vector3d(pos.x, pos.y, pos.z);
+        pose.second = q_eigen;
         ma_map_->update_odom(pose, stamp_to_sec(msg->header.stamp));
+        mapping_odom_ready_ = true;
     }
 }
 
 void GlobalPlanner2d::map_odom_callback(const nav_msgs::msg::Odometry::SharedPtr& msg) {
     warn_frame_mismatch_once(map_odom_frame_warned_, config.map_odom_topic_name, msg->header.frame_id, frame_id);
+    const auto clock_obs = input_gate_.observe_clock();
+    sync_mapping_clock_generation(clock_obs.rollback_epoch);
     const auto& p = msg->pose.pose.position;
     const auto& quat = msg->pose.pose.orientation;
+    const auto& twist = msg->twist.twist;
+    if (!control::is_valid_odom_pose(p.x, p.y, p.z, quat.x, quat.y, quat.z, quat.w)
+        || !control::is_valid_odom_twist(
+            twist.linear.x,
+            twist.linear.y,
+            twist.linear.z,
+            twist.angular.x,
+            twist.angular.y,
+            twist.angular.z
+        ))
+    {
+        const double now_sec = clock_.nowSec();
+        if (now_sec < last_map_odom_invalid_warn_sec_ || (now_sec - last_map_odom_invalid_warn_sec_) >= 1.0) {
+            last_map_odom_invalid_warn_sec_ = now_sec;
+            logger::warn(logger::ros2, "Reject invalid mapping odometry (non-finite pose/twist or invalid quaternion)");
+        }
+        ma_map_->invalidate_odom();
+        mapping_odom_ready_ = false;
+        return;
+    }
+    Eigen::Quaterniond q_eigen(quat.w, quat.x, quat.y, quat.z);
+    q_eigen.normalize();
     Eigen::Isometry3d T_w_imu = Eigen::Isometry3d::Identity();
     T_w_imu.translation() = Eigen::Vector3d(p.x, p.y, p.z);
-    T_w_imu.linear() = Eigen::Quaterniond(quat.w, quat.x, quat.y, quat.z).normalized().toRotationMatrix();
+    T_w_imu.linear() = q_eigen.toRotationMatrix();
     const Eigen::Isometry3d T_w_base = T_w_imu * build_T_base_imu(config.map_odom_imu_in_base).inverse();
 
     rog_map::Pose pose;
     pose.first = T_w_base.translation();
     pose.second = Eigen::Quaterniond(T_w_base.linear());
     ma_map_->update_odom(pose, stamp_to_sec(msg->header.stamp));
+    mapping_odom_ready_ = true;
 }
 
 void GlobalPlanner2d::map_callback(const sensor_msgs::msg::PointCloud2::SharedPtr& msg) {
     warn_frame_mismatch_once(cloud_frame_warned_, config.map_topic_name, msg->header.frame_id, frame_id);
-    rog_map::PointCloud pc;
-    pcl::fromROSMsg(*msg, pc);
-    ma_map_->update_cloud(pc, stamp_to_sec(msg->header.stamp));
-    ma_map_->update_map();
+    const auto clock_obs = input_gate_.observe_clock();
+    sync_mapping_clock_generation(clock_obs.rollback_epoch);
+    bool observed = false;
+    if (mapping_odom_ready_) {
+        rog_map::PointCloud pc;
+        pcl::fromROSMsg(*msg, pc);
+        observed = ma_map_->process_cloud(std::move(pc), stamp_to_sec(msg->header.stamp));
+        if (observed) {
+            const auto cloud_clock = input_gate_.on_cloud();
+            sync_mapping_clock_generation(cloud_clock.rollback_epoch);
+        }
+    }
     const auto grid_map = ma_map_->get_grid_map();
     if (grid_map) {
         visualizer.visualize_occupied_map(*grid_map, frame_id);
     }
-    if (config.mapping_model || static_map_loaded_) {
+    if (config.mapping_model) {
+        // 建图模式必须真正获得有效感知帧后才算就绪。
+        if (observed) {
+            mapInitialized = true;
+        }
+    } else if (static_map_loaded_) {
         mapInitialized = true;
     } else if (!static_map_missing_warned_) {
         // 导航模式下静态先验图加载失败：不得把地图标记为已初始化，否则目标点会被静默接受。
@@ -891,18 +1151,24 @@ void GlobalPlanner2d::target_callback(const geometry_msgs::msg::PoseStamped::Sha
         return;
     }
     const Eigen::Vector3d goal(goal_xy.x(), goal_xy.y(), 1.0);
-    if (old_goal_pose_.has_value() && old_goal_pose_.value() == goal) {
-        //logger::warn(logger::ros2,"old_goal_pose_==goal");
-        return;
+    {
+        std::lock_guard<std::mutex> lock(nav_task_mtx_);
+        if (old_goal_pose_.has_value() && old_goal_pose_.value() == goal) {
+            //logger::warn(logger::ros2,"old_goal_pose_==goal");
+            return;
+        }
     }
     if (!validate_goals_in_map(*ma_map_, config.mapping_model, std::span<const Eigen::Vector2d>(&goal_xy, 1), "goal")) {
         return;
     }
     const utils::RobotState temp_goal_pose = pose_to_goal_state(msg->pose, goal_xy);
-    const double now_sec = clock_.nowSec();
+    const double now_sec = input_gate_.clock_now_sec();
     // goal_poses_/nav_state/计时字段会被 planner 组并发读取，短临界区内整体更新。
     {
         std::lock_guard<std::mutex> lock(nav_task_mtx_);
+        if (old_goal_pose_.has_value() && old_goal_pose_.value() == goal) {
+            return;
+        }
         goal_poses_.assign(1, temp_goal_pose);
         nav_state = replan::FsmReplan::PathState::RUNNING;
         //logger::info(logger::ros2, "set goal success");
@@ -910,9 +1176,15 @@ void GlobalPlanner2d::target_callback(const geometry_msgs::msg::PoseStamped::Sha
         segment_start_time_sec_ = now_sec;
         last_active_goal_idx_ = 0;
         ++nav_task_gen_;
+        old_goal_pose_ = goal;
+        old_waypoints_.clear();
+        {
+            std::lock_guard<std::mutex> traj_lock(traj_handoff_mtx_);
+            clear_pending_handoff_locked();
+        }
     }
-    old_goal_pose_ = goal;
-    old_waypoints_.clear();
+    // 抢占旧任务：控制组独占撤销活动旧轨迹；新有效轨迹到达前发零速。
+    revoke_active_trajectory();
 }
 
 void GlobalPlanner2d::waypoints_callback(const nav_msgs::msg::Path::SharedPtr& msg) {
@@ -949,31 +1221,47 @@ void GlobalPlanner2d::waypoints_callback(const nav_msgs::msg::Path::SharedPtr& m
     }
 
     // 原始点列去重：避免上层高频重发同一路径反复重置途径点进度与重规划。
-    if (old_waypoints_.size() == raw_xy.size()
-        && std::equal(raw_xy.begin(), raw_xy.end(), old_waypoints_.begin(), [](const auto& a, const auto& b) {
-               return (a - b).squaredNorm() <= 1e-12;
-           }))
+    auto is_same_waypoints = [&]() {
+        return old_waypoints_.size() == raw_xy.size()
+            && std::equal(raw_xy.begin(), raw_xy.end(), old_waypoints_.begin(), [](const auto& a, const auto& b) {
+                   return (a - b).squaredNorm() <= 1e-12;
+               });
+    };
     {
-        return;
+        std::lock_guard<std::mutex> lock(nav_task_mtx_);
+        if (is_same_waypoints()) {
+            return;
+        }
     }
 
     if (!validate_goals_in_map(*ma_map_, config.mapping_model, raw_xy, "waypoints path")) {
         return;
     }
 
-    const double now_sec = clock_.nowSec();
+    const double now_sec = input_gate_.clock_now_sec();
+    size_t accepted_count = 0;
     {
         std::lock_guard<std::mutex> lock(nav_task_mtx_);
+        if (is_same_waypoints()) {
+            return;
+        }
         goal_poses_ = std::move(parsed_goals);
         nav_state = replan::FsmReplan::PathState::RUNNING;
         plan_start_time_sec_ = now_sec;
         segment_start_time_sec_ = now_sec;
         last_active_goal_idx_ = 0;
         ++nav_task_gen_;
+        old_waypoints_ = std::move(raw_xy);
+        old_goal_pose_.reset();
+        accepted_count = old_waypoints_.size();
+        {
+            std::lock_guard<std::mutex> traj_lock(traj_handoff_mtx_);
+            clear_pending_handoff_locked();
+        }
     }
-    old_waypoints_ = std::move(raw_xy);
-    old_goal_pose_.reset();
-    logger::info(logger::ros2, "Accepted waypoints path with {} poses", old_waypoints_.size());
+    // 抢占旧任务：控制组独占撤销活动旧轨迹；新有效轨迹到达前发零速。
+    revoke_active_trajectory();
+    logger::info(logger::ros2, "Accepted waypoints path with {} poses", accepted_count);
 }
 
 void GlobalPlanner2d::publish_clicked_regions() {

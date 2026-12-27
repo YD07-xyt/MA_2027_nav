@@ -292,6 +292,8 @@ public:
     ) -> path;
     auto set_param(const PlannerConfig& planner_config) -> void;
     auto set_clock(utils::Clock clock) -> void;
+    auto request_replan() -> void;
+    auto reset_task() -> void;
     path_planning::PathPlanning path_planning;
     ma_spline_opt::MaSplineTrajectoryOptimizer<minco_opt::GridMapESDF> ma_opt_;
 
@@ -386,6 +388,32 @@ auto FsmReplan::Impl::set_clock(utils::Clock clock) -> void {
     last_trajectory_time_sec_.reset();
 }
 
+auto FsmReplan::Impl::request_replan() -> void {
+    // 仅丢弃已提交轨迹缓存与监控时刻，保留 old_goals_/working_goals_/working_active_idx_ 等多点进度；
+    // 下一次同目标 plan() 因 !has_cur_traj 进入完整重规划，且不再复用旧轨迹做热启动或监控。
+    result_.planning_traj = {};
+    result_.ma_spline_traj = {};
+    result_.is_new_trajectory = false;
+    result_.path_state = PathState::IDLE;
+    result_.active_goal_index = working_active_idx_;
+    result_.remaining_goals =
+        working_goals_.size() > working_active_idx_ ? (working_goals_.size() - working_active_idx_) : 0;
+    last_trajectory_time_sec_.reset();
+    last_monitor_t_ = 0.0;
+}
+
+auto FsmReplan::Impl::reset_task() -> void {
+    state_ = State::IDLE;
+    old_goals_.clear();
+    working_goals_.clear();
+    working_active_idx_ = 0;
+    window_via_goal_indices_.clear();
+    window_includes_final_ = true;
+    result_ = ResultPath {};
+    last_trajectory_time_sec_.reset();
+    last_monitor_t_ = 0.0;
+}
+
 auto FsmReplan::Impl::elapsed_since_last_traj() const -> double {
     if (!last_trajectory_time_sec_.has_value()) {
         return std::numeric_limits<double>::infinity();
@@ -405,6 +433,14 @@ auto FsmReplan::set_param(const PlannerConfig& planner_config) -> void {
 
 auto FsmReplan::set_clock(utils::Clock clock) -> void {
     impl_->set_clock(clock);
+}
+
+auto FsmReplan::request_replan() -> void {
+    impl_->request_replan();
+}
+
+auto FsmReplan::reset_task() -> void {
+    impl_->reset_task();
 }
 
 auto FsmReplan::plan(

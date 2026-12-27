@@ -35,22 +35,24 @@ public:
     auto setClock(utils::Clock clock) -> void;
     auto setVizCapture(bool filtered_cloud, bool dynamic_3d) -> void;
     auto updateOdom(const rog_map::Pose& pose, double stamp_sec = std::numeric_limits<double>::quiet_NaN()) -> void;
-    auto
-    updateCloud(const rog_map::PointCloud& cloud, double stamp_sec = std::numeric_limits<double>::quiet_NaN()) -> void;
+    // 使当前里程计与尚未处理的点云帧失效，直到收到新的有效里程计。
+    auto invalidateOdom() -> void;
+    auto updateCloud(rog_map::PointCloud cloud, double stamp_sec) -> bool;
 
     // 若存在待处理点云帧，则按当前模式执行 3D 感知处理，输出本帧 LocalTerrainFrame；
     // 无新帧时返回 std::nullopt。
-    auto processPendingFrame(const StaticNavContext& static_ctx) -> std::optional<LocalTerrainFrame>;
+    auto processPendingFrame(const StaticNavContext& static_ctx, bool& observed) -> std::optional<LocalTerrainFrame>;
 
     auto hasOnlineMappingData() const -> bool {
         return online_mapper_.hasData();
     }
 
-    auto buildGlobalStaticMap() const -> std::optional<StaticTerrainBuilder::BuildResult> {
-        return online_mapper_.buildGlobalStaticMap();
+    auto buildGlobalStaticMap() const {
+        return online_mapper_.buildBoundedStaticMap(cfg_.grid_map_max_size_x, cfg_.grid_map_max_size_y);
     }
 
     auto getLastTerrainMap() const -> utils::vec_E<utils::Vec3f>;
+    auto storeTerrain(utils::vec_E<utils::Vec3f>&& cells) -> void;
     auto getRobotPosition() const -> std::optional<Eigen::Vector3d>;
     auto filteredCloudRevision() const -> uint64_t {
         return filtered_cloud_rev_.load(std::memory_order_acquire);
@@ -94,8 +96,8 @@ private:
     double odom_rx_sec_ = 0.0;
     rog_map::PointCloud cloud_;
     rog_map::Pose pc_pose_;
-    // 与 cloud_ 同锁保护：本帧事件时间（无有效 header.stamp 时为接收时刻）。
-    double pending_cloud_stamp_sec_ = 0.0;
+    // 负值让 STVL 使用注入时钟，不把本地时间误作事件时间。
+    double pending_cloud_stamp_sec_ = -1.0;
     int unfinished_frame_cnt_ = 0;
     bool map_empty_ = true;
 

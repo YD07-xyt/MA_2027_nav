@@ -126,8 +126,8 @@ auto LayeredMap::updateFromPerception(const LocalTerrainFrame& frame) -> void {
             expanded = (geometry_ != prev_geom);
         }
         persistent_layer_.update(frame);
-    } else {
-        dynamic_layer_.update(frame);
+    } else if (!dynamic_layer_.updateChanged(frame)) {
+        return;
     }
 
     composeOccupancyLocked();
@@ -281,7 +281,15 @@ auto LayeredMap::setSemanticsPolygon(
 
     auto slot = snapshot_pool_->acquire();
     auto current_front = getSnapshot();
-    if (current_front && current_front->geometry() == geometry_ && slot.map->copyOccAndEsdfFrom(*current_front)) {
+    // GridMap 的 esdf_revision 全局单调唯一，仅在占据/ESDF/越界策略变化时更新；
+    // 复用槽位与 front 的几何、esdf_revision、越界策略一致时可证明其占据与 ESDF 已一致，无需整块复制。
+    const bool slot_matches_front = current_front && current_front->geometry() == geometry_
+        && slot.map->geometry() == geometry_ && slot.map->esdf_revision() == current_front->esdf_revision()
+        && slot.map->outOfBoundsPolicy() == current_front->outOfBoundsPolicy();
+    if (slot_matches_front) {
+        slot.map->setOutOfBoundsPolicy(oob_policy_);
+    } else if (current_front && current_front->geometry() == geometry_ && slot.map->copyOccAndEsdfFrom(*current_front))
+    {
         slot.map->setOutOfBoundsPolicy(oob_policy_);
     } else {
         slot.map->setOutOfBoundsPolicy(oob_policy_);

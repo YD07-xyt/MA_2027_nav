@@ -8,6 +8,7 @@
 
 //controller
 #include "controller/fold_guard.hpp"
+#include "controller/input_gate.hpp"
 #include "controller/mpc.h"
 //nav
 #include "controller/traj_interface.hpp"
@@ -71,6 +72,11 @@ private:
     bool map_odom_frame_warned_ = false;
     bool target_frame_warned_ = false;
     bool waypoints_frame_warned_ = false;
+    double last_odom_invalid_warn_sec_ = -1e9;
+    double last_map_odom_invalid_warn_sec_ = -1e9;
+    // 地图回调组独占：时钟回拨代次隔离与建图 odom 就绪状态。
+    uint64_t mapping_clock_generation_ = 0;
+    bool mapping_odom_ready_ = false;
 
 private:
     rclcpp::CallbackGroup::SharedPtr map_cb_group_;
@@ -85,6 +91,10 @@ private:
     utils::AtomicClockSource sim_clock_source_;
     utils::Clock clock_ = utils::Clock::steady();
     rclcpp::Subscription<rosgraph_msgs::msg::Clock>::SharedPtr sim_clock_sub_;
+    // 串行化 /clock 写入与门控观测，避免连续回调交错漏检中途回拨。
+    std::mutex sim_clock_mtx_;
+    // 可选输入超时门控：内部读取注入时钟并输出原子快照，超时/时钟倒退/未收到时要求零速与新规划。
+    control::InputGate input_gate_;
 
     // 跨回调组共享状态：current_pose/current_XYTheta 由 map 组（odom_callback）写，
     // planner/control 组只读取快照；锁仅在短拷贝期间持有。
@@ -140,26 +150,39 @@ private:
     std::optional<double> segment_start_time_sec_;
     size_t last_active_goal_idx_ = 0;
     uint64_t nav_task_gen_ = 0;
+    uint64_t fsm_task_gen_ = 0; // 规划组已通知 FsmReplan 的任务代次（变化时重置任务缓存与多点进度）
     replan::FsmReplan::PathState nav_state;
     auto pub_nav_feedback() -> std_msgs::msg::Int16;
     //FSM fsm_;
     void fold_feedback_callback(const std_msgs::msg::Bool::SharedPtr& msg);
     void publish_fold_cmd_if_due(const control::FoldDecision& decision, double now_sec);
+    // 地图组独占：同步时钟回拨代次；回拨后作废旧建图 odom 并要求本代次新 odom 就绪。
+    void sync_mapping_clock_generation(uint64_t rollback_epoch);
 
     // 跨回调组状态快照接口：持锁只做拷贝，调用方在锁外使用快照。
     auto get_current_pose() const -> std::optional<utils::RobotState>;
     auto get_current_xytheta() const -> std::optional<Eigen::Vector3d>;
     void set_current_state(const utils::RobotState& pose, const Eigen::Vector3d& xytheta);
     auto is_nav_task_current(uint64_t expected_gen) const -> bool;
-    // 结束当前导航任务（成功/失败共用）：仅当代际仍匹配时清空目标与计时并发布 nav_feedback。
+    // 结束当前导航任务（成功/失败共用）：仅当代际仍匹配时清空目标与计时、撤销待交接轨迹并发布 nav_feedback；
+    // 失败时清除相同目标去重缓存以允许重试，成功时保留去重。
     void finish_nav_task(replan::FsmReplan::PathState state, uint64_t expected_gen);
+    // 控制组独占：撤销活动轨迹及 MPC/急停跟踪状态，设置无新轨迹时发零速。
+    void revoke_active_trajectory();
+    // 调用方需持有 traj_handoff_mtx_：清空待交接快照并把当前交接序号标记为已处理。
+    void clear_pending_handoff_locked();
+    // 发布零速并清零上一帧 MPC 速度状态。
+    void publish_zero_cmd();
 
 private:
     control::Mpc<control::MaSplineTrajectoryInterface> mpc_;
     control::FoldGuard fold_guard_;
     std::shared_ptr<control::MaSplineTrajectoryInterface> pending_traj_;
     uint64_t pending_traj_gen_ = 0;
-    uint64_t active_traj_gen_ = 0;
+    uint64_t pending_traj_task_gen_ = 0; // 待交接轨迹所属任务代次
+    uint64_t active_traj_gen_ = 0; // 控制组已处理的交接序号（接受/拒绝/撤销均推进）
+    uint64_t active_traj_task_gen_ = 0; // 活动轨迹所属任务代次，0 表示无活动轨迹
+    bool zero_cmd_required_ = false; // 任务结束/抢占/超时撤销后无新有效轨迹时持续发零速
     std::shared_ptr<control::MaSplineTrajectoryInterface> ma_traj_interface_;
     double t_track_ = 0.0;
     std::optional<double> last_fold_cmd_pub_sec_;

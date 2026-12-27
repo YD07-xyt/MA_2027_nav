@@ -43,9 +43,14 @@ public:
     // 感知输入与更新。stamp_sec 为消息事件时间（s）；缺省 NaN 时按本地接收时间处理，
     // 保持既有单参数调用方完全兼容。
     auto update_odom(const rog_map::Pose& pose, double stamp_sec = std::numeric_limits<double>::quiet_NaN()) -> void;
+    // 使旧地图里程计与待处理点云帧立即失效，直到收到新的有效里程计（供 ROS 拒绝无效里程计时调用）。
+    auto invalidate_odom() -> void;
     auto
     update_cloud(const rog_map::PointCloud& cloud, double stamp_sec = std::numeric_limits<double>::quiet_NaN()) -> void;
     auto update_map() -> void;
+    // 串行点云回调专用，独占消费本帧（不与分步入口交错）。仅有效观测被感知处理时返回 true；
+    // 无有效位姿、不同步或无有效点不刷新就绪时间。返回值不表示占据发生变化。
+    auto process_cloud(rog_map::PointCloud&& cloud, double stamp_sec) -> bool;
 
     // 确认地图覆盖世界坐标点 world_pt：
     // - MAPPING 模式若越界则尝试按块扩图（受 max_map_size 限制）；
@@ -108,6 +113,7 @@ public:
     auto get_config() const -> rog_map::Config;
 
 private:
+    auto consume_frame() -> bool;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

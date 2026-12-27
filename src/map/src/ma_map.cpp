@@ -7,7 +7,9 @@
 namespace ma_map {
 
 struct MaMap::Impl {
-    explicit Impl(const std::string& cfg_path): cfg(cfg_path), perception(cfg), layered_map(makeLayeredConfig(cfg)) {}
+    explicit Impl(const std::string& cfg_path):
+        perception(rog_map::Config(cfg_path)),
+        layered_map(makeLayeredConfig(perception.getConfig())) {}
 
     static auto makeLayeredConfig(const rog_map::Config& c) -> LayeredMap::Config {
         LayeredMap::Config lc;
@@ -24,7 +26,6 @@ struct MaMap::Impl {
         return lc;
     }
 
-    rog_map::Config cfg;
     LocalPerceptionPipeline perception;
     LayeredMap layered_map;
 };
@@ -56,19 +57,33 @@ auto MaMap::update_odom(const rog_map::Pose& pose, double stamp_sec) -> void {
     impl_->perception.updateOdom(pose, stamp_sec);
 }
 
+auto MaMap::invalidate_odom() -> void {
+    impl_->perception.invalidateOdom();
+}
+
 auto MaMap::update_cloud(const rog_map::PointCloud& cloud, double stamp_sec) -> void {
     impl_->perception.updateCloud(cloud, stamp_sec);
 }
 
 auto MaMap::update_map() -> void {
+    consume_frame();
+}
+
+auto MaMap::process_cloud(rog_map::PointCloud&& cloud, double stamp_sec) -> bool {
+    return impl_->perception.updateCloud(std::move(cloud), stamp_sec) && consume_frame();
+}
+
+auto MaMap::consume_frame() -> bool {
     const StaticNavContext static_ctx = (impl_->layered_map.mode() == MapMode::NAVIGATION)
         ? impl_->layered_map.getStaticNavContext()
         : StaticNavContext {};
-    auto frame = impl_->perception.processPendingFrame(static_ctx);
-    if (!frame.has_value()) {
-        return;
+    bool observed = false;
+    auto frame = impl_->perception.processPendingFrame(static_ctx, observed);
+    if (frame) {
+        impl_->layered_map.updateFromPerception(*frame);
+        impl_->perception.storeTerrain(std::move(frame->obstacle_cells));
     }
-    impl_->layered_map.updateFromPerception(*frame);
+    return observed;
 }
 
 auto MaMap::ensure_covers(const Eigen::Vector2d& world_pt) -> bool {
@@ -86,7 +101,9 @@ auto MaMap::load_static_map(std::string_view map_path) -> tl::expected<LoadRepor
 auto MaMap::save_explored_map(std::string_view output_path, const std::optional<SaveOptions>& options) const
     -> tl::expected<SaveReport, std::string> {
     if (impl_->layered_map.mode() == MapMode::MAPPING && impl_->perception.hasOnlineMappingData()) {
-        auto built = impl_->perception.buildGlobalStaticMap();
+        auto result = impl_->perception.buildGlobalStaticMap();
+        if (!result) return tl::make_unexpected(result.error());
+        const auto& built = *result;
         if (built.has_value() && built->geometry.isValid()) {
             const SaveOptions effective_opts = options.value_or(impl_->layered_map.defaultSaveOptions());
             return MapIO::save(output_path, built->geometry, built->cells, effective_opts, &built->terrain_prior);

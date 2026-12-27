@@ -132,6 +132,14 @@ auto LocalPerceptionPipeline::updateOdom(const rog_map::Pose& pose, double stamp
     const double now_sec = clock_.nowSec();
     const bool is_event = std::isfinite(stamp_sec) && stamp_sec > 0.0;
     std::lock_guard<std::mutex> lock(input_mtx_);
+    const double norm_sq = pose.second.squaredNorm();
+    if (!pose.first.allFinite() || !pose.second.coeffs().allFinite() || !std::isfinite(norm_sq) || norm_sq <= 1e-12) {
+        odom_rcv_ = false;
+        unfinished_frame_cnt_ = 0;
+        pending_cloud_stamp_sec_ = -1.0;
+        dynamic_stvl_.interruptEvidence();
+        return;
+    }
     odom_pose_ = pose;
     odom_rcv_ = true;
     odom_stamp_is_event_ = is_event;
@@ -139,7 +147,15 @@ auto LocalPerceptionPipeline::updateOdom(const rog_map::Pose& pose, double stamp
     odom_rx_sec_ = now_sec;
 }
 
-auto LocalPerceptionPipeline::updateCloud(const rog_map::PointCloud& cloud, double stamp_sec) -> void {
+auto LocalPerceptionPipeline::invalidateOdom() -> void {
+    std::lock_guard<std::mutex> lock(input_mtx_);
+    odom_rcv_ = false;
+    unfinished_frame_cnt_ = 0;
+    pending_cloud_stamp_sec_ = -1.0;
+    dynamic_stvl_.interruptEvidence();
+}
+
+auto LocalPerceptionPipeline::updateCloud(rog_map::PointCloud cloud, double stamp_sec) -> bool {
     const double now_sec = clock_.nowSec();
     const bool cloud_is_event = std::isfinite(stamp_sec) && stamp_sec > 0.0;
     bool no_odom = false;
@@ -158,26 +174,30 @@ auto LocalPerceptionPipeline::updateCloud(const rog_map::PointCloud& cloud, doub
             if (!std::isfinite(age) || age > cfg_.odom_timeout || age < -cfg_.odom_timeout) {
                 timed_out = true;
             } else {
-                cloud_ = cloud;
+                cloud_ = std::move(cloud);
                 pc_pose_ = odom_pose_;
-                pending_cloud_stamp_sec_ = cloud_is_event ? stamp_sec : now_sec;
+                pending_cloud_stamp_sec_ = cloud_is_event ? stamp_sec : -1.0;
                 ++unfinished_frame_cnt_;
                 map_empty_ = false;
             }
         }
     }
     if (no_odom) {
+        dynamic_stvl_.interruptEvidence();
         logger::warn(logger::MaMap, "No odom received, skip cloud callback.");
-        return;
+        return false;
     }
     if (timed_out) {
+        dynamic_stvl_.interruptEvidence();
         logger::warn(logger::MaMap, "Odom timeout, skip cloud callback.");
-        return;
+        return false;
     }
+    return true;
 }
 
-auto LocalPerceptionPipeline::processPendingFrame(const StaticNavContext& static_ctx
-) -> std::optional<LocalTerrainFrame> {
+auto LocalPerceptionPipeline::processPendingFrame(const StaticNavContext& static_ctx, bool& observed)
+    -> std::optional<LocalTerrainFrame> {
+    observed = false;
     int pending = 0;
     bool empty = true;
     double pending_stamp_sec = 0.0;
@@ -210,12 +230,20 @@ auto LocalPerceptionPipeline::processPendingFrame(const StaticNavContext& static
         logger::warn(logger::MaMap, "Unfinished frame cnt > 1, the map may not work in real-time");
     }
 
+    const SensorPose sp = sensor_model_.computePose(scratch_pose_.first, scratch_pose_.second);
+    const MapMode cur_mode = static_cast<MapMode>(mode_.load(std::memory_order_acquire));
+    const SensorModel::Config& scfg = sensor_model_.config();
+    const double sensor_min_r_sq = scfg.min_range * scfg.min_range;
+    const double sensor_max_r_sq = scfg.max_range * scfg.max_range;
+    const bool pose_valid = sp.p_base_w.allFinite() && sp.p_lidar_w.allFinite();
+
     scratch_pts_.clear();
     if (scratch_pts_.capacity() < scratch_pc_.size()) {
         scratch_pts_.reserve(scratch_pc_.size());
     }
     const int stride = std::max(1, cfg_.point_filt_num);
     const bool filter_intensity = (cfg_.intensity_thresh > 0);
+    bool has_valid_nav_point = false;
     for (size_t i = 0; i < scratch_pc_.size(); i += static_cast<size_t>(stride)) {
         const auto& pt = scratch_pc_.points[i];
         if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) {
@@ -224,11 +252,15 @@ auto LocalPerceptionPipeline::processPendingFrame(const StaticNavContext& static
         if (filter_intensity && pt.intensity < static_cast<float>(cfg_.intensity_thresh)) {
             continue;
         }
-        scratch_pts_.emplace_back(static_cast<double>(pt.x), static_cast<double>(pt.y), static_cast<double>(pt.z));
+        const Eigen::Vector3d pw(static_cast<double>(pt.x), static_cast<double>(pt.y), static_cast<double>(pt.z));
+        scratch_pts_.push_back(pw);
+        if (cur_mode == MapMode::NAVIGATION && !has_valid_nav_point && pose_valid && !sensor_model_.isSelfHit(pw, sp)) {
+            const double r_sq = sp.worldToLidar(pw).squaredNorm();
+            if (r_sq >= sensor_min_r_sq && r_sq <= sensor_max_r_sq) {
+                has_valid_nav_point = true;
+            }
+        }
     }
-
-    const SensorPose sp = sensor_model_.computePose(scratch_pose_.first, scratch_pose_.second);
-    const MapMode cur_mode = static_cast<MapMode>(mode_.load(std::memory_order_acquire));
     const uint8_t viz_mask = viz_capture_mask_.load(std::memory_order_acquire);
     const bool want_filtered = (viz_mask & kVizCaptureFiltered) != 0U;
     const bool want_dynamic_3d = (viz_mask & kVizCaptureDynamic3d) != 0U;
@@ -242,8 +274,28 @@ auto LocalPerceptionPipeline::processPendingFrame(const StaticNavContext& static
             sensor_model_,
             /*build_local_preview=*/true,
             /*preview_cloud=*/nullptr,
+            want_filtered ? &scratch_filtered_cloud_ : nullptr,
+            &observed
+        );
+        if (!observed) {
+            frame.reset();
+        }
+    } else if (!has_valid_nav_point) {
+        // 同步空/全无效证据帧只推进 STVL 时间衰减并打断穿透计数，不新增障碍、不刷新有效帧；
+        // 倾角暂停由 STVL 保冻结并返回空帧，此处不向地图层回写。
+        frame = dynamic_stvl_.update(
+            std::span<const Eigen::Vector3d> {},
+            sp,
+            scratch_pose_.second,
+            sensor_model_,
+            static_ctx,
+            pending_stamp_sec,
+            want_dynamic_3d ? &scratch_dynamic_3d_ : nullptr,
             want_filtered ? &scratch_filtered_cloud_ : nullptr
         );
+        if (dynamic_stvl_.tiltHeld()) {
+            frame.reset();
+        }
     } else {
         frame = dynamic_stvl_.update(
             scratch_pts_,
@@ -255,12 +307,9 @@ auto LocalPerceptionPipeline::processPendingFrame(const StaticNavContext& static
             want_dynamic_3d ? &scratch_dynamic_3d_ : nullptr,
             want_filtered ? &scratch_filtered_cloud_ : nullptr
         );
-    }
-
-    if (frame.has_value()) {
-        {
-            std::lock_guard<std::mutex> lock(terrain_mtx_);
-            last_terrain_map_ = frame->obstacle_cells;
+        observed = !dynamic_stvl_.tiltHeld();
+        if (!observed) {
+            frame.reset();
         }
     }
     const bool publish_filtered = want_filtered && (frame.has_value() || !scratch_filtered_cloud_.empty());
@@ -282,6 +331,11 @@ auto LocalPerceptionPipeline::processPendingFrame(const StaticNavContext& static
         }
     }
     return frame;
+}
+
+auto LocalPerceptionPipeline::storeTerrain(utils::vec_E<utils::Vec3f>&& cells) -> void {
+    std::lock_guard<std::mutex> lock(terrain_mtx_);
+    last_terrain_map_.swap(cells);
 }
 
 auto LocalPerceptionPipeline::getLastTerrainMap() const -> utils::vec_E<utils::Vec3f> {

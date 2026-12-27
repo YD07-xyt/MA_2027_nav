@@ -916,8 +916,12 @@ auto OnlineTerrainMapper::integrateFrame(
     const SensorModel& sensor,
     bool build_local_preview,
     std::vector<Eigen::Vector3f>* preview_cloud,
-    std::vector<Eigen::Vector3f>* filtered_cloud
+    std::vector<Eigen::Vector3f>* filtered_cloud,
+    bool* observed
 ) -> std::optional<LocalTerrainFrame> {
+    if (observed != nullptr) {
+        *observed = false;
+    }
     if (filtered_cloud != nullptr) {
         filtered_cloud->clear();
     }
@@ -965,44 +969,9 @@ auto OnlineTerrainMapper::integrateFrame(
         }
         const uint32_t cur_frame = frame_seq_;
         bool terrain_state_changed = false;
+        bool has_observation = false;
 
-        // 2. 更新车底脚印地面高度（弥合 Mid-360 上仰安装导致的车底盲区）
-        const float fp_z = static_cast<float>(pose.p_base_w.z() - cfg_.footprint_ground_offset);
-        if (std::isfinite(fp_z) && cfg_.footprint_radius > 0.0) {
-            const int r_cells = std::max(0, static_cast<int>(std::ceil(cfg_.footprint_radius * inv_res_)));
-            const double r_sq = cfg_.footprint_radius * cfg_.footprint_radius;
-            const int32_t cx = static_cast<int32_t>(std::floor(pose.p_base_w.x() * inv_res_));
-            const int32_t cy = static_cast<int32_t>(std::floor(pose.p_base_w.y() * inv_res_));
-            for (int dx = -r_cells; dx <= r_cells; ++dx) {
-                for (int dy = -r_cells; dy <= r_cells; ++dy) {
-                    const int32_t vx = cx + dx;
-                    const int32_t vy = cy + dy;
-                    const double wx = (static_cast<double>(vx) + 0.5) * cfg_.resolution;
-                    const double wy = (static_cast<double>(vy) + 0.5) * cfg_.resolution;
-                    const double ddx = wx - pose.p_base_w.x();
-                    const double ddy = wy - pose.p_base_w.y();
-                    if (ddx * ddx + ddy * ddy > r_sq) {
-                        continue;
-                    }
-                    const uint64_t key = packXY(vx, vy);
-                    const auto it = footprint_ground_.find(key);
-                    if (it == footprint_ground_.end()) {
-                        footprint_ground_.emplace(key, fp_z);
-                        terrain_state_changed = true;
-                    } else {
-                        const float prev_fp = it->second;
-                        const float next_fp =
-                            (std::abs(fp_z - prev_fp) > 0.15f) ? fp_z : (0.7f * prev_fp + 0.3f * fp_z);
-                        it->second = next_fp;
-                        if (std::abs(next_fp - prev_fp) > 1e-4f) {
-                            terrain_state_changed = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. 写入静态占据命中（严格截断在 trust_range 内）并收集按目标体素去重后的扫空射线端点（最远到 clear_range）
+        // 2. 写入静态占据命中（严格截断在 trust_range 内）并收集按目标体素去重后的扫空射线端点（最远到 clear_range）
         const double trust_r_sq = cfg_.trust_range * cfg_.trust_range;
         const double min_r_sq = sensor.config().min_range * sensor.config().min_range;
         const double clear_r_sq = cfg_.clear_range * cfg_.clear_range;
@@ -1054,6 +1023,7 @@ auto OnlineTerrainMapper::integrateFrame(
             if (!want_ray && !want_hit) {
                 continue;
             }
+            has_observation = true;
 
             const int32_t vx = static_cast<int32_t>(std::floor(pw.x() * inv_res_));
             const int32_t vy = static_cast<int32_t>(std::floor(pw.y() * inv_res_));
@@ -1175,6 +1145,50 @@ auto OnlineTerrainMapper::integrateFrame(
                             {
                                 terrain_state_changed = true;
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (observed != nullptr) {
+            *observed = has_observation;
+            if (!has_observation) {
+                --frame_seq_;
+                return std::nullopt;
+            }
+        }
+
+        // 3. 更新车底脚印地面高度（弥合 Mid-360 上仰安装导致的车底盲区；仅真实观测帧写入）
+        const float fp_z = static_cast<float>(pose.p_base_w.z() - cfg_.footprint_ground_offset);
+        if (std::isfinite(fp_z) && cfg_.footprint_radius > 0.0) {
+            const int r_cells = std::max(0, static_cast<int>(std::ceil(cfg_.footprint_radius * inv_res_)));
+            const double r_sq = cfg_.footprint_radius * cfg_.footprint_radius;
+            const int32_t cx = static_cast<int32_t>(std::floor(pose.p_base_w.x() * inv_res_));
+            const int32_t cy = static_cast<int32_t>(std::floor(pose.p_base_w.y() * inv_res_));
+            for (int dx = -r_cells; dx <= r_cells; ++dx) {
+                for (int dy = -r_cells; dy <= r_cells; ++dy) {
+                    const int32_t vx = cx + dx;
+                    const int32_t vy = cy + dy;
+                    const double wx = (static_cast<double>(vx) + 0.5) * cfg_.resolution;
+                    const double wy = (static_cast<double>(vy) + 0.5) * cfg_.resolution;
+                    const double ddx = wx - pose.p_base_w.x();
+                    const double ddy = wy - pose.p_base_w.y();
+                    if (ddx * ddx + ddy * ddy > r_sq) {
+                        continue;
+                    }
+                    const uint64_t key = packXY(vx, vy);
+                    const auto it = footprint_ground_.find(key);
+                    if (it == footprint_ground_.end()) {
+                        footprint_ground_.emplace(key, fp_z);
+                        terrain_state_changed = true;
+                    } else {
+                        const float prev_fp = it->second;
+                        const float next_fp =
+                            (std::abs(fp_z - prev_fp) > 0.15f) ? fp_z : (0.7f * prev_fp + 0.3f * fp_z);
+                        it->second = next_fp;
+                        if (std::abs(next_fp - prev_fp) > 1e-4f) {
+                            terrain_state_changed = true;
                         }
                     }
                 }
@@ -1423,7 +1437,8 @@ auto OnlineTerrainMapper::extractStaticVoxelCloud(
     return rev;
 }
 
-auto OnlineTerrainMapper::buildGlobalStaticMap() const -> std::optional<StaticTerrainBuilder::BuildResult> {
+auto OnlineTerrainMapper::buildStaticMapImpl(bool enforce_bounds, double max_size_x, double max_size_y) const
+    -> tl::expected<std::optional<StaticTerrainBuilder::BuildResult>, std::string> {
     StaticTerrainBuilder::VoxelColumnGrid global_grid;
     {
         std::lock_guard<std::mutex> lock(mtx_);
@@ -1480,16 +1495,60 @@ auto OnlineTerrainMapper::buildGlobalStaticMap() const -> std::optional<StaticTe
         }
 
         if (!has_any) {
-            return std::nullopt;
+            return std::optional<StaticTerrainBuilder::BuildResult> {};
+        }
+
+        const int64_t nx64 = static_cast<int64_t>(max_vx) - static_cast<int64_t>(min_vx) + 1;
+        const int64_t ny64 = static_cast<int64_t>(max_vy) - static_cast<int64_t>(min_vy) + 1;
+        if (nx64 <= 0 || ny64 <= 0 || nx64 > std::numeric_limits<int>::max() || ny64 > std::numeric_limits<int>::max())
+        {
+            return tl::make_unexpected("Static map export size overflows grid geometry");
+        }
+        if (enforce_bounds) {
+            if (!std::isfinite(max_size_x) || !std::isfinite(max_size_y) || max_size_x <= 0.0 || max_size_y <= 0.0) {
+                return tl::make_unexpected("Static map export rejected: invalid grid_map max_map_size");
+            }
+            const double max_cells_x = std::floor(max_size_x * inv_res_ + 1e-9);
+            const double max_cells_y = std::floor(max_size_y * inv_res_ + 1e-9);
+            if (static_cast<double>(nx64) > max_cells_x || static_cast<double>(ny64) > max_cells_y) {
+                return tl::make_unexpected(
+                    "Static map export exceeds grid_map max_map_size: extent " + std::to_string(nx64) + "x"
+                    + std::to_string(ny64) + " cells (" + std::to_string(static_cast<double>(nx64) * cfg_.resolution)
+                    + "x" + std::to_string(static_cast<double>(ny64) * cfg_.resolution) + " m) > limit "
+                    + std::to_string(max_size_x) + "x" + std::to_string(max_size_y) + " m"
+                );
+            }
+        }
+        const uint64_t total_cols = static_cast<uint64_t>(nx64) * static_cast<uint64_t>(ny64);
+        if (total_cols > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+            return tl::make_unexpected("Static map export cell count exceeds INT_MAX");
+        }
+        constexpr uint64_t kMinBytesPerColumn =
+            sizeof(StaticTerrainBuilder::SpanList) * 2U + sizeof(float) + sizeof(CellState) + sizeof(float) * 2U;
+        if (total_cols > std::numeric_limits<size_t>::max() / kMinBytesPerColumn) {
+            return tl::make_unexpected("Static map export size overflows dense allocation");
         }
 
         global_grid = extractColumnGridLocked(min_vx, max_vx, min_vy, max_vy);
     }
 
     if (!global_grid.geometry.isValid()) {
+        return std::optional<StaticTerrainBuilder::BuildResult> {};
+    }
+    return std::optional<StaticTerrainBuilder::BuildResult> {builder_.build(global_grid)};
+}
+
+auto OnlineTerrainMapper::buildGlobalStaticMap() const -> std::optional<StaticTerrainBuilder::BuildResult> {
+    auto result = buildStaticMapImpl(false, 0.0, 0.0);
+    if (!result || !result->has_value()) {
         return std::nullopt;
     }
-    return builder_.build(global_grid);
+    return std::move(**result);
+}
+
+auto OnlineTerrainMapper::buildBoundedStaticMap(double max_size_x, double max_size_y) const
+    -> tl::expected<std::optional<StaticTerrainBuilder::BuildResult>, std::string> {
+    return buildStaticMapImpl(true, max_size_x, max_size_y);
 }
 
 auto OnlineTerrainMapper::hasData() const -> bool {

@@ -52,6 +52,12 @@ public:
     auto set_param(const PlannerConfig& planner_config) -> void;
     // 注入时钟源（仿真/回放跟随 /clock，离线测试可注入 ManualClock；默认 steady_clock）。
     auto set_clock(utils::Clock clock) -> void;
+    // 请求下一次 plan() 丢弃已提交轨迹缓存并强制完整重规划（仅用于同任务代次超时恢复/重试）。
+    // 保留已确认目标与多点当前进度；若下次传入不同目标仍按新任务处理。由调用 plan() 的线程调用。
+    auto request_replan() -> void;
+    // 开始新任务代次：清空轨迹缓存、目标缓存与多点进度并回到 IDLE，下一次 plan() 完整重新规划。
+    // 不修改配置与时钟；由调用 plan() 的线程调用。
+    auto reset_task() -> void;
 
     //init 2
     explicit FsmReplan(const PlannerConfig& planner_config);
