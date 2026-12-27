@@ -108,3 +108,5 @@ target_link_libraries(static_map_builder PUBLIC
     ${PCL_LIBRARIES}
 )
 target_link_libraries(static_map_builder PRIVATE ${OpenCV_LIBS})
+
+add_test(NAME nav_pipeline_sanity COMMAND bench_nav_pipeline --sanity-only)

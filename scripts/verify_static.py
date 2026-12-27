@@ -4,6 +4,7 @@
 import argparse
 from collections import Counter
 import difflib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,11 +12,112 @@ import re
 import shutil
 import subprocess
 import sys
+import unittest
 import xml.etree.ElementTree as ET
 
 from check_boundaries import (CPP_SUFFIXES, ROOT, collect, compare_baseline, local_file)
+from check_docs import check_docs
 
 BASELINE = ROOT / "scripts/static_baseline.json"
+REQUIRED_TOOL_TESTS = (
+    "test_static_workflow.StaticWorkflowTest.test_default_static_is_read_only_and_does_not_execute_launch",
+    "test_compare_bench.CompareBenchTest.test_compare_aggregates_and_unit_normalization",
+    "test_run_bench.RunBenchTest.test_default_run_writes_enriched_report",
+)
+
+
+def missing_baseline_entries(findings, baseline):
+    remaining = Counter(baseline)
+    for finding in findings:
+        if remaining[finding["key"]] > 0:
+            remaining[finding["key"]] -= 1
+    return [{"key": key, "count": count}
+            for key, count in sorted(remaining.items()) if count > 0]
+
+
+def flatten_suite(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from flatten_suite(item)
+        else:
+            yield item
+
+
+class RecordingTestResult(unittest.TextTestResult):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.successful_ids = set()
+
+    def addSuccess(self, test):
+        self.successful_ids.add(test.id())
+        super().addSuccess(test)
+
+
+def run_tool_tests():
+    tests_dir = local_file(ROOT, "scripts/tests")
+    if not tests_dir.is_dir():
+        raise ValueError("no verification tool tests found")
+    added = []
+    for path in (local_file(ROOT, "scripts"), tests_dir):
+        value = str(path)
+        if value not in sys.path:
+            sys.path.insert(0, value)
+            added.append(value)
+    previous_cwd = Path.cwd()
+    try:
+        os.chdir(ROOT)
+        suite = unittest.defaultTestLoader.discover(
+            str(tests_dir), pattern="test_*.py", top_level_dir=str(tests_dir))
+        collected = {test.id() for test in flatten_suite(suite)}
+        missing = [test_id for test_id in REQUIRED_TOOL_TESTS if test_id not in collected]
+        if missing:
+            raise ValueError("required verification tool tests not collected: " + ", ".join(missing))
+        result = unittest.TextTestRunner(
+            verbosity=1, resultclass=RecordingTestResult).run(suite)
+    finally:
+        os.chdir(previous_cwd)
+        for value in added:
+            if value in sys.path:
+                sys.path.remove(value)
+    not_succeeded = [test_id for test_id in REQUIRED_TOOL_TESTS
+                     if test_id not in result.successful_ids]
+    if not_succeeded:
+        raise ValueError("required verification tool tests did not succeed: "
+                         + ", ".join(not_succeeded))
+    if result.testsRun == 0:
+        raise ValueError("no verification tool tests executed")
+    if not result.wasSuccessful():
+        raise ValueError("verification tool tests failed")
+
+
+def valid_baseline_text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def local_report_path(report):
+    if not isinstance(report, str) or not report.strip():
+        raise ValueError("report path must be under .cache/verify/")
+    path = local_file(ROOT, report)
+    path.relative_to(ROOT / ".cache/verify")
+    return path
+
+
+def write_report(path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def workspace_digest(revision, paths):
+    digest = hashlib.sha256()
+    digest.update(b"revision\0" + revision.encode("utf-8") + b"\n")
+    unique = {}
+    for path in paths:
+        relative = path.relative_to(ROOT).as_posix()
+        unique[relative] = path
+    for relative in sorted(unique):
+        data = unique[relative].read_bytes()
+        digest.update(relative.encode("utf-8") + b"\0" + hashlib.sha256(data).digest() + b"\n")
+    return digest.hexdigest()
 
 
 def run(args, **kwargs):
@@ -89,10 +191,26 @@ def main():
     parser.add_argument("--write-baseline", metavar="REASON", help="explicitly record current heuristic debt")
     parser.add_argument("--format", nargs="+", metavar="FILE", help="explicitly format named NAV C++ files")
     args = parser.parse_args()
+    verification = args.static_only or args.full_scan or args.report is not None
+    if args.format and (verification or args.write_baseline is not None):
+        parser.error("--format cannot be combined with verification options")
+    if args.write_baseline is not None and verification:
+        parser.error("--write-baseline cannot be combined with verification options")
+    if args.write_baseline is not None and not args.write_baseline.strip():
+        parser.error("--write-baseline requires a non-blank reason")
+    report = None
+    if args.report is not None:
+        report = local_report_path(args.report)
+        write_report(report, {
+            "status": "NOT_VERIFIED",
+            "scope": "full" if args.full_scan else "incremental",
+            "revision": None,
+            "workspace_digest": None,
+            "runtime_tests": "NOT_VERIFIED",
+            "build": "NOT_VERIFIED",
+        })
     if not (ROOT / ".git").exists():
         raise ValueError("NAV root must contain its own .git; parent repository discovery is disabled")
-    if args.format and (args.static_only or args.full_scan or args.report or args.write_baseline):
-        parser.error("--format cannot be combined with verification options")
     executable = require_format()
     if args.format:
         paths = [local_file(ROOT, path) for path in args.format]
@@ -106,11 +224,11 @@ def main():
     files, errors, findings = collect(ROOT)
     git_bytes("status", "--porcelain")  # Root must be a usable Git repository.
     revision = git_bytes("log", "-1", "--format=%H").decode().strip()
-    if args.write_baseline:
+    if args.write_baseline is not None:
         local_file(ROOT, BASELINE)
         if errors:
             raise ValueError("syntax errors cannot be baselined: " + "\n".join(errors))
-        payload = {"schema": 1, "revision": revision, "reason": args.write_baseline,
+        payload = {"schema": 1, "revision": revision, "reason": args.write_baseline.strip(),
                    "entries": dict(Counter(item["key"] for item in findings)), "findings": findings}
         BASELINE.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         print(f"Recorded {len(findings)} heuristic findings in scripts/static_baseline.json; no format/syntax exemptions.")
@@ -119,9 +237,12 @@ def main():
     baseline = json.loads(BASELINE.read_text())
     if (baseline.get("schema") != 1 or not isinstance(baseline.get("entries"), dict)
             or any(not isinstance(value, int) or value < 1 for value in baseline["entries"].values())
-            or not baseline.get("reason") or not baseline.get("revision")):
+            or not valid_baseline_text(baseline.get("reason"))
+            or not valid_baseline_text(baseline.get("revision"))):
         raise ValueError("invalid baseline schema")
     new = compare_baseline(findings, baseline["entries"])
+    missing = missing_baseline_entries(findings, baseline["entries"])
+    doc_paths, doc_errors = check_docs(ROOT)
     format_errors, historical = [], 0
     for path in files:
         if path.suffix in CPP_SUFFIXES:
@@ -130,32 +251,38 @@ def main():
             historical += old
     # Parse Python without executing launch/doc extraction or generating bytecode.
     import ast
-    for path in sorted((ROOT / "scripts").rglob("*.py")):
+    script_paths = sorted((ROOT / "scripts").rglob("*.py"))
+    for path in script_paths:
         local_file(ROOT, path)
         ast.parse(path.read_text(), filename=str(path))
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-    if not list((ROOT / "scripts/tests").glob("test_*.py")):
-        raise ValueError("no verification tool tests found")
-    run([sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests", "-p", "test_*.py"], env=env)
+    run_tool_tests()
+    digest = workspace_digest(revision, [*files, *doc_paths, *script_paths,
+                                         BASELINE, ROOT / ".clang-format"])
     blocked_findings = findings if args.full_scan else new
-    passed = not errors and not format_errors and not blocked_findings
+    passed = not errors and not doc_errors and not format_errors and not blocked_findings
     result = {"status": "PASS" if passed else "NEEDS_FIX", "scope": "full" if args.full_scan else "incremental",
-              "revision": revision, "scanned_files": len(files), "syntax_errors": errors,
-              "heuristic_findings": findings, "new_findings": new, "format_errors": format_errors,
+              "revision": revision, "workspace_digest": digest, "scanned_files": len(files),
+              "docs_checked": len(doc_paths), "syntax_errors": errors, "doc_errors": doc_errors,
+              "heuristic_findings": findings, "new_findings": new,
+              "missing_baseline": missing, "format_errors": format_errors,
               "historical_format_replacements_in_changed_files": historical,
               "runtime_tests": "NOT_VERIFIED", "build": "NOT_VERIFIED"}
-    print(f"Scanned {len(files)} NAV files; heuristic debt={len(findings)}, new={len(new)}, format failures={len(format_errors)}")
+    print(f"Scanned {len(files)} NAV files; docs checked={len(doc_paths)}; heuristic debt={len(findings)}, "
+          f"new={len(new)}, missing baseline={sum(item['count'] for item in missing)}, "
+          f"format failures={len(format_errors)}, doc failures={len(doc_errors)}")
     print(f"Heuristic baseline: {baseline['revision']}; {baseline['reason']}")
-    for error in errors + format_errors[:30]:
+    print(f"Workspace digest: {digest}")
+    if missing:
+        print("Baseline entries no longer observed (baseline not modified):")
+        for item in missing[:30]:
+            print(f"  {item['key']} x{item['count']}")
+    for error in errors + doc_errors + format_errors[:30]:
         print(error)
     for finding in findings[:30]:
         state = "NEW" if finding in new else "BASELINE"
         print(f"[{state}] {finding['path']}:{finding['line']}: {finding['rule']}: {finding['code']}")
-    if args.report:
-        path = local_file(ROOT, args.report)
-        path.relative_to(ROOT / ".cache/verify")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+    if report is not None:
+        write_report(report, result)
     print(f"{result['status']}: {result['scope']} static gate only; build/runtime/sanitizers NOT_VERIFIED.")
     return 0 if passed else 1
 

@@ -1,6 +1,6 @@
 # NAV 开发工作流
 
-根 [AGENTS.md](../AGENTS.md) 管工作区、授权与比赛逻辑限制；本文件统一执行顺序、记录和交付。参考其他项目时，以 NAV 实际入口与验证能力为准。
+根 [AGENTS.md](../AGENTS.md) 与上级规范管工作区、授权与比赛逻辑限制（本仓库不设独立常驻授权）；本文件统一执行顺序、记录和交付。参考其他项目时，以 NAV 实际入口与验证能力为准；测试可信度按 [测试规则](rules/testing.md)。
 
 ## 1. 事实与范围
 
@@ -20,15 +20,7 @@
 
 按周边风格最小修改。文档、注释、格式等低影响修改不强制新增测试；算法、状态或工具行为变化选择能观察输入/输出和失败行为的场景。
 
-静态入口：
-
-```bash
-./scripts/verify.sh --static-only
-# 如需保存报告：
-./scripts/verify.sh --static-only --report .cache/verify/latest.json
-```
-
-默认 `./scripts/verify.sh` 与 `--static-only` 均不构建。当前 `--with-ros2`、`--tsan`、`--benchmark`、`--build` 均被拒绝；不能照搬参考项目的完整验证命令。工具范围与存量基线见 [TOOLCHAIN.md](TOOLCHAIN.md)。
+静态检查使用 `./scripts/verify.sh`（默认增量、无构建；选项、报告范围、工具范围与存量基线见 [TOOLCHAIN.md](TOOLCHAIN.md)）。静态入口不提供构建或动态验证，不能照搬参考项目的完整验证命令。
 
 | 修改类型 | 证据要求 |
 | :--- | :--- |
@@ -42,45 +34,17 @@
 
 ### 改前/改后基准对比（核心代码必选）
 
-按根 [AGENTS.md](../AGENTS.md) 离线基准常驻授权，修改 `src/map/**`、`src/planner/**`、`src/utils/**` 的算法、数据结构、并发、内存或核心逻辑（以及基准程序自身）时，遵循 **先测基线 → 改代码 → 再测对比** 闭环：
+按 [AGENTS.md](../AGENTS.md) 授权边界执行；构建、采集与严格比较命令、协议/报告字段及工具限制统一见 [TOOLCHAIN.md](TOOLCHAIN.md)。流程：
 
-1. **改前采集基线（修改任何源码之前）**：
+1. **改前采集**：修改任何源码前，在授权下按 TOOLCHAIN 使用 `scripts/run_bench.py` 采集改前报告；默认 5 次重复（`--repetitions 5`），记录 filter 与唯一报告路径。
+2. **实施修改与静态检查**：完成最小改动后执行静态检查。
+3. **改后采集**：使用同一机器、同一 filter、同一协议和 5 次重复采集改后报告。
+4. **严格对比与回退核查**：使用严格模式比较改前/改后报告；严格模式返回不可比、无效、样本不完整或非 `PASS` 均不能验收，历史/旧格式报告只能在普通模式作参考，不能替代严格验收。严格模式下不得在比较时另加 `--filter`（工具会拒绝）；需要子集时在采集阶段对前后使用同一 filter 并写入协议。默认阈值下 `>= 5%` 的回退必须核查原因，在回复与事后记录中如实报告，不得调大阈值、修改报告或跳过用例掩盖；必要时标 `NEEDS_FIX`。
+5. **异常与范围**：自检失败、采集失败或未获许可不得声称基准通过，未执行标记 `NOT_VERIFIED`；接口变化需同步基准时，改前基线在原接口采集并在交付说明接口差异。仅文档、注释、纯格式、静态脚本、未触及核心路径的 ROS 壳层改动，基准对比标记 `N/A`。
 
-```bash
-mkdir -p .cache/bench
-cmake --build build/ma_nav --target bench_nav_pipeline -j
-./build/ma_nav/src/test/bench_nav_pipeline \
-  --benchmark_repetitions=5 \
-  --benchmark_out=.cache/bench/<task>_before.json \
-  --benchmark_out_format=json
-```
+授权按 [AGENTS.md](../AGENTS.md) 与上级规范；缺依赖、未授权及未接入项标记 `NOT_VERIFIED`，不擅自安装依赖或修改环境来掩盖失败。构建若获授权，记录具体命令、范围、结果与关键失败日志，区分本次引入和已有问题；无法归因时写明。
 
-局部模块改动可加 `--benchmark_filter="GridMap|MaMap"` 等前缀筛选（改前与改后必须使用完全相同的 filter 与 repetitions）。
-
-2. **实施修改与静态检查**：完成最小改动后运行 `./scripts/verify.sh --static-only`。
-3. **改后重跑并对比**：
-
-```bash
-cmake --build build/ma_nav --target bench_nav_pipeline -j
-./build/ma_nav/src/test/bench_nav_pipeline \
-  --benchmark_repetitions=5 \
-  --benchmark_out=.cache/bench/<task>_after.json \
-  --benchmark_out_format=json
-python3 scripts/compare_bench.py \
-  .cache/bench/<task>_before.json \
-  .cache/bench/<task>_after.json
-```
-
-4. **约束与异常处理**：
-   - `bench_nav_pipeline` 在计时前自动执行全模块正确性自检，任一失败会直接非零退出，防止以破坏正确性换取耗时下降。
-   - 仅当 `build/ma_nav` 已存在且增量编译即可生效时直接执行；若缺失构建目录或涉及 `CMakeLists.txt`/依赖重配，先向用户申请构建许可并标记 `NOT_VERIFIED`。
-   - 若修改公开接口导致改后需同步调整 `bench_nav_pipeline.cpp`，改前基线在原接口上采集，改后更新基准并在交付中写明接口差异。
-   - 若对比结果出现超阈值回退（默认 `>= 5%`），必须核查原因并在回复与事后记录中如实报告（必要时标 `NEEDS_FIX`），不得调大阈值或跳过用例掩盖回退。
-   - 仅文档、注释、纯格式、静态脚本、未触及核心路径的 ROS 壳层改动，基准对比标记 `N/A`。
-
-授权范围按根规范执行。缺依赖、未授权及未接入项标记未验证，不擅自安装依赖或修改环境来掩盖失败。构建若获授权，记录具体命令、范围、结果与关键失败日志，区分本次引入和已有问题；无法归因时写明。
-
-完成条件：本次适用检查均有结果；命令成功只证明其实际覆盖范围。不能据静态通过宣称项目整体可用，不能仅凭离线基准改善替代 ROS 节点、Sanitizer 或实机验证。
+完成条件：本次适用检查均有结果；命令成功只证明其实际覆盖范围。不可比/旧报告、静态通过或离线基准改善不能替代 ROS 节点、Sanitizer 或实机验证。
 
 ## 4. 审查、记录与交付
 
@@ -145,7 +109,7 @@ python3 scripts/compare_bench.py \
 - `NOT_VERIFIED`：缺证据、未执行或能力未接入，不能据此断言通过或失败。
 - `N/A`：与任务无关的检查。
 
-最终回复只列适用内容：修改摘要与文件、保持/有意改变的行为、检查命令和结果（含适用时的改前/改后基准对比命令、filter 与关键指标汇总）、记录路径、未解决项及带范围的结论。必须区分静态、构建、离线基准、导航运行测试、Sanitizer 与实机证据；可合并未验证项。未获构建许可（且未触发离线基准常驻授权）时使用根规范要求的说明。
+最终回复只列适用内容：修改摘要与文件、保持/有意改变的行为、检查命令和结果（含适用时的改前/改后基准对比命令、filter 与关键指标汇总）、记录路径、未解决项及带范围的结论。必须区分静态、构建、离线基准、导航运行测试、Sanitizer 与实机证据；可合并未验证项。未获构建许可时使用根规范要求的说明。
 
 可以报告 `PASS（本次规范修改与静态检查范围）；构建、导航运行与实机 NOT_VERIFIED`，不能将必要行为验证未完成的任务表述为“整体验收通过”。无需为普通问答附构建声明。
 

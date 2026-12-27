@@ -1,105 +1,111 @@
-# MA_Nav    
+# MA_Nav
 
-## 开发工作流
-[开发工作流](docs/开发工作流.md)
+ROS 2 导航功能包 `ma_nav`（本目录即功能包，位于工作区 `src/navigation/`）。规则与架构见 [AGENTS.md](AGENTS.md)、[开发工作流](docs/开发工作流.md)、[架构索引](docs/ARCHITECTURE.md)。
 
-## env
+## 快速开始
 
-### 
+以下命令在工作区根目录执行（包含 `src/navigation/` 的目录，而不是 `src/navigation/` 包目录内）。
+
+### 依赖
+
+- ROS 2 Humble 及 `package.xml` 中的消息/组件依赖（`rclcpp`、`std_msgs`、`geometry_msgs`、`nav_msgs`、`sensor_msgs`、`visualization_msgs`、`std_srvs`、`rosgraph_msgs`、`pcl_conversions`、`tf2`、`tf2_ros`、`behaviortree_cpp` 等）与 C++20 工具链。
+- CMake 直接查找的核心库：Eigen3、yaml-cpp、spdlog、PCL、OpenCV、OSQP/OsqpEigen、qpOASES、Google Benchmark；`MA_NAV_WITH_ROS2=ON` 时还需 OMPL、BehaviorTree.CPP 及 ROS 2 依赖。安装线索见 [docs/3rd.md](docs/3rd.md)，本仓库不固定第三方版本。
+- 静态验证工具另需 Python 3.10+、PyYAML、clang-format 18、Git。
+- 在已配置 ROS 2 的工作区根目录可用 `rosdep` 安装 ROS 依赖：
+
 ```sh
-sudo apt update && sudo apt install -y libmimalloc-dev
+rosdep install --from-paths src/navigation --ignore-src -r -y
+```
+
+### 构建与启动
+
+```sh
+source /opt/ros/humble/setup.bash
+colcon build --packages-select ma_nav \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON --symlink-install
+source install/setup.bash
+ros2 launch ma_nav run.launch.py use_sim_time:=false rviz:=true
+```
+
+`rviz` 默认 `true`，无头仿真可传 `rviz:=false`。`use_sim_time` 默认 `false`。
+
+### 配置与参数
+
+- `launch/run.launch.py` 的默认 `planner_params_path` 为包 share 中的 `config/planner_sim.yaml`（源文件 `config/planner_sim.yaml`）；`config/planner.yaml` 不会自动加载，需要时显式覆盖：
+
+```sh
+ros2 launch ma_nav run.launch.py \
+  planner_params_path:="$PWD/src/navigation/config/planner.yaml" use_sim_time:=false rviz:=true
+```
+
+- `use_sim_time` 是独立的 ROS 节点参数，不是 YAML 字段：`true` 跟随 `/clock`（仿真/回放），`false` 使用 `steady_clock`（真机）；launch 同时把它传给 `ma_nav` 与 RViz。
+- 覆盖 `planner_params_path` 只切换 planner YAML 文件，不改变嵌套路径的解析基准。YAML 内的 `ros2.map_params_path`、`ros2.global_map_path`、`ros2.save_global_map_path`、`ros2.tunnel_regions_path`、`logger.dir` 等按进程工作目录解析，不相对 YAML 文件或包 share 目录。当前两份 planner 配置中的 `src/navigation/...` 路径按工作区根目录启动时有效；从其他目录启动需自行调整或确认路径。
+- 建图/导航模式由所选 YAML 的 `map.mapping_model` 决定（`planner_sim.yaml` 默认 `false` 规划/导航，`planner.yaml` 默认 `true` 建图）；修改配置后按实际安装方式重启节点（`--symlink-install` 或重新安装）。
+- 保存服务名和输出路径来自所选 YAML，当前默认 `save_map_srv_topic=/save_global_map`、`save_tunnel_regions_srv_topic=/save_tunnel_regions`、`save_global_map_path=map`、`tunnel_regions_path=map/tunnel_regions.yaml`：
+
+```sh
+ros2 service call /save_global_map std_srvs/srv/Trigger "{}"
+ros2 service call /save_tunnel_regions std_srvs/srv/Trigger "{}"
+```
+
+- 可视化默认随 launch 启动 RViz 并加载包 share 的 `config/nav.rviz`；如需手动启动（在工作区根目录）：
+
+```sh
+rviz2 -d install/ma_nav/share/ma_nav/config/nav.rviz
+```
+
+- 单点/多点目标桥接（Nav2 RViz 面板 → `/goal_pose`、`/goal_poses`，订阅 `/ma_nav/nav_feedback`）：
+
+```sh
+source /opt/ros/humble/setup.bash
+python3 src/navigation/scripts/nav2_rviz_waypoint_bridge.py
+```
+
+在工作区根目录运行；脚本还需要对应 ROS 2 环境（如 `nav2_msgs`），参数见 `--help`。
+
+## 历史环境笔记（非必需）
+
+以下为早期环境搭建记录，仅作参考，不是当前快速开始的必需步骤；版本未固定，其中的 `qpOASES`/`OsqpEigen` 等若环境中尚未安装仍需按实际环境准备，`casadi` 明确非必需。当前依赖与检查以 `CMakeLists.txt`、`package.xml` 和 [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md) 为准。
+
+```sh
+sudo apt update
+sudo apt install -y libmimalloc-dev cpufrequtils libompl-dev
 ```
 
 ```sh
-    sudo apt update
-    sudo apt install cpufrequtils
-    sudo apt install libompl-dev
-```
-
-mpc  
-osqp osqpEigen
-
-qpOASES
-```bash
+# qpOASES（历史安装记录）
 git clone https://github.com/coin-or/qpOASES.git
 cd ./qpOASES
 mkdir build && cd ./build
 cmake ..
-make 
+make
 sudo make install
 ```
 
-OsqpEigen
-
-```bash
+```sh
+# OsqpEigen（历史安装记录）
 git clone https://github.com/gbionics/osqp-eigen.git
 cd ./osqp-eigen
 mkdir build && cd ./build
 cmake ..
-make 
+make
 sudo make install
 ```
 
-
-casadi(不必须)
 ```sh
-    sudo apt-get install swig
-    git clone https://github.com/casadi/casadi.git
-    cd casadi
-    mkdir build
-    cd build
-    cmake -DWITH_PYTHON=ON -DWITH_PYTHON3=ON -DWITH_IPOPT=ON _DWITH_MUMPS=ON ..
-    make
-    sudo make install
+# casadi（非必需）
+sudo apt-get install swig
+git clone https://github.com/casadi/casadi.git
+cd casadi
+mkdir build
+cd build
+cmake -DWITH_PYTHON=ON -DWITH_PYTHON3=ON -DWITH_IPOPT=ON -DWITH_MUMPS=ON ..
+make
+sudo make install
 ```
 
-ros2
 ```sh
-wget http://fishros.com/install -O fishros && . fishros 
-rosdepc install -r --from-paths src --ignore-src --rosdistro $ROS_DISTRO -y
-```
-
-
-## build
-```sh
-colcon build
-```
-or
-```sh
-colcon build --cmake-args -DHUMBLE_ROS=humble -DCMAKE_BUILD_TYPE=Release  -DCMAKE_EXPORT_COMPILE_COMMANDS=ON --symlink-install
-```
-
-
-## run
-
-```sh
-source install/setup.sh
-ros2 launch ma_nav run.launch.py use_sim_time:=false rviz:=true
-```
-建图or导航
-planner.yaml中的mapping_model 更改
-
-
-保存服务的话题在planner.yaml中  save_map_srv_topic save_tunnel_regions_srv_topic'
-
-建图保存地图
-```sh
-ros2 service call /save_global_map std_srvs/srv/Trigger "{}"
-```
-
-保存地图隧道语义
-```sh
-ros2 service call /save_tunnel_regions std_srvs/srv/Trigger "{}"
-```
-
-可视化
-```sh
-rviz2 -d ./nav.rviz
-```
-
-航点发布
-
-```sh
-source /opt/ros/humble/setup.zsh
-python3 src/navigation/scripts/nav2_rviz_waypoint_bridge.py
+# ros2 安装器历史记录（非必需；已有 ROS 2 Humble 环境可跳过）
+wget http://fishros.com/install -O fishros && . fishros
+rosdepc install -r --from-paths src --ignore-src --rosdistro "$ROS_DISTRO" -y
 ```

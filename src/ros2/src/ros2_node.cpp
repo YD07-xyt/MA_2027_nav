@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <spdlog/spdlog.h>
+#include <span>
 #include <std_msgs/msg/detail/bool__struct.hpp>
 #include <std_msgs/msg/detail/int16__struct.hpp>
 #include <string>
@@ -28,6 +29,192 @@
 #include <yaml-cpp/yaml.h>
 
 namespace planner {
+
+namespace {
+
+    template<typename T>
+    auto copy_locked(std::mutex& mtx, const T& value) -> T {
+        std::lock_guard<std::mutex> lock(mtx);
+        return value;
+    }
+
+    template<typename StampT>
+    auto stamp_to_sec(const StampT& stamp) -> double {
+        return (stamp.sec != 0 || stamp.nanosec != 0) ? rclcpp::Time(stamp).seconds()
+                                                      : std::numeric_limits<double>::quiet_NaN();
+    }
+
+    // 输入消息坐标系与配置的全局 frame_id 不一致时告警一次（本节点不做 TF 变换，坐标按原值使用）
+    auto warn_frame_mismatch_once(
+        bool& warned,
+        const std::string& topic,
+        const std::string& msg_frame,
+        const std::string& expect
+    ) -> void {
+        if (warned || msg_frame.empty() || msg_frame == expect) {
+            return;
+        }
+        warned = true;
+        logger::warn(
+            logger::ros2,
+            "Topic {} frame_id '{}' != configured ros2.frame_id '{}'; no TF transform is applied, check planner.yaml",
+            topic,
+            msg_frame,
+            expect
+        );
+    }
+
+    auto
+    set_trigger_response(const std_srvs::srv::Trigger::Response::SharedPtr& res, bool ok, std::string message) -> void {
+        res->success = ok;
+        res->message = std::move(message);
+    }
+
+    auto log_saved_map(const ma_map::SaveReport& saved) -> void {
+        logger::info(
+            logger::ros2,
+            "Saved global map {}x{} (res={:.3f}, origin=({:.2f},{:.2f}), occ={}, free={}, unk={}) -> {}",
+            saved.saved_geometry.voxel_num.y(),
+            saved.saved_geometry.voxel_num.x(),
+            saved.saved_geometry.resolution,
+            saved.saved_geometry.origin.x(),
+            saved.saved_geometry.origin.y(),
+            saved.occupied_count,
+            saved.free_count,
+            saved.unknown_count,
+            saved.pgm_path
+        );
+    }
+
+    auto compute_nav_deadline(
+        double seg_start,
+        const std::optional<double>& plan_start,
+        size_t goal_count,
+        const Config& cfg
+    ) -> double {
+        double deadline = seg_start + cfg.nav_segment_timeout_sec;
+        if (goal_count > 1 && cfg.nav_total_timeout_sec > 0.0 && plan_start.has_value()) {
+            deadline = std::min(deadline, plan_start.value() + cfg.nav_total_timeout_sec);
+        }
+        return deadline;
+    }
+
+    auto is_twist_valid(const geometry_msgs::msg::Twist& t, double limit = 20.0) -> bool {
+        auto ok = [limit](double v) { return std::isfinite(v) && std::abs(v) <= limit; };
+        return ok(t.linear.x) && ok(t.linear.y) && ok(t.angular.z);
+    }
+
+    auto pose_to_goal_state(const geometry_msgs::msg::Pose& pose, const Eigen::Vector2d& xy) -> utils::RobotState {
+        utils::RobotState st {};
+        st.p = Eigen::Vector3d(xy.x(), xy.y(), 1.0);
+        st.yaw = std::atan2(pose.orientation.z, pose.orientation.w) * 2.0;
+        return st;
+    }
+
+    auto validate_goals_in_map(
+        ma_map::MaMap& ma_map,
+        bool mapping_model,
+        std::span<const Eigen::Vector2d> goals_xy,
+        const char* label
+    ) -> bool {
+        if (mapping_model) {
+            // 建图模式：允许对图外目标按块扩图（受 max_map_size 约束）；超出上限则拒收。
+            for (size_t i = 0; i < goals_xy.size(); ++i) {
+                if (!ma_map.ensure_covers(goals_xy[i])) {
+                    logger::warn(
+                        logger::ros2,
+                        "Reject {}: pose[{}] ({:.2f}, {:.2f}) outside mapping max_map_size",
+                        label,
+                        i,
+                        goals_xy[i].x(),
+                        goals_xy[i].y()
+                    );
+                    return false;
+                }
+            }
+            return true;
+        }
+        // 导航模式：严格在已加载静态图内，图外目标直接拒收且保留当前在途任务。
+        const auto snap = ma_map.get_grid_map();
+        if (!snap) {
+            logger::warn(logger::ros2, "Reject {}: navigation map snapshot unavailable", label);
+            return false;
+        }
+        for (size_t i = 0; i < goals_xy.size(); ++i) {
+            if (!snap->isInsideMap(goals_xy[i])) {
+                logger::warn(
+                    logger::ros2,
+                    "Reject {}: pose[{}] ({:.2f}, {:.2f}) outside loaded navigation map bounds",
+                    label,
+                    i,
+                    goals_xy[i].x(),
+                    goals_xy[i].y()
+                );
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // /lio/odom 为 world->IMU 的后验状态；建图用的 base 位姿需去掉 IMU 相对 base 的外参：
+    // T_w_base = T_w_imu * inverse(T_base_imu)，参数 [x,y,z,roll,pitch,yaw] 单位 m/deg。
+    auto build_T_base_imu(const Eigen::Matrix<double, 6, 1>& p) -> Eigen::Isometry3d {
+        static constexpr double kDegToRad = M_PI / 180.0;
+        Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+        T.linear() = (Eigen::AngleAxisd(p(5) * kDegToRad, Eigen::Vector3d::UnitZ())
+                      * Eigen::AngleAxisd(p(4) * kDegToRad, Eigen::Vector3d::UnitY())
+                      * Eigen::AngleAxisd(p(3) * kDegToRad, Eigen::Vector3d::UnitX()))
+                         .toRotationMatrix();
+        T.translation() = p.head<3>();
+        return T;
+    }
+
+    auto to_eigen_polygon(const std::vector<geometry_msgs::msg::Point>& polygon) -> std::vector<Eigen::Vector2d> {
+        std::vector<Eigen::Vector2d> eigen_polygon;
+        eigen_polygon.reserve(polygon.size());
+        for (const auto& p: polygon) {
+            eigen_polygon.emplace_back(p.x, p.y);
+        }
+        return eigen_polygon;
+    }
+
+    auto make_region_marker(
+        const rclcpp::Time& stamp,
+        const std::string& frame_id,
+        int id,
+        const std::vector<geometry_msgs::msg::Point>& polygon
+    ) -> visualization_msgs::msg::Marker {
+        visualization_msgs::msg::Marker region;
+        region.header.stamp = stamp;
+        region.header.frame_id = frame_id;
+        region.ns = "clicked_region";
+        region.id = id;
+        region.type = visualization_msgs::msg::Marker::LINE_STRIP;
+        region.action = visualization_msgs::msg::Marker::ADD;
+        region.pose.orientation.w = 1.0;
+        region.scale.x = 0.05;
+        region.color.r = 0.0;
+        region.color.g = 1.0;
+        region.color.b = 0.0;
+        region.color.a = 1.0;
+        region.points.reserve(polygon.size() + 1);
+        for (const auto& p: polygon) {
+            region.points.push_back(p);
+        }
+        region.points.push_back(polygon.front());
+        return region;
+    }
+
+    auto fail_with_error(const std::string& reason, std::string* error_msg) -> bool {
+        logger::error(logger::ros2, "{}", reason);
+        if (error_msg != nullptr) {
+            *error_msg = reason;
+        }
+        return false;
+    }
+
+} // namespace
+
 GlobalPlanner2d::GlobalPlanner2d(rclcpp::Node::SharedPtr nh_, std::string params_path):
     config(params_path),
     nh(nh_),
@@ -169,25 +356,11 @@ GlobalPlanner2d::GlobalPlanner2d(rclcpp::Node::SharedPtr nh_, std::string params
         [this](const std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr res) {
             auto saved = ma_map_->save_explored_map(config.save_global_map_path);
             if (saved) {
-                logger::info(
-                    logger::ros2,
-                    "Saved global map {}x{} (res={:.3f}, origin=({:.2f},{:.2f}), occ={}, free={}, unk={}) -> {}",
-                    saved->saved_geometry.voxel_num.y(),
-                    saved->saved_geometry.voxel_num.x(),
-                    saved->saved_geometry.resolution,
-                    saved->saved_geometry.origin.x(),
-                    saved->saved_geometry.origin.y(),
-                    saved->occupied_count,
-                    saved->free_count,
-                    saved->unknown_count,
-                    saved->pgm_path
-                );
-                res->success = true;
-                res->message = "Global map saved to " + saved->pgm_path;
+                log_saved_map(*saved);
+                set_trigger_response(res, true, "Global map saved to " + saved->pgm_path);
             } else {
                 logger::error(logger::ros2, "Failed to save global map: {}", saved.error());
-                res->success = false;
-                res->message = saved.error();
+                set_trigger_response(res, false, saved.error());
             }
         }
     );
@@ -196,11 +369,13 @@ GlobalPlanner2d::GlobalPlanner2d(rclcpp::Node::SharedPtr nh_, std::string params
         [this](const std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr res) {
             std::string err;
             if (save_clicked_regions(config.tunnel_regions_path, &err)) {
-                res->success = true;
-                res->message = "Tunnel regions saved to " + config.tunnel_regions_path;
+                set_trigger_response(res, true, "Tunnel regions saved to " + config.tunnel_regions_path);
             } else {
-                res->success = false;
-                res->message = err.empty() ? ("Failed to save tunnel regions: " + config.tunnel_regions_path) : err;
+                set_trigger_response(
+                    res,
+                    false,
+                    err.empty() ? ("Failed to save tunnel regions: " + config.tunnel_regions_path) : err
+                );
             }
         }
     );
@@ -212,13 +387,11 @@ GlobalPlanner2d::GlobalPlanner2d(rclcpp::Node::SharedPtr nh_, std::string params
 }
 
 auto GlobalPlanner2d::get_current_pose() const -> std::optional<utils::RobotState> {
-    std::lock_guard<std::mutex> lock(pose_mtx_);
-    return current_pose;
+    return copy_locked(pose_mtx_, current_pose);
 }
 
 auto GlobalPlanner2d::get_current_xytheta() const -> std::optional<Eigen::Vector3d> {
-    std::lock_guard<std::mutex> lock(pose_mtx_);
-    return current_XYTheta;
+    return copy_locked(pose_mtx_, current_XYTheta);
 }
 
 void GlobalPlanner2d::set_current_state(const utils::RobotState& pose, const Eigen::Vector3d& xytheta) {
@@ -274,10 +447,16 @@ void GlobalPlanner2d::publish_fold_cmd_if_due(const control::FoldDecision& decis
 }
 
 void GlobalPlanner2d::controller_callback() {
-    const auto current_xytheta = get_current_xytheta();
-    const auto current_pose_snapshot = get_current_pose();
-    if (!current_xytheta.has_value()) return;
-    if (!current_pose_snapshot.has_value()) return;
+    std::optional<Eigen::Vector3d> current_xytheta;
+    std::optional<utils::RobotState> current_pose_snapshot;
+    {
+        std::lock_guard<std::mutex> lock(pose_mtx_);
+        current_xytheta = current_XYTheta;
+        current_pose_snapshot = current_pose;
+    }
+    if (!current_xytheta.has_value() || !current_pose_snapshot.has_value()) {
+        return;
+    }
 
     const double now_sec = clock_.nowSec();
     const Eigen::Vector2d pos(current_xytheta->x(), current_xytheta->y());
@@ -434,15 +613,7 @@ void GlobalPlanner2d::controller_callback() {
     twist.angular.z = 0.0; // 不控制 yaw
 
     // 异常保护
-    if (twist.linear.x > 20 || twist.linear.y > 20 || twist.angular.z > 20) {
-        logger::warn(logger::ros2, "x:{},y:{},w:{}", twist.linear.x, twist.linear.y, twist.angular.z);
-        return;
-    }
-    if (twist.linear.x < -20 || twist.linear.y < -20 || twist.angular.z < -20) {
-        logger::warn(logger::ros2, "x:{},y:{},w:{}", twist.linear.x, twist.linear.y, twist.angular.z);
-        return;
-    }
-    if (std::isnan(twist.linear.x) || std::isnan(twist.linear.y) || std::isnan(twist.angular.z)) {
+    if (!is_twist_valid(twist)) {
         logger::warn(logger::ros2, "x:{},y:{},w:{}", twist.linear.x, twist.linear.y, twist.angular.z);
         return;
     }
@@ -479,10 +650,8 @@ void GlobalPlanner2d::plan_omni() {
         if (!segment_start_time_sec_.has_value()) {
             segment_start_time_sec_ = now;
         }
-        deadline = segment_start_time_sec_.value() + config.nav_segment_timeout_sec;
-        if (goals_snapshot.size() > 1 && config.nav_total_timeout_sec > 0.0) {
-            deadline = std::min(deadline, plan_start_time_sec_.value() + config.nav_total_timeout_sec);
-        }
+        deadline =
+            compute_nav_deadline(segment_start_time_sec_.value(), plan_start_time_sec_, goals_snapshot.size(), config);
     }
     if (now >= deadline) {
         logger::warn(logger::ros2, "navigation task exceeded timeout -> nav:failed");
@@ -512,11 +681,14 @@ void GlobalPlanner2d::plan_omni() {
         finish_nav_task(replan::FsmReplan::PathState::FAILED, task_gen);
         return;
     }
-    if (!result) {
+    auto mark_running_if_current = [&]() {
         std::lock_guard<std::mutex> lock(nav_task_mtx_);
         if (nav_task_gen_ == task_gen) {
             nav_state = replan::FsmReplan::PathState::RUNNING;
         }
+    };
+    if (!result) {
+        mark_running_if_current();
         return;
     }
     auto path_result = result.value();
@@ -524,10 +696,7 @@ void GlobalPlanner2d::plan_omni() {
     // 规划失败保留当前任务，下一帧继续重试；超时期限由上方统一处理。
     if (path_result.path_state != replan::FsmReplan::PathState::SUCCESSED) {
         logger::debug(logger::ros2, "PathState not SUCCESSED, waiting...");
-        std::lock_guard<std::mutex> lock(nav_task_mtx_);
-        if (nav_task_gen_ == task_gen) {
-            nav_state = replan::FsmReplan::PathState::RUNNING;
-        }
+        mark_running_if_current();
         return;
     }
 
@@ -537,10 +706,7 @@ void GlobalPlanner2d::plan_omni() {
         if (nav_task_gen_ == task_gen) {
             last_active_goal_idx_ = path_result.active_goal_index;
             segment_start_time_sec_ = finished_at;
-            deadline = finished_at + config.nav_segment_timeout_sec;
-            if (goals_snapshot.size() > 1 && config.nav_total_timeout_sec > 0.0 && plan_start_time_sec_.has_value()) {
-                deadline = std::min(deadline, plan_start_time_sec_.value() + config.nav_total_timeout_sec);
-            }
+            deadline = compute_nav_deadline(finished_at, plan_start_time_sec_, goals_snapshot.size(), config);
         }
     }
 
@@ -588,12 +754,7 @@ void GlobalPlanner2d::plan_omni() {
 }
 auto GlobalPlanner2d::pub_nav_feedback() -> std_msgs::msg::Int16 {
     std_msgs::msg::Int16 msg;
-    replan::FsmReplan::PathState state;
-    {
-        std::lock_guard<std::mutex> lock(nav_task_mtx_);
-        state = nav_state;
-    }
-    switch (state) {
+    switch (copy_locked(nav_task_mtx_, nav_state)) {
         case replan::FsmReplan::PathState::IDLE:
             msg.data = 0;
             logger::info(logger::ros2, "nav_feedback:msg:IDLE");
@@ -612,31 +773,6 @@ auto GlobalPlanner2d::pub_nav_feedback() -> std_msgs::msg::Int16 {
             break;
     }
     return msg;
-};
-// 输入消息坐标系与配置的全局 frame_id 不一致时告警一次（本节点不做 TF 变换，坐标按原值使用）
-static void warn_frame_mismatch_once(
-    bool& warned, const std::string& topic, const std::string& msg_frame, const std::string& expect
-) {
-    if (warned || msg_frame.empty() || msg_frame == expect) return;
-    warned = true;
-    logger::warn(
-        logger::ros2,
-        "Topic {} frame_id '{}' != configured ros2.frame_id '{}'; no TF transform is applied, check planner.yaml",
-        topic, msg_frame, expect
-    );
-}
-
-// /lio/odom 为 world->IMU 的后验状态；建图用的 base 位姿需去掉 IMU 相对 base 的外参：
-// T_w_base = T_w_imu * inverse(T_base_imu)，参数 [x,y,z,roll,pitch,yaw] 单位 m/deg。
-static auto build_T_base_imu(const Eigen::Matrix<double, 6, 1>& p) -> Eigen::Isometry3d {
-    static constexpr double kDegToRad = M_PI / 180.0;
-    Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
-    T.linear() = (Eigen::AngleAxisd(p(5) * kDegToRad, Eigen::Vector3d::UnitZ())
-                  * Eigen::AngleAxisd(p(4) * kDegToRad, Eigen::Vector3d::UnitY())
-                  * Eigen::AngleAxisd(p(3) * kDegToRad, Eigen::Vector3d::UnitX()))
-                     .toRotationMatrix();
-    T.translation() = p.head<3>();
-    return T;
 }
 
 void GlobalPlanner2d::odom_callback(const nav_msgs::msg::Odometry::SharedPtr& msg) {
@@ -664,19 +800,10 @@ void GlobalPlanner2d::odom_callback(const nav_msgs::msg::Odometry::SharedPtr& ms
     if (config.map_odom_topic_name.empty()) {
         rog_map::Pose pose;
         pose.first = Eigen::Vector3d(msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z);
-        pose.second = Eigen::Quaterniond(
-            msg->pose.pose.orientation.w,
-            msg->pose.pose.orientation.x,
-            msg->pose.pose.orientation.y,
-            msg->pose.pose.orientation.z
-        );
-
-        const double stamp_sec = (msg->header.stamp.sec != 0 || msg->header.stamp.nanosec != 0)
-            ? rclcpp::Time(msg->header.stamp).seconds()
-            : std::numeric_limits<double>::quiet_NaN();
-        ma_map_->update_odom(pose, stamp_sec);
+        pose.second = Eigen::Quaterniond(quat.w, quat.x, quat.y, quat.z);
+        ma_map_->update_odom(pose, stamp_to_sec(msg->header.stamp));
     }
-};
+}
 
 void GlobalPlanner2d::map_odom_callback(const nav_msgs::msg::Odometry::SharedPtr& msg) {
     warn_frame_mismatch_once(map_odom_frame_warned_, config.map_odom_topic_name, msg->header.frame_id, frame_id);
@@ -690,20 +817,14 @@ void GlobalPlanner2d::map_odom_callback(const nav_msgs::msg::Odometry::SharedPtr
     rog_map::Pose pose;
     pose.first = T_w_base.translation();
     pose.second = Eigen::Quaterniond(T_w_base.linear());
+    ma_map_->update_odom(pose, stamp_to_sec(msg->header.stamp));
+}
 
-    const double stamp_sec = (msg->header.stamp.sec != 0 || msg->header.stamp.nanosec != 0)
-        ? rclcpp::Time(msg->header.stamp).seconds()
-        : std::numeric_limits<double>::quiet_NaN();
-    ma_map_->update_odom(pose, stamp_sec);
-};
 void GlobalPlanner2d::map_callback(const sensor_msgs::msg::PointCloud2::SharedPtr& msg) {
     warn_frame_mismatch_once(cloud_frame_warned_, config.map_topic_name, msg->header.frame_id, frame_id);
     rog_map::PointCloud pc;
     pcl::fromROSMsg(*msg, pc);
-    const double stamp_sec = (msg->header.stamp.sec != 0 || msg->header.stamp.nanosec != 0)
-        ? rclcpp::Time(msg->header.stamp).seconds()
-        : std::numeric_limits<double>::quiet_NaN();
-    ma_map_->update_cloud(pc, stamp_sec);
+    ma_map_->update_cloud(pc, stamp_to_sec(msg->header.stamp));
     ma_map_->update_map();
     const auto grid_map = ma_map_->get_grid_map();
     if (grid_map) {
@@ -774,33 +895,10 @@ void GlobalPlanner2d::target_callback(const geometry_msgs::msg::PoseStamped::Sha
         //logger::warn(logger::ros2,"old_goal_pose_==goal");
         return;
     }
-    if (config.mapping_model) {
-        // 建图模式：允许对图外目标按块扩图（受 max_map_size 约束）；超出上限则拒收。
-        if (!ma_map_->ensure_covers(goal_xy)) {
-            logger::warn(
-                logger::ros2,
-                "Reject goal ({:.2f}, {:.2f}): outside mapping max_map_size",
-                goal_xy.x(),
-                goal_xy.y()
-            );
-            return;
-        }
-    } else {
-        // 导航模式：严格在已加载静态图内，图外目标直接拒收且保留当前在途任务。
-        const auto snap = ma_map_->get_grid_map();
-        if (!snap || !snap->isInsideMap(goal_xy)) {
-            logger::warn(
-                logger::ros2,
-                "Reject goal ({:.2f}, {:.2f}): outside loaded navigation map bounds",
-                goal_xy.x(),
-                goal_xy.y()
-            );
-            return;
-        }
+    if (!validate_goals_in_map(*ma_map_, config.mapping_model, std::span<const Eigen::Vector2d>(&goal_xy, 1), "goal")) {
+        return;
     }
-    utils::RobotState temp_goal_pose {};
-    temp_goal_pose.p = goal;
-    temp_goal_pose.yaw = atan2(msg->pose.orientation.z, msg->pose.orientation.w) * 2.0;
+    const utils::RobotState temp_goal_pose = pose_to_goal_state(msg->pose, goal_xy);
     const double now_sec = clock_.nowSec();
     // goal_poses_/nav_state/计时字段会被 planner 组并发读取，短临界区内整体更新。
     {
@@ -847,57 +945,20 @@ void GlobalPlanner2d::waypoints_callback(const nav_msgs::msg::Path::SharedPtr& m
             return;
         }
         raw_xy.push_back(xy);
-        utils::RobotState st {};
-        st.p = Eigen::Vector3d(xy.x(), xy.y(), 1.0);
-        st.yaw = std::atan2(ps.pose.orientation.z, ps.pose.orientation.w) * 2.0;
-        parsed_goals.push_back(st);
+        parsed_goals.push_back(pose_to_goal_state(ps.pose, xy));
     }
 
     // 原始点列去重：避免上层高频重发同一路径反复重置途径点进度与重规划。
-    if (old_waypoints_.size() == raw_xy.size()) {
-        bool same = true;
-        for (size_t i = 0; i < raw_xy.size(); ++i) {
-            if ((old_waypoints_[i] - raw_xy[i]).squaredNorm() > 1e-12) {
-                same = false;
-                break;
-            }
-        }
-        if (same) {
-            return;
-        }
+    if (old_waypoints_.size() == raw_xy.size()
+        && std::equal(raw_xy.begin(), raw_xy.end(), old_waypoints_.begin(), [](const auto& a, const auto& b) {
+               return (a - b).squaredNorm() <= 1e-12;
+           }))
+    {
+        return;
     }
 
-    if (config.mapping_model) {
-        for (size_t i = 0; i < raw_xy.size(); ++i) {
-            if (!ma_map_->ensure_covers(raw_xy[i])) {
-                logger::warn(
-                    logger::ros2,
-                    "Reject waypoints path: pose[{}] ({:.2f}, {:.2f}) outside mapping max_map_size",
-                    i,
-                    raw_xy[i].x(),
-                    raw_xy[i].y()
-                );
-                return;
-            }
-        }
-    } else {
-        const auto snap = ma_map_->get_grid_map();
-        if (!snap) {
-            logger::warn(logger::ros2, "Reject waypoints path: navigation map snapshot unavailable");
-            return;
-        }
-        for (size_t i = 0; i < raw_xy.size(); ++i) {
-            if (!snap->isInsideMap(raw_xy[i])) {
-                logger::warn(
-                    logger::ros2,
-                    "Reject waypoints path: pose[{}] ({:.2f}, {:.2f}) outside loaded navigation map bounds",
-                    i,
-                    raw_xy[i].x(),
-                    raw_xy[i].y()
-                );
-                return;
-            }
-        }
+    if (!validate_goals_in_map(*ma_map_, config.mapping_model, raw_xy, "waypoints path")) {
+        return;
     }
 
     const double now_sec = clock_.nowSec();
@@ -939,38 +1000,14 @@ void GlobalPlanner2d::clicked_point_callback(const geometry_msgs::msg::PointStam
     std::vector<geometry_msgs::msg::Point> polygon = clicked_points_;
     std::string region_name = "region_" + std::to_string(clicked_region_polygons_.size());
 
-    // 在地图语义层标记为隧道
+    // 在地图语义层标记为隧道（写到地图后台缓冲并发布新快照，快照只读）
     {
         std::unique_lock<std::shared_mutex> lock(map_mutex_);
-
-        std::vector<Eigen::Vector2d> eigen_polygon;
-        for (const auto& p: polygon) {
-            eigen_polygon.emplace_back(p.x, p.y);
-        }
-
-        // 写到地图后台缓冲并发布新快照（快照只读）
-        ma_map_->set_semantics_polygon(eigen_polygon, grid_map::GridMap::Semantics::TUNNEL);
+        ma_map_->set_semantics_polygon(to_eigen_polygon(polygon), grid_map::GridMap::Semantics::TUNNEL);
     }
 
     // 生成可视化 marker
-    visualization_msgs::msg::Marker region;
-    region.header.stamp = nh->now();
-    region.header.frame_id = frame_id;
-    region.ns = "clicked_region";
-    region.id = static_cast<int>(clicked_regions_.size());
-    region.type = visualization_msgs::msg::Marker::LINE_STRIP;
-    region.action = visualization_msgs::msg::Marker::ADD;
-    region.pose.orientation.w = 1.0;
-    region.scale.x = 0.05;
-    region.color.r = 0.0;
-    region.color.g = 1.0;
-    region.color.b = 0.0;
-    region.color.a = 1.0;
-
-    for (const auto& p: polygon) {
-        region.points.push_back(p);
-    }
-    region.points.push_back(polygon.front());
+    const auto region = make_region_marker(nh->now(), frame_id, static_cast<int>(clicked_regions_.size()), polygon);
 
     clicked_region_names_.push_back(region_name);
     clicked_region_polygons_.push_back(polygon);
@@ -1015,29 +1052,12 @@ void GlobalPlanner2d::save_global_map(const std::string& map_dir) {
         logger::error(logger::ros2, "Failed to save global map {}: {}", map_dir, saved.error());
         return;
     }
-    logger::info(
-        logger::ros2,
-        "Saved global map {}x{} (res={:.3f}, origin=({:.2f},{:.2f}), occ={}, free={}, unk={}) -> {}",
-        saved->saved_geometry.voxel_num.y(),
-        saved->saved_geometry.voxel_num.x(),
-        saved->saved_geometry.resolution,
-        saved->saved_geometry.origin.x(),
-        saved->saved_geometry.origin.y(),
-        saved->occupied_count,
-        saved->free_count,
-        saved->unknown_count,
-        saved->pgm_path
-    );
+    log_saved_map(*saved);
 }
 
 bool GlobalPlanner2d::save_clicked_regions(const std::string& yaml_path, std::string* error_msg) {
     if (yaml_path.empty()) {
-        const std::string reason = "Failed to save tunnel regions: empty tunnel_regions_path";
-        logger::error(logger::ros2, "{}", reason);
-        if (error_msg != nullptr) {
-            *error_msg = reason;
-        }
-        return false;
+        return fail_with_error("Failed to save tunnel regions: empty tunnel_regions_path", error_msg);
     }
 
     const std::filesystem::path target_path(yaml_path);
@@ -1051,63 +1071,45 @@ bool GlobalPlanner2d::save_clicked_regions(const std::string& yaml_path, std::st
         std::error_code dir_ec;
         std::filesystem::create_directories(parent, dir_ec);
         if (dir_ec) {
-            const std::string reason =
-                "Failed to create directory for tunnel regions (" + resolved + "): " + dir_ec.message();
-            logger::error(logger::ros2, "{}", reason);
-            if (error_msg != nullptr) {
-                *error_msg = reason;
-            }
-            return false;
+            return fail_with_error(
+                "Failed to create directory for tunnel regions (" + resolved + "): " + dir_ec.message(),
+                error_msg
+            );
         }
     }
 
     YAML::Emitter out;
-
-    out << YAML::BeginMap;
-    out << YAML::Key << "regions" << YAML::Value << YAML::BeginSeq;
-
+    out << YAML::BeginMap << YAML::Key << "regions" << YAML::Value << YAML::BeginSeq;
     for (size_t i = 0; i < clicked_region_polygons_.size(); ++i) {
-        out << YAML::BeginMap;
-        out << YAML::Key << "name" << YAML::Value << clicked_region_names_[i];
-        out << YAML::Key << "points" << YAML::Value << YAML::BeginSeq;
-
+        out << YAML::BeginMap << YAML::Key << "name" << YAML::Value << clicked_region_names_[i] << YAML::Key << "points"
+            << YAML::Value << YAML::BeginSeq;
         for (const auto& p: clicked_region_polygons_[i]) {
-            out << YAML::Flow << YAML::BeginSeq;
-            out << p.x << p.y << p.z;
-            out << YAML::EndSeq;
+            out << YAML::Flow << YAML::BeginSeq << p.x << p.y << p.z << YAML::EndSeq;
         }
-
-        out << YAML::EndSeq;
-        out << YAML::EndMap;
+        out << YAML::EndSeq << YAML::EndMap;
     }
-
-    out << YAML::EndSeq;
-    out << YAML::EndMap;
+    out << YAML::EndSeq << YAML::EndMap;
 
     errno = 0;
     std::ofstream f(target_path);
     if (!f.is_open()) {
         const int err_no = errno;
-        const std::string err_str = (err_no != 0) ? std::strerror(err_no) : "unable to open file";
-        const std::string reason = "Failed to save tunnel regions (" + resolved + "): " + err_str;
-        logger::error(logger::ros2, "{}", reason);
-        if (error_msg != nullptr) {
-            *error_msg = reason;
-        }
-        return false;
+        return fail_with_error(
+            "Failed to save tunnel regions (" + resolved
+                + "): " + ((err_no != 0) ? std::string(std::strerror(err_no)) : std::string("unable to open file")),
+            error_msg
+        );
     }
 
     f << out.c_str();
     f.flush();
     if (!f.good()) {
         const int err_no = errno;
-        const std::string err_str = (err_no != 0) ? std::strerror(err_no) : "stream write failed";
-        const std::string reason = "Failed to write tunnel regions (" + resolved + "): " + err_str;
-        logger::error(logger::ros2, "{}", reason);
-        if (error_msg != nullptr) {
-            *error_msg = reason;
-        }
-        return false;
+        return fail_with_error(
+            "Failed to write tunnel regions (" + resolved
+                + "): " + ((err_no != 0) ? std::string(std::strerror(err_no)) : std::string("stream write failed")),
+            error_msg
+        );
     }
     f.close();
 
@@ -1142,13 +1144,11 @@ void GlobalPlanner2d::load_clicked_regions(const std::string& yaml_path) {
                 region_node["name"] ? region_node["name"].as<std::string>() : "region_" + std::to_string(index);
 
             std::vector<geometry_msgs::msg::Point> polygon;
-
             if (region_node["points"]) {
                 for (const auto& pt_node: region_node["points"]) {
                     if (!pt_node.IsSequence() || pt_node.size() < 2) {
                         continue;
                     }
-
                     geometry_msgs::msg::Point p;
                     p.x = pt_node[0].as<double>();
                     p.y = pt_node[1].as<double>();
@@ -1162,36 +1162,10 @@ void GlobalPlanner2d::load_clicked_regions(const std::string& yaml_path) {
                 continue;
             }
 
-            std::vector<Eigen::Vector2d> eigen_polygon;
-            for (const auto& p: polygon) {
-                eigen_polygon.emplace_back(p.x, p.y);
-            }
-
-            ma_map_->set_semantics_polygon(eigen_polygon, grid_map::GridMap::Semantics::TUNNEL);
-
-            visualization_msgs::msg::Marker region;
-            region.header.stamp = nh->now();
-            region.header.frame_id = frame_id;
-            region.ns = "clicked_region";
-            region.id = index;
-            region.type = visualization_msgs::msg::Marker::LINE_STRIP;
-            region.action = visualization_msgs::msg::Marker::ADD;
-            region.pose.orientation.w = 1.0;
-            region.scale.x = 0.05;
-            region.color.r = 0.0;
-            region.color.g = 1.0;
-            region.color.b = 0.0;
-            region.color.a = 1.0;
-
-            for (const auto& p: polygon) {
-                region.points.push_back(p);
-            }
-            region.points.push_back(polygon.front());
-
+            ma_map_->set_semantics_polygon(to_eigen_polygon(polygon), grid_map::GridMap::Semantics::TUNNEL);
             clicked_region_names_.push_back(name);
             clicked_region_polygons_.push_back(polygon);
-            clicked_regions_.push_back(region);
-
+            clicked_regions_.push_back(make_region_marker(nh->now(), frame_id, index, polygon));
             ++index;
         }
     }
