@@ -41,18 +41,24 @@ source /opt/ros/humble/setup.bash
 colcon build --packages-select ma_nav \
   --cmake-args -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON --symlink-install
 source install/setup.bash
-ros2 launch ma_nav run.launch.py use_sim_time:=false rviz:=true
 ```
 
-`rviz` 默认 `true`，无头仿真可传 `rviz:=false`。`use_sim_time` 默认 `false`。
+在工作区根目录按场景选择一个启动入口（替代原 `run.launch.py`）：
+
+| 场景 | 启动命令 | 默认配置 | 默认时钟 |
+| :--- | :--- | :--- | :--- |
+| 实车 | `ros2 launch ma_nav real.launch.py` | `config/planner.yaml`（建图） | `use_sim_time:=false` |
+| 仿真测试 | `ros2 launch ma_nav sim.launch.py` | `config/planner_sim.yaml`（静态图导航） | `use_sim_time:=true`，跟随 `/clock` |
+
+两个入口默认都启动 RViz，传 `rviz:=false` 可关闭。仿真环境未发布 `/clock` 时，用 `ros2 launch ma_nav sim.launch.py use_sim_time:=false`。
 
 ### 配置与参数
 
-- `launch/run.launch.py` 的默认 `planner_params_path` 为包 share 中的 `config/planner_sim.yaml`（源文件 `config/planner_sim.yaml`）；`config/planner.yaml` 不会自动加载，需要时显式覆盖：
+- 两个入口都从 `ma_nav` 包的 share 目录加载默认 YAML，也可以用 `planner_params_path` 显式指定文件，例如：
 
 ```sh
-ros2 launch ma_nav run.launch.py \
-  planner_params_path:="$PWD/src/navigation/config/planner.yaml" use_sim_time:=false rviz:=true
+ros2 launch ma_nav real.launch.py \
+  planner_params_path:="$PWD/src/navigation/config/planner.yaml" rviz:=false
 ```
 
 - `use_sim_time` 是独立的 ROS 节点参数，不是 YAML 字段：`true` 跟随 `/clock`（仿真/回放），`false` 使用 `steady_clock`（真机）；launch 同时把它传给 `ma_nav` 与 RViz。

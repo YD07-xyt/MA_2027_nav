@@ -4,9 +4,9 @@
 
 ## 当前启动与配置
 
-`launch/run.launch.py` 启动 `ma_nav` 节点和 RViz（`rviz` 默认 `true`）。launch 的 `planner_params_path` 默认指向包 share 的 `config/planner_sim.yaml`，显式传参可覆盖；该路径经 [src/ma_nav.cpp](../src/ma_nav.cpp) 的必填 ROS 参数传入。入口先读取同一 YAML 的 `logger` 配置，再构造 `GlobalPlanner2d`；其 `planner::Config` 通过 yaml-cpp 读取配置，并构造地图、控制及重规划对象。
+实车入口 [real.launch.py](../launch/real.launch.py) 默认使用包 share 中的 `config/planner.yaml` 和 `use_sim_time=false`。仿真入口 [sim.launch.py](../launch/sim.launch.py) 先声明 `config/planner_sim.yaml` 和 `use_sim_time=true`，再包含实车入口以复用 `ma_nav` 和 RViz 节点定义。两个入口都支持显式覆盖 `planner_params_path`、`use_sim_time` 和 `rviz`（默认 `true`）。[src/ma_nav.cpp](../src/ma_nav.cpp) 读取必填参数 `planner_params_path`，先加载该 YAML 的 `logger` 配置，再构造 `GlobalPlanner2d`；其 `planner::Config` 通过 yaml-cpp 读取配置，并构造地图、控制及重规划对象。
 
-`use_sim_time` 是独立的 ROS 节点参数（默认 `false`），不从 planner YAML 读取，也不随 `planner_params_path` 或嵌套路径改变：`true` 时订阅 `/clock`（`rosgraph_msgs/Clock`）并让地图/重规划跟随该时钟，`false` 使用 `steady_clock`；launch 同时把该参数传给 `ma_nav` 与 RViz。YAML 中的嵌套路径（如 `ros2.map_params_path`、`ros2.global_map_path`、`ros2.save_global_map_path`、`ros2.tunnel_regions_path`、`logger.dir`）按进程工作目录解析，不相对 YAML 文件或包 share 目录。
+`use_sim_time` 是独立的 ROS 节点参数，不从 planner YAML 读取，也不随 `planner_params_path` 或嵌套路径改变：`true` 时订阅 `/clock`（`rosgraph_msgs/Clock`）并让地图/重规划跟随该时钟，`false` 使用 `steady_clock`；launch 同时把该参数传给 `ma_nav` 与 RViz。YAML 中的嵌套路径（如 `ros2.map_params_path`、`ros2.global_map_path`、`ros2.save_global_map_path`、`ros2.tunnel_regions_path`、`logger.dir`）按进程工作目录解析，不相对 YAML 文件或包 share 目录。
 
 `GlobalPlanner2d` 在 [src/ros2](../src/ros2/) 中承担地图更新、规划/控制回调、状态与通信编排；这不是已完成的薄壳隔离。
 

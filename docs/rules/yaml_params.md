@@ -3,7 +3,7 @@
 修改 YAML、加载器、ROS 路径参数前读取本文件。
 
 - 权威配置来自 YAML，由 yaml-cpp 直接加载；ROS 入口使用现有必填路径参数 `planner_params_path`，不为同一算法参数再维护一套 ROS 默认值。
-- `launch/run.launch.py` 默认将 `planner_params_path` 指向包 share 中 `config/planner_sim.yaml`；需要其他配置（如 `config/planner.yaml`）时用 `planner_params_path:=<路径>` 覆盖，保持显式覆盖路径原行为。覆盖只切换 planner YAML 文件，不改变嵌套路径的解析基准。
+- `launch/real.launch.py` 默认加载包 share 中的 `config/planner.yaml`，`use_sim_time=false`；`launch/sim.launch.py` 默认加载 `config/planner_sim.yaml`，`use_sim_time=true`。两者均可用 `planner_params_path:=<路径>` 覆盖，覆盖只切换 planner YAML 文件，不改变时钟或嵌套路径的解析基准。
 - `use_sim_time` 是独立的 ROS 节点参数：`true` 跟随 `/clock`（仿真/回放），`false` 使用 `steady_clock`（真机）；它不是 YAML 字段，不由 `planner_params_path` 或嵌套路径决定，launch 同时传给 `ma_nav` 与 RViz。
 - YAML 中嵌套的地图、保存、日志路径（如 `ros2.map_params_path`、`ros2.global_map_path`、`ros2.save_global_map_path`、`ros2.tunnel_regions_path`、`logger.dir`）按实际使用处相对进程工作目录解析，不假定相对 YAML 文件或包 share 目录；现有 `config/planner_sim.yaml` 与 `config/planner.yaml` 中仍有 `src/navigation/...` 历史相对路径，工具链迁移仅登记，不改比赛配置。后续修改路径先确认部署方式、启动工作目录和相对路径语义。
 - 必填、默认值、数值范围、缺失/非法处理分开定义。新增加载不得静默猜值；已有 fallback 的变动须按根规范确认兼容性。
