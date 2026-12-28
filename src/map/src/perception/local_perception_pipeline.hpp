@@ -1,8 +1,8 @@
 #pragma once
 
 #include "map/3d_occ_map/config.hpp"
-#include "map/layered/layered_map.hpp"
-#include "map/layered/map_layers.hpp"
+#include "map/core/map_mode.hpp"
+#include "map/core/static_nav_context.hpp"
 #include "map/perception/dynamic_stvl_layer.hpp"
 #include "map/perception/local_terrain_frame.hpp"
 #include "map/perception/online_terrain_mapper.hpp"
@@ -51,8 +51,6 @@ public:
         return online_mapper_.buildBoundedStaticMap(cfg_.grid_map_max_size_x, cfg_.grid_map_max_size_y);
     }
 
-    auto getLastTerrainMap() const -> utils::vec_E<utils::Vec3f>;
-    auto storeTerrain(utils::vec_E<utils::Vec3f>&& cells) -> void;
     auto getRobotPosition() const -> std::optional<Eigen::Vector3d>;
     auto filteredCloudRevision() const -> uint64_t {
         return filtered_cloud_rev_.load(std::memory_order_acquire);
@@ -76,6 +74,8 @@ public:
     }
 
 private:
+    auto invalidateOdomLocked() -> void;
+
     rog_map::Config cfg_;
     std::atomic<uint8_t> mode_ {static_cast<uint8_t>(MapMode::MAPPING)};
 
@@ -96,19 +96,21 @@ private:
     double odom_rx_sec_ = 0.0;
     rog_map::PointCloud cloud_;
     rog_map::Pose pc_pose_;
+    enum class CloudInputState : uint8_t {
+        NO_CLOUD = 0,
+        IDLE = 1,
+        PENDING = 2,
+        OVERWRITTEN = 3,
+    };
     // 负值让 STVL 使用注入时钟，不把本地时间误作事件时间。
     double pending_cloud_stamp_sec_ = -1.0;
-    int unfinished_frame_cnt_ = 0;
-    bool map_empty_ = true;
+    CloudInputState cloud_state_ = CloudInputState::NO_CLOUD;
 
     // 仅由 processPendingFrame 单写者使用的实例级复用缓冲
     rog_map::PointCloud scratch_pc_;
     rog_map::Pose scratch_pose_;
     std::vector<Eigen::Vector3d> scratch_pts_;
     double last_empty_warn_t_ = 0.0;
-
-    mutable std::mutex terrain_mtx_;
-    utils::vec_E<utils::Vec3f> last_terrain_map_;
 
     // 按需 3D 调试可视化状态（默认全关；仅由上层按订阅者数量开启，关闭时零分配零拷贝）
     static constexpr uint8_t kVizCaptureFiltered = 1U << 0U;

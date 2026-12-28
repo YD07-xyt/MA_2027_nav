@@ -3,9 +3,9 @@
 #include "map/3d_occ_map/config.hpp"
 #include "map/core/grid_map.hpp"
 #include "map/core/map_io.hpp"
+#include "map/core/map_mode.hpp"
 #include "map/core/static_terrain_prior.hpp"
 #include "map/layered/layered_map.hpp"
-#include "map/layered/map_layers.hpp"
 #include "utils/clock.hpp"
 #include "utils/expected.hpp"
 
@@ -76,7 +76,6 @@ public:
     auto get_grid_map() const -> grid_map::GridMap::ConstPtr;
     auto get_occupancy_2d() const -> grid_map::RowMatrixXi;
     auto get_global_occ() const -> grid_map::RowMatrixXi;
-    auto get_terrain_map() const -> utils::vec_E<utils::Vec3f>;
 
     // 按需 3D 调试点云采集开关（默认全关；由可视化层按订阅者数量设置，关闭时感知主路径零开销）。
     struct VizCaptureFlags {

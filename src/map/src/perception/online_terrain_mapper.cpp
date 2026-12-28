@@ -403,7 +403,6 @@ auto OnlineTerrainMapper::setConfig(const Config& cfg) -> void {
 auto OnlineTerrainMapper::reset() -> void {
     std::lock_guard<std::mutex> lock(mtx_);
     tiles_.clear();
-    has_tiles_ = false;
     min_tile_tx_ = 0;
     max_tile_tx_ = 0;
     min_tile_ty_ = 0;
@@ -441,11 +440,11 @@ auto OnlineTerrainMapper::getOrCreateTileLocked(int32_t tx, int32_t ty) -> Tile*
         }
         return nullptr;
     }
+    const bool was_empty = tiles_.empty();
     auto tile = std::make_unique<Tile>();
     Tile* raw = tile.get();
     tiles_.emplace(key, std::move(tile));
-    if (!has_tiles_) {
-        has_tiles_ = true;
+    if (was_empty) {
         min_tile_tx_ = max_tile_tx_ = tx;
         min_tile_ty_ = max_tile_ty_ = ty;
     } else {
@@ -470,6 +469,23 @@ auto OnlineTerrainMapper::findTileMutableLocked(int32_t tx, int32_t ty) -> Tile*
 auto OnlineTerrainMapper::tileHasBleedCandidateLocked(int32_t tx, int32_t ty) const -> bool {
     const Tile* tile = findTileLocked(tx, ty);
     return tile != nullptr && tile->has_bleed_candidate;
+}
+
+auto OnlineTerrainMapper::hasBleedCandidateNearLocked(const Tile& tile, int32_t tx, int32_t ty, int32_t lx, int32_t ly)
+    const -> bool {
+    if (tile.has_bleed_candidate) {
+        return true;
+    }
+    if (lx == 0 && tileHasBleedCandidateLocked(tx - 1, ty)) {
+        return true;
+    }
+    if (lx == kTileSize - 1 && tileHasBleedCandidateLocked(tx + 1, ty)) {
+        return true;
+    }
+    if (ly == 0 && tileHasBleedCandidateLocked(tx, ty - 1)) {
+        return true;
+    }
+    return ly == kTileSize - 1 && tileHasBleedCandidateLocked(tx, ty + 1);
 }
 
 auto OnlineTerrainMapper::isRawStaticOccupied(const ZEntry& cell) const -> bool {
@@ -649,7 +665,7 @@ auto OnlineTerrainMapper::castClearRayLocked(
 
     const double travel_budget = max_dist - start_dist;
     const double t_z_limit = downward_ray ? ((min_clear_z - p_start.z()) / dir.z()) : kInf;
-    if (t_z_limit <= 0.0 || !has_tiles_) {
+    if (t_z_limit <= 0.0 || tiles_.empty()) {
         return;
     }
     double t_curr = 0.0;
@@ -745,14 +761,7 @@ auto OnlineTerrainMapper::castClearRayLocked(
                                 if (static_cast<float>(prev_clears) <= nb_thr
                                     && static_cast<float>(cell->clears) > nb_thr)
                                 {
-                                    if (cached_tile->has_bleed_candidate
-                                        || (lx == 0 && tileHasBleedCandidateLocked(cached_tx - 1, cached_ty))
-                                        || (lx == kTileSize - 1 && tileHasBleedCandidateLocked(cached_tx + 1, cached_ty)
-                                        )
-                                        || (ly == 0 && tileHasBleedCandidateLocked(cached_tx, cached_ty - 1))
-                                        || (ly == kTileSize - 1 && tileHasBleedCandidateLocked(cached_tx, cached_ty + 1)
-                                        ))
-                                    {
+                                    if (hasBleedCandidateNearLocked(*cached_tile, cached_tx, cached_ty, lx, ly)) {
                                         state_changed = true;
                                     }
                                 }
@@ -1135,16 +1144,10 @@ auto OnlineTerrainMapper::integrateFrame(
                         );
                     }
                     if (hit_incremented) {
-                        if (static_cast<int>(cell.clears) >= kWallBleedMinClears || cached_tile->has_bleed_candidate) {
+                        if (static_cast<int>(cell.clears) >= kWallBleedMinClears
+                            || hasBleedCandidateNearLocked(*cached_tile, tx, ty, lx, ly))
+                        {
                             terrain_state_changed = true;
-                        } else if (lx == 0 || lx == kTileSize - 1 || ly == 0 || ly == kTileSize - 1) {
-                            if ((lx == 0 && tileHasBleedCandidateLocked(tx - 1, ty))
-                                || (lx == kTileSize - 1 && tileHasBleedCandidateLocked(tx + 1, ty))
-                                || (ly == 0 && tileHasBleedCandidateLocked(tx, ty - 1))
-                                || (ly == kTileSize - 1 && tileHasBleedCandidateLocked(tx, ty + 1)))
-                            {
-                                terrain_state_changed = true;
-                            }
                         }
                     }
                 }

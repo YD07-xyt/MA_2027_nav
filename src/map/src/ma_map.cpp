@@ -1,5 +1,6 @@
 #include "map/ma_map.hpp"
 
+#include "map/core/static_nav_context.hpp"
 #include "perception/local_perception_pipeline.hpp"
 
 #include <utility>
@@ -37,8 +38,7 @@ MaMap::MaMap(MaMap&&) noexcept = default;
 MaMap& MaMap::operator=(MaMap&&) noexcept = default;
 
 auto MaMap::set_mode(MapMode mode) -> void {
-    impl_->perception.setMode(mode);
-    impl_->layered_map.setMode(mode);
+    impl_->layered_map.setModeImpl(mode, [this, mode] { impl_->perception.setMode(mode); });
 }
 
 auto MaMap::mode() const -> MapMode {
@@ -74,14 +74,13 @@ auto MaMap::process_cloud(rog_map::PointCloud&& cloud, double stamp_sec) -> bool
 }
 
 auto MaMap::consume_frame() -> bool {
-    const StaticNavContext static_ctx = (impl_->layered_map.mode() == MapMode::NAVIGATION)
-        ? impl_->layered_map.getStaticNavContext()
-        : StaticNavContext {};
+    const MapMode mode = impl_->layered_map.mode();
+    const StaticNavContext static_ctx =
+        (mode == MapMode::NAVIGATION) ? impl_->layered_map.getStaticNavContext() : StaticNavContext {};
     bool observed = false;
     auto frame = impl_->perception.processPendingFrame(static_ctx, observed);
     if (frame) {
         impl_->layered_map.updateFromPerception(*frame);
-        impl_->perception.storeTerrain(std::move(frame->obstacle_cells));
     }
     return observed;
 }
@@ -131,10 +130,6 @@ auto MaMap::get_occupancy_2d() const -> grid_map::RowMatrixXi {
 
 auto MaMap::get_global_occ() const -> grid_map::RowMatrixXi {
     return impl_->layered_map.getStaticOccupancyMatrix();
-}
-
-auto MaMap::get_terrain_map() const -> utils::vec_E<utils::Vec3f> {
-    return impl_->perception.getLastTerrainMap();
 }
 
 auto MaMap::set_viz_capture(VizCaptureFlags flags) -> void {

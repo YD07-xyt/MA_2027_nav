@@ -3,6 +3,8 @@
 #include "map/core/grid_geometry.hpp"
 #include "map/core/grid_map.hpp"
 #include "map/core/map_io.hpp"
+#include "map/core/map_mode.hpp"
+#include "map/core/static_nav_context.hpp"
 #include "map/layered/map_layers.hpp"
 #include "map/layered/snapshot_pool.hpp"
 #include "map/perception/local_terrain_frame.hpp"
@@ -12,6 +14,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -28,16 +31,6 @@ struct LoadReport {
     int unknown_count = 0;
     bool has_terrain_prior = false;
     std::string terrain_prior_path;
-};
-
-// 导航模式感知所需的只读静态上下文快照：
-// - static_esdf      : 仅由 StaticMapLayer 计算的纯静态 ESDF（绝不被动态障碍污染），未加载静态图时为 nullptr。
-// - terrain_prior    : 可选 2.5D 静态地面/悬空先验（.terrain.bin），未加载或缺失时为 nullptr。
-// - current_snapshot : 当前已发布的 2D 地图快照（用于无锁查询 TUNNEL 等语义层）。
-struct StaticNavContext {
-    grid_map::GridMap::ConstPtr static_esdf;
-    std::shared_ptr<const StaticTerrainPrior> terrain_prior;
-    grid_map::GridMap::ConstPtr current_snapshot;
 };
 
 // Layer 3：分层 2D 全局地图协调器（与 3D 感知/PCL/ROS 完全解耦）。
@@ -100,6 +93,9 @@ public:
     auto getStaticOccupancyMatrix() const -> grid_map::RowMatrixXi;
 
 private:
+    friend class MaMap;
+
+    auto setModeImpl(MapMode mode, const std::function<void()>& before_commit) -> void;
     auto
     expandToCoverBoxLocked(const Eigen::Vector2d& req_min, const Eigen::Vector2d& req_max, bool strict_cover) -> bool;
     auto expandByCellsLocked(int dx_neg, int dx_pos, int dy_neg, int dy_pos) -> void;

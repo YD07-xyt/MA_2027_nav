@@ -50,6 +50,7 @@ path_planning → 3d_occ_map + utils
 - 地图保存事务：三维建图全局导出在稠密分配前复用 `grid_map.max_map_size` 限幅并做 64 位尺寸/分配检查（含 `nx*ny > INT_MAX` 拒绝），超限返回错误且不回退二维保存或覆盖旧文件。`MapIO::save` 在目标同目录独占创建临时子目录存放 `.pgm`/`.yaml`/可选 `.terrain.bin` 暂存与备份，全部成功后提交，失败回滚并清理本次临时产物，回滚异常会报告并保留可恢复备份；无先验重存会事务性移除同名旧 `.terrain.bin`，不删除无关产物；同进程 MapIO 读写串行化，不保证跨进程事务或断电/落盘持久性。导航保存仍输出静态层叠加动态占据的融合图，并保留地形先验与净空阈值语义。
 - ROS 输入门控：`ros2.control_odom_timeout_sec` 与 `ros2.cloud_timeout_sec` 为可选配置，默认 `0`（单位秒，各自独立关闭），跟随节点注入时钟（`use_sim_time` 时 `/clock`，否则 `steady_clock`）。无效 odom（非有限位姿/速度或零/非有限四元数）被丢弃且不刷新有效接收时间，并调用 `MaMap::invalidate_odom()` 清除旧位姿/待处理帧；点云仅在 `process_cloud` 返回 `true` 后记为有效接收。任一启用项未收到、超时或时钟倒退时，控制撤销活动轨迹并持续发零速，恢复后须重新生成并交接新有效轨迹；规划任务 deadline 不因输入失联暂停。
 - 任务结束与失败重试：任务成功、失败、超时或目标/航点抢占时清除待交接轨迹并撤销活动轨迹（新有效轨迹前发零速）；失败结束清除同目标去重缓存以允许重试。新任务代次调用 `FsmReplan::reset_task()` 清空轨迹/目标缓存与多点进度并回到 IDLE；同代次超时恢复/重试调用 `FsmReplan::request_replan()` 丢弃已提交轨迹缓存并强制完整重规划，保留已确认目标与多点当前进度。
+- 地图内存与配置：`LayeredMap` 按模式持有图层缓冲，MAPPING 使用持久层并保留跨 `MAPPING -> NAVIGATION -> MAPPING` 的建图数据，NAVIGATION 按固定几何分配动态层；NAV 加载静态图会释放已重置的持久层，切回 MAPPING 时按需恢复，MAPPING 扩图不分配动态层。线上感知与离线建图工具共享 `src/map/src/perception/perception_config.hpp` 中的配置字段映射，同时保留离线 CLI 覆盖与原有默认值。
 
 ## 当前验证能力
 

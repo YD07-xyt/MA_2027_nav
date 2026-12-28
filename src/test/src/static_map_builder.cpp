@@ -7,6 +7,7 @@
 //   <output>.pgm + <output>.yaml + <output>.terrain.bin（严格对齐输入世界坐标系）
 //   可选 --viz <prefix> 输出诊断 PNG（占据图 / 地面高程图 / 悬空净空叠加图）
 
+#include "../../map/src/perception/perception_config.hpp"
 #include "map/3d_occ_map/config.hpp"
 #include "map/core/map_io.hpp"
 #include "map/perception/online_terrain_mapper.hpp"
@@ -580,26 +581,9 @@ auto buildFromFrames(const CliOptions& opt) -> ma_map::StaticTerrainBuilder::Bui
     mcfg.terrain = opt.terrain_cfg;
 
     if (!opt.config_path.empty()) {
-        rog_map::Config rcfg(opt.config_path);
-        scfg.t_base_lidar = rcfg.perception_t_base_lidar;
-        scfg.rpy_deg = rcfg.perception_rpy_deg;
-        scfg.fov_min_elev_deg = rcfg.perception_fov_min_elev_deg;
-        scfg.fov_max_elev_deg = rcfg.perception_fov_max_elev_deg;
-        scfg.fov_margin_deg = rcfg.perception_fov_margin_deg;
-        scfg.min_range = rcfg.perception_sensor_min_range;
-        scfg.max_range = rcfg.perception_sensor_max_range;
-        scfg.self_filter_min = rcfg.perception_self_filter_min;
-        scfg.self_filter_max = rcfg.perception_self_filter_max;
-
-        mcfg.trust_range = rcfg.perception_map_trust_range;
-        mcfg.clear_range = rcfg.perception_map_clear_range;
-        mcfg.clear_stop_margin = rcfg.perception_map_clear_stop_margin;
-        mcfg.min_z = rcfg.perception_map_min_z;
-        mcfg.max_z = rcfg.perception_map_max_z;
-        mcfg.static_min_hits = rcfg.perception_map_static_min_hits;
-        mcfg.static_clear_ratio = rcfg.perception_map_static_clear_ratio;
-        mcfg.tilt_jump_deg = rcfg.perception_map_tilt_jump_deg;
-        mcfg.tilt_hold_frames = rcfg.perception_map_tilt_hold_frames;
+        const rog_map::Config rcfg(opt.config_path);
+        scfg = ma_map::detail::makeSensorModelConfig(rcfg);
+        ma_map::detail::applySharedOnlineTerrainMapperConfig(rcfg, mcfg);
     }
     if (opt.has_t_bl) {
         scfg.t_base_lidar = opt.t_base_lidar;

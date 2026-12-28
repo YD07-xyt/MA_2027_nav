@@ -1,47 +1,20 @@
 #include "local_perception_pipeline.hpp"
 
+#include "perception_config.hpp"
 #include "utils/logger.hpp"
 
 #include <cmath>
+#include <span>
 #include <utility>
 
 namespace ma_map {
 
 LocalPerceptionPipeline::LocalPerceptionPipeline(const rog_map::Config& cfg): cfg_(cfg) {
     // 初始化 stvl_prior 感知后端组件
-    SensorModel::Config scfg;
-    scfg.t_base_lidar = cfg_.perception_t_base_lidar;
-    scfg.rpy_deg = cfg_.perception_rpy_deg;
-    scfg.fov_min_elev_deg = cfg_.perception_fov_min_elev_deg;
-    scfg.fov_max_elev_deg = cfg_.perception_fov_max_elev_deg;
-    scfg.fov_margin_deg = cfg_.perception_fov_margin_deg;
-    scfg.min_range = cfg_.perception_sensor_min_range;
-    scfg.max_range = cfg_.perception_sensor_max_range;
-    scfg.self_filter_min = cfg_.perception_self_filter_min;
-    scfg.self_filter_max = cfg_.perception_self_filter_max;
+    const SensorModel::Config scfg = detail::makeSensorModelConfig(cfg_);
     sensor_model_.setConfig(scfg);
 
-    OnlineTerrainMapper::Config mcfg;
-    mcfg.resolution = cfg_.grid_map_resolution;
-    mcfg.trust_range = cfg_.perception_map_trust_range;
-    mcfg.clear_range = cfg_.perception_map_clear_range;
-    mcfg.clear_stop_margin = cfg_.perception_map_clear_stop_margin;
-    mcfg.min_z = cfg_.perception_map_min_z;
-    mcfg.max_z = cfg_.perception_map_max_z;
-    mcfg.static_min_hits = cfg_.perception_map_static_min_hits;
-    mcfg.static_clear_ratio = cfg_.perception_map_static_clear_ratio;
-    mcfg.preview_radius = cfg_.perception_map_preview_radius;
-    mcfg.footprint_radius = cfg_.perception_footprint_radius;
-    mcfg.footprint_ground_offset = cfg_.perception_footprint_ground_offset;
-    mcfg.tilt_jump_deg = cfg_.perception_map_tilt_jump_deg;
-    mcfg.tilt_hold_frames = cfg_.perception_map_tilt_hold_frames;
-    mcfg.terrain.robot_height = cfg_.perception_robot_height;
-    mcfg.terrain.min_overhang_clearance = cfg_.perception_map_min_overhang_clearance;
-    mcfg.terrain.max_slope_deg = cfg_.perception_map_max_slope_deg;
-    mcfg.terrain.step_tol = cfg_.perception_map_step_tol;
-    mcfg.terrain.plane_rms_max = cfg_.perception_map_plane_rms_max;
-    mcfg.terrain.max_surface_thickness = cfg_.perception_map_max_surface_thickness;
-    mcfg.terrain.overhang_ground_radius = cfg_.perception_map_overhang_ground_radius;
+    const OnlineTerrainMapper::Config mcfg = detail::makeOnlineTerrainMapperConfig(cfg_);
     online_mapper_.setConfig(mcfg);
 
     DynamicStvlLayer::Config dcfg;
@@ -128,16 +101,22 @@ auto LocalPerceptionPipeline::setVizCapture(bool filtered_cloud, bool dynamic_3d
     }
 }
 
+auto LocalPerceptionPipeline::invalidateOdomLocked() -> void {
+    odom_rcv_ = false;
+    if (cloud_state_ == CloudInputState::PENDING || cloud_state_ == CloudInputState::OVERWRITTEN) {
+        cloud_state_ = CloudInputState::IDLE;
+    }
+    pending_cloud_stamp_sec_ = -1.0;
+    dynamic_stvl_.interruptEvidence();
+}
+
 auto LocalPerceptionPipeline::updateOdom(const rog_map::Pose& pose, double stamp_sec) -> void {
     const double now_sec = clock_.nowSec();
     const bool is_event = std::isfinite(stamp_sec) && stamp_sec > 0.0;
     std::lock_guard<std::mutex> lock(input_mtx_);
     const double norm_sq = pose.second.squaredNorm();
     if (!pose.first.allFinite() || !pose.second.coeffs().allFinite() || !std::isfinite(norm_sq) || norm_sq <= 1e-12) {
-        odom_rcv_ = false;
-        unfinished_frame_cnt_ = 0;
-        pending_cloud_stamp_sec_ = -1.0;
-        dynamic_stvl_.interruptEvidence();
+        invalidateOdomLocked();
         return;
     }
     odom_pose_ = pose;
@@ -149,10 +128,7 @@ auto LocalPerceptionPipeline::updateOdom(const rog_map::Pose& pose, double stamp
 
 auto LocalPerceptionPipeline::invalidateOdom() -> void {
     std::lock_guard<std::mutex> lock(input_mtx_);
-    odom_rcv_ = false;
-    unfinished_frame_cnt_ = 0;
-    pending_cloud_stamp_sec_ = -1.0;
-    dynamic_stvl_.interruptEvidence();
+    invalidateOdomLocked();
 }
 
 auto LocalPerceptionPipeline::updateCloud(rog_map::PointCloud cloud, double stamp_sec) -> bool {
@@ -177,8 +153,11 @@ auto LocalPerceptionPipeline::updateCloud(rog_map::PointCloud cloud, double stam
                 cloud_ = std::move(cloud);
                 pc_pose_ = odom_pose_;
                 pending_cloud_stamp_sec_ = cloud_is_event ? stamp_sec : -1.0;
-                ++unfinished_frame_cnt_;
-                map_empty_ = false;
+                if (cloud_state_ == CloudInputState::PENDING || cloud_state_ == CloudInputState::OVERWRITTEN) {
+                    cloud_state_ = CloudInputState::OVERWRITTEN;
+                } else {
+                    cloud_state_ = CloudInputState::PENDING;
+                }
             }
         }
     }
@@ -198,22 +177,20 @@ auto LocalPerceptionPipeline::updateCloud(rog_map::PointCloud cloud, double stam
 auto LocalPerceptionPipeline::processPendingFrame(const StaticNavContext& static_ctx, bool& observed)
     -> std::optional<LocalTerrainFrame> {
     observed = false;
-    int pending = 0;
-    bool empty = true;
+    CloudInputState state = CloudInputState::NO_CLOUD;
     double pending_stamp_sec = 0.0;
     {
         std::lock_guard<std::mutex> lock(input_mtx_);
-        empty = map_empty_;
-        pending = unfinished_frame_cnt_;
-        if (!empty && pending > 0) {
+        state = cloud_state_;
+        if (state == CloudInputState::PENDING || state == CloudInputState::OVERWRITTEN) {
             std::swap(scratch_pc_, cloud_);
             scratch_pose_ = pc_pose_;
             pending_stamp_sec = pending_cloud_stamp_sec_;
-            unfinished_frame_cnt_ = 0;
+            cloud_state_ = CloudInputState::IDLE;
         }
     }
 
-    if (empty) {
+    if (state == CloudInputState::NO_CLOUD) {
         const double cur_t = clock_.nowSec();
         if (cfg_.ros_callback_en && (cur_t - last_empty_warn_t_ > 1.0)) {
             logger::warn(logger::MaMap, "No point cloud input, check the topic name.");
@@ -222,11 +199,11 @@ auto LocalPerceptionPipeline::processPendingFrame(const StaticNavContext& static
         return std::nullopt;
     }
 
-    if (pending == 0) {
+    if (state == CloudInputState::IDLE) {
         return std::nullopt;
     }
 
-    if (pending > 1) {
+    if (state == CloudInputState::OVERWRITTEN) {
         logger::warn(logger::MaMap, "Unfinished frame cnt > 1, the map may not work in real-time");
     }
 
@@ -277,14 +254,13 @@ auto LocalPerceptionPipeline::processPendingFrame(const StaticNavContext& static
             want_filtered ? &scratch_filtered_cloud_ : nullptr,
             &observed
         );
-        if (!observed) {
-            frame.reset();
-        }
-    } else if (!has_valid_nav_point) {
-        // 同步空/全无效证据帧只推进 STVL 时间衰减并打断穿透计数，不新增障碍、不刷新有效帧；
-        // 倾角暂停由 STVL 保冻结并返回空帧，此处不向地图层回写。
+    } else {
+        // 同步空/全无效证据帧仍传入空点集推进 STVL 衰减并打断穿透计数，不刷新有效帧；
+        // 倾角暂停由 STVL 保冻结并丢弃返回帧。
+        const std::span<const Eigen::Vector3d> nav_pts =
+            has_valid_nav_point ? std::span<const Eigen::Vector3d>(scratch_pts_) : std::span<const Eigen::Vector3d> {};
         frame = dynamic_stvl_.update(
-            std::span<const Eigen::Vector3d> {},
+            nav_pts,
             sp,
             scratch_pose_.second,
             sensor_model_,
@@ -295,21 +271,8 @@ auto LocalPerceptionPipeline::processPendingFrame(const StaticNavContext& static
         );
         if (dynamic_stvl_.tiltHeld()) {
             frame.reset();
-        }
-    } else {
-        frame = dynamic_stvl_.update(
-            scratch_pts_,
-            sp,
-            scratch_pose_.second,
-            sensor_model_,
-            static_ctx,
-            pending_stamp_sec,
-            want_dynamic_3d ? &scratch_dynamic_3d_ : nullptr,
-            want_filtered ? &scratch_filtered_cloud_ : nullptr
-        );
-        observed = !dynamic_stvl_.tiltHeld();
-        if (!observed) {
-            frame.reset();
+        } else {
+            observed = has_valid_nav_point;
         }
     }
     const bool publish_filtered = want_filtered && (frame.has_value() || !scratch_filtered_cloud_.empty());
@@ -331,16 +294,6 @@ auto LocalPerceptionPipeline::processPendingFrame(const StaticNavContext& static
         }
     }
     return frame;
-}
-
-auto LocalPerceptionPipeline::storeTerrain(utils::vec_E<utils::Vec3f>&& cells) -> void {
-    std::lock_guard<std::mutex> lock(terrain_mtx_);
-    last_terrain_map_.swap(cells);
-}
-
-auto LocalPerceptionPipeline::getLastTerrainMap() const -> utils::vec_E<utils::Vec3f> {
-    std::lock_guard<std::mutex> lock(terrain_mtx_);
-    return last_terrain_map_;
 }
 
 auto LocalPerceptionPipeline::getRobotPosition() const -> std::optional<Eigen::Vector3d> {

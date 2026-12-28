@@ -22,6 +22,7 @@
 #include "controller/traj_interface.hpp"
 #include "cv2map.hpp"
 #include "../../map/src/core/map_io_test_hook.hpp"
+#include "../../map/src/perception/perception_config.hpp"
 #include "map/core/grid_map.hpp"
 #include "map/core/map_io.hpp"
 #include "map/core/static_terrain_prior.hpp"
@@ -2137,6 +2138,98 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 "LayeredMap dynamic duplicate keeps snapshot and clear/mode-switch equivalent"
             );
 
+            // 按模式懒分配图层：MAPPING->NAV->MAPPING 保留建图数据，扩图与切回后继续可用；NAV 加载后切回建图不读空缓冲
+            {
+                auto lazy_cfg = make_layered_config(1.0, 1.0, 1.0, 1.0, 0.1);
+                lazy_cfg.max_map_size_x = 8.0;
+                lazy_cfg.max_map_size_y = 8.0;
+                ma_map::LayeredMap lazy_lm(lazy_cfg);
+                lazy_lm.updateFromPerception(make_terrain_frame(0.1, {{0.45, 0.45, 0.0}}));
+                lazy_lm.updateFromPerception(make_terrain_frame(0.1, {{1.45, 0.25, 0.0}}, {{1.25, 0.25, 0.0}}));
+                const bool expanded = snapshot_is_occ(lazy_lm.getSnapshot(), 0.45, 0.45)
+                    && snapshot_is_occ(lazy_lm.getSnapshot(), 1.45, 0.25);
+                lazy_lm.setMode(ma_map::MapMode::NAVIGATION);
+                const bool nav_hidden = !snapshot_is_occ(lazy_lm.getSnapshot(), 0.45, 0.45)
+                    && !snapshot_is_occ(lazy_lm.getSnapshot(), 1.45, 0.25);
+                lazy_lm.updateFromPerception(make_terrain_frame(0.1, {{0.25, 0.25, 0.0}}));
+                const bool nav_dynamic = snapshot_is_occ(lazy_lm.getSnapshot(), 0.25, 0.25);
+                lazy_lm.setMode(ma_map::MapMode::MAPPING);
+                const bool mapping_restored = snapshot_is_occ(lazy_lm.getSnapshot(), 0.45, 0.45)
+                    && snapshot_is_occ(lazy_lm.getSnapshot(), 1.45, 0.25)
+                    && !snapshot_is_occ(lazy_lm.getSnapshot(), 0.25, 0.25);
+                lazy_lm.updateFromPerception(make_terrain_frame(0.1, {{-1.45, 0.25, 0.0}}));
+                const bool remap_expand_ok = snapshot_is_occ(lazy_lm.getSnapshot(), 0.45, 0.45)
+                    && snapshot_is_occ(lazy_lm.getSnapshot(), 1.45, 0.25)
+                    && snapshot_is_occ(lazy_lm.getSnapshot(), -1.45, 0.25);
+                ok &= check(
+                    expanded && nav_hidden && nav_dynamic && mapping_restored && remap_expand_ok,
+                    "LayeredMap lazy layers preserve MAPPING data across mode switch and expansion"
+                );
+            }
+            {
+                const auto lazy_geom = grid_map::GridGeometry::fromOriginAndSize(
+                    Eigen::Vector2d(-0.5, -0.5),
+                    Eigen::Vector2i(20, 20),
+                    0.1
+                );
+                std::vector<ma_map::CellState> lazy_cells(lazy_geom.cellCount(), ma_map::CellState::FREE);
+                lazy_cells[static_cast<size_t>(lazy_geom.toAddress(5, 5))] = ma_map::CellState::OCCUPIED;
+                const auto lazy_saved = ma_map::MapIO::save(
+                    (tmp_dir / "lazy_nav_map").string(),
+                    lazy_geom,
+                    lazy_cells,
+                    make_save_opts(false, 0, false, false)
+                );
+                ma_map::LayeredMap lazy_lm(make_layered_config(1.0, 1.0, 1.0, 1.0, 0.1));
+                lazy_lm.setMode(ma_map::MapMode::NAVIGATION);
+                const bool lazy_loaded = lazy_saved && lazy_lm.loadStaticMap(lazy_saved->pgm_path).has_value();
+                lazy_lm.setMode(ma_map::MapMode::MAPPING);
+                const Eigen::Vector2d probe = lazy_geom.indexToPos(lazy_geom.posToIndex(Eigen::Vector2d(0.25, 0.25)));
+                lazy_lm.updateFromPerception(make_terrain_frame(0.1, {{probe.x(), probe.y(), 0.0}}));
+                const auto lazy_snap = lazy_lm.getSnapshot();
+                const bool lazy_remap = lazy_loaded && lazy_snap != nullptr
+                    && lazy_snap->outOfBoundsPolicy() == grid_map::OutOfBoundsPolicy::FREE
+                    && snapshot_is_occ(lazy_snap, probe.x(), probe.y());
+                const auto lazy_resaved = lazy_lm.saveExploredMap((tmp_dir / "lazy_remap_save").string());
+                ok &= check(
+                    lazy_remap && lazy_resaved.has_value(),
+                    "LayeredMap NAV load then MAPPING reallocates persistent without empty-buffer read"
+                );
+            }
+
+            {
+                ma_map::LayeredMap streak_lm(make_layered_config(1.0, 1.0, 1.0, 1.0, 0.1));
+                streak_lm.updateFromPerception(make_terrain_frame(0.1, {{0.45, 0.45, 0.0}}, {{-0.45, -0.45, 0.0}}));
+                streak_lm.updateFromPerception(make_terrain_frame(0.1, {}, {{0.45, 0.45, 0.0}}));
+                const bool first_free_keeps_occ = snapshot_is_occ(streak_lm.getSnapshot(), 0.45, 0.45);
+                streak_lm.setMode(ma_map::MapMode::NAVIGATION);
+                streak_lm.setMode(ma_map::MapMode::MAPPING);
+                const bool restored_occ = snapshot_is_occ(streak_lm.getSnapshot(), 0.45, 0.45);
+                streak_lm.updateFromPerception(make_terrain_frame(0.1, {}, {{0.45, 0.45, 0.0}}));
+                const bool second_free_clears = !snapshot_is_occ(streak_lm.getSnapshot(), 0.45, 0.45);
+                bool reloaded_free = false;
+                if (const auto saved = streak_lm.saveExploredMap(
+                        (tmp_dir / "streak_saved").string(),
+                        make_save_opts(false, 0, false, false)
+                    ))
+                {
+                    const auto loaded = ma_map::MapIO::load(saved->yaml_path);
+                    if (loaded) {
+                        const Eigen::Vector2i a = loaded->geometry.posToIndex(Eigen::Vector2d(0.45, 0.45));
+                        const Eigen::Vector2i b = loaded->geometry.posToIndex(Eigen::Vector2d(-0.45, -0.45));
+                        reloaded_free = loaded->geometry.isInside(a) && loaded->geometry.isInside(b)
+                            && loaded->cells[static_cast<size_t>(loaded->geometry.toAddress(a))]
+                                == ma_map::CellState::FREE
+                            && loaded->cells[static_cast<size_t>(loaded->geometry.toAddress(b))]
+                                == ma_map::CellState::FREE;
+                    }
+                }
+                ok &= check(
+                    first_free_keeps_occ && restored_occ && second_free_clears && reloaded_free,
+                    "LayeredMap preserves free-clear streak and explored FREE across mode switch and save/reload"
+                );
+            }
+
             // 语义更新复用已匹配槽位时跳过 ESDF/占据复制，逐轮核对 ESDF、槽位复用、快照不可变与 FoldGuard 门禁
             ma_map::LayeredMap sem_lm(make_layered_config(1.0, 1.0, 1.0, 1.0, 0.1));
             const auto sem_geom = sem_lm.getSnapshot()->geometry();
@@ -2506,6 +2599,19 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 !mm.process_cloud(make_gate_pc(true), 4000.0) && !mm.get_robot_position().has_value()
                     && mm.get_grid_map() == inv_snap,
                 "MaMap invalidate_odom clears old odom and pending cloud frame"
+            );
+            mm.set_mode(ma_map::MapMode::NAVIGATION);
+            mm.set_viz_capture(ma_map::MaMap::VizCaptureFlags {true, false});
+            mm.update_odom(gate_pose, 5000.0);
+            mm.update_cloud(make_gate_pc(true), 5000.0);
+            const auto newest_one_point = make_gate_pc(false);
+            mm.update_cloud(newest_one_point, 5000.1);
+            mm.update_map();
+            std::vector<Eigen::Vector3f> step_filtered;
+            (void)mm.copy_filtered_cloud(step_filtered);
+            ok &= check(
+                step_filtered.size() == newest_one_point.size(),
+                "MaMap step input keeps latest overwritten cloud frame"
             );
 
             // 实际链路：障碍→穿透→空/全无效帧→穿透；倾角暂停同样打断连续射线证据且不刷新有效帧
@@ -3089,6 +3195,24 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                     && loaded_cfg.perception_map_overhang_ground_radius == 6,
                 "MaMap loads consolidated perception robot/mapping parameters from config/map.yaml"
             );
+            {
+                const auto sensor_cfg = ma_map::detail::makeSensorModelConfig(loaded_cfg);
+                ma_map::OnlineTerrainMapper::Config base_cfg;
+                base_cfg.resolution = 0.2;
+                ma_map::detail::applySharedOnlineTerrainMapperConfig(loaded_cfg, base_cfg);
+                const auto full_cfg = ma_map::detail::makeOnlineTerrainMapperConfig(loaded_cfg);
+                ok &= check(
+                    (sensor_cfg.t_base_lidar - loaded_cfg.perception_t_base_lidar).norm() < 1e-12
+                        && (sensor_cfg.rpy_deg - loaded_cfg.perception_rpy_deg).norm() < 1e-12
+                        && sensor_cfg.max_range == loaded_cfg.perception_sensor_max_range && base_cfg.resolution == 0.2
+                        && base_cfg.trust_range == loaded_cfg.perception_map_trust_range
+                        && base_cfg.footprint_ground_offset == 0.0
+                        && std::abs(full_cfg.resolution - loaded_cfg.grid_map_resolution) < 1e-12
+                        && full_cfg.footprint_ground_offset == loaded_cfg.perception_footprint_ground_offset
+                        && full_cfg.terrain.robot_height == loaded_cfg.perception_robot_height,
+                    "Shared online/offline perception config conversion preserves overrides and defaults"
+                );
+            }
             ok &= check(
                 !second_map->get_robot_position().has_value(),
                 "Second MaMap constructs without init_once failure and starts with empty robot position"

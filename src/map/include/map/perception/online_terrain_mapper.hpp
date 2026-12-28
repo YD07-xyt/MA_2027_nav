@@ -207,6 +207,7 @@ private:
     auto findTileLocked(int32_t tx, int32_t ty) const -> const Tile*;
     auto findTileMutableLocked(int32_t tx, int32_t ty) -> Tile*;
     auto tileHasBleedCandidateLocked(int32_t tx, int32_t ty) const -> bool;
+    auto hasBleedCandidateNearLocked(const Tile& tile, int32_t tx, int32_t ty, int32_t lx, int32_t ly) const -> bool;
     auto isRawStaticOccupied(const ZEntry& cell) const -> bool;
     auto findColumnLocked(int32_t vx, int32_t vy) const -> const ZColumn*;
     auto
@@ -256,7 +257,6 @@ private:
 
     mutable std::mutex mtx_;
     ankerl::unordered_dense::map<uint64_t, std::unique_ptr<Tile>> tiles_;
-    bool has_tiles_ = false;
     int32_t min_tile_tx_ = 0;
     int32_t max_tile_tx_ = 0;
     int32_t min_tile_ty_ = 0;

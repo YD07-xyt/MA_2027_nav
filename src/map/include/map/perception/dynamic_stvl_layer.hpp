@@ -1,6 +1,6 @@
 #pragma once
 
-#include "map/layered/layered_map.hpp"
+#include "map/core/static_nav_context.hpp"
 #include "map/perception/local_terrain_frame.hpp"
 #include "map/perception/sensor_model.hpp"
 #include "utils/clock.hpp"

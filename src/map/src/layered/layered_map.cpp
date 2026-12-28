@@ -43,7 +43,6 @@ LayeredMap::LayeredMap(const Config& config): config_(config) {
 
     static_layer_.resize(geometry_, Eigen::Vector2i::Zero(), false);
     persistent_layer_.resize(geometry_, Eigen::Vector2i::Zero(), false);
-    dynamic_layer_.resize(geometry_, Eigen::Vector2i::Zero(), false);
     semantics_layer_.resize(geometry_, Eigen::Vector2i::Zero(), false);
 
     composed_occ_.assign(geometry_.cellCount(), 0);
@@ -58,18 +57,48 @@ LayeredMap::LayeredMap(const Config& config): config_(config) {
 }
 
 auto LayeredMap::setMode(MapMode mode) -> void {
+    setModeImpl(mode, {});
+}
+
+auto LayeredMap::setModeImpl(MapMode mode, const std::function<void()>& before_commit) -> void {
     std::lock_guard<std::mutex> lock(back_mtx_);
     if (mode_ == mode) {
         return;
     }
+
+    if (mode == MapMode::NAVIGATION) {
+        // 先在临时层对象完成目标缓冲分配；失败时保持原模式、越界策略和旧层不变，可重试。
+        DynamicObstacleLayer next_dynamic;
+        next_dynamic.resize(geometry_, Eigen::Vector2i::Zero(), false);
+        if (before_commit) {
+            before_commit();
+        }
+        dynamic_layer_ = std::move(next_dynamic);
+        const auto cells = persistent_layer_.cells();
+        const bool no_mapping_data =
+            std::all_of(cells.begin(), cells.end(), [](CellState state) { return state == CellState::UNKNOWN; });
+        if (no_mapping_data) {
+            persistent_layer_ = PersistentMapLayer {};
+        }
+    } else {
+        if (persistent_layer_.occupancy().size() != geometry_.cellCount()) {
+            PersistentMapLayer next_persistent;
+            next_persistent.resize(geometry_, Eigen::Vector2i::Zero(), false);
+            if (before_commit) {
+                before_commit();
+            }
+            persistent_layer_ = std::move(next_persistent);
+        } else if (before_commit) {
+            before_commit();
+        }
+        dynamic_layer_ = DynamicObstacleLayer {};
+    }
+
     mode_ = mode;
     oob_policy_ =
         (mode_ == MapMode::NAVIGATION) ? grid_map::OutOfBoundsPolicy::OCCUPIED : grid_map::OutOfBoundsPolicy::FREE;
     if (snapshot_pool_) {
         snapshot_pool_->setDefaultOutOfBoundsPolicy(oob_policy_);
-    }
-    if (mode_ == MapMode::NAVIGATION) {
-        dynamic_layer_.reset();
     }
     composeOccupancyLocked();
     publishComposedLocked(/*force_publish=*/true);
@@ -177,11 +206,18 @@ auto LayeredMap::loadStaticMap(std::string_view map_path) -> tl::expected<LoadRe
 
     {
         std::lock_guard<std::mutex> lock(back_mtx_);
+        PersistentMapLayer prepared_persistent;
+        DynamicObstacleLayer prepared_dynamic;
+        if (mode_ == MapMode::MAPPING) {
+            prepared_persistent.resize(loaded->geometry, Eigen::Vector2i::Zero(), false);
+        } else {
+            prepared_dynamic.resize(loaded->geometry, Eigen::Vector2i::Zero(), false);
+        }
         geometry_ = loaded->geometry;
         max_size_warned_ = false;
         static_layer_.load(*loaded);
-        persistent_layer_.resize(geometry_, Eigen::Vector2i::Zero(), false);
-        dynamic_layer_.resize(geometry_, Eigen::Vector2i::Zero(), false);
+        persistent_layer_ = std::move(prepared_persistent);
+        dynamic_layer_ = std::move(prepared_dynamic);
         semantics_layer_.resize(geometry_, Eigen::Vector2i::Zero(), false);
 
         composed_occ_.assign(geometry_.cellCount(), 0);
@@ -496,7 +532,6 @@ auto LayeredMap::expandByCellsLocked(int dx_neg, int dx_pos, int dy_neg, int dy_
 
     static_layer_.resize(new_geom, shift, true);
     persistent_layer_.resize(new_geom, shift, true);
-    dynamic_layer_.resize(new_geom, shift, true);
     semantics_layer_.resize(new_geom, shift, true);
 
     geometry_ = new_geom;
