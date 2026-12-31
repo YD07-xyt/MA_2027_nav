@@ -699,30 +699,12 @@ void GlobalPlanner2d::controller_callback() {
     const double c = std::cos(yaw);
     const double s = std::sin(yaw);
 
-    // 当前 MPC 状态速度：优先用上一帧 MPC 指令，避免里程计噪声/超速导致 infeasible
-    double vx_world_state = 0.0;
-    double vy_world_state = 0.0;
-
-    if (has_last_mpc_cmd_) {
-        // 使用上一帧 MPC 的 world 速度指令
-        vx_world_state = last_vx_world_cmd_;
-        vy_world_state = last_vy_world_cmd_;
-    } else {
-        // 第一帧：用里程计速度，但限幅到合理范围，避免一开始就 infeasible
-        // Super-LIO /lio/base_odom 的 twist.linear 是世界系速度（ESKF 中 v 由 R*acc+g 积分），
-        // child_frame_id=base_link 只是标注，不需要再按 yaw 旋转。
-        const double vx_world_odom = current_pose_snapshot->v.x();
-        const double vy_world_odom = current_pose_snapshot->v.y();
-
-        // 限幅到 MPC 速度约束内
-        constexpr double kMaxVel = 3.0;
-        vx_world_state = std::clamp(vx_world_odom, -kMaxVel, kMaxVel);
-        vy_world_state = std::clamp(vy_world_odom, -kMaxVel, kMaxVel);
-    }
-
-    // 4 状态 MPC: [x, y, vx, vy]
+    // z-localization body_odometry 和 Super-LIO base_odom 的线速度均已在全局系。
+    // 仅夹紧求解输入，保留实际运动状态供制动和到达判断。
+    const auto& bounds = config.mpc_params;
     control::StateVector x0;
-    x0 << current_xytheta->x(), current_xytheta->y(), vx_world_state, vy_world_state;
+    x0.head<2>() = pos;
+    x0.tail<2>() = current_pose_snapshot->v.head<2>().cwiseMax(bounds.x_min.tail<2>()).cwiseMin(bounds.x_max.tail<2>());
 
     control::InputVector u_cmd;
     std::vector<control::StateVector> predicted_states;
@@ -735,16 +717,21 @@ void GlobalPlanner2d::controller_callback() {
         return;
     }
 
-    // dt 是预测网格步长；控制输出只积分本周期实际过去的时间，暂停/回拨时不累加。
+    // 控制输出按实际周期限制变化量，暂停/回拨时不累加。
     if (predicted_states.size() < 2) {
         abort_command();
         return;
     }
 
-    // 4 状态索引: 0=x, 1=y, 2=vx, 3=vy；施加洞口虚拟门禁制动速度包络并回写给下一帧 MPC x0
-    const auto& bounds = config.mpc_params;
-    const Eigen::Vector2d accel = u_cmd.cwiseMax(bounds.u_min).cwiseMin(bounds.u_max);
-    Eigen::Vector2d vel_world = x0.tail<2>() + accel * dt_ctrl;
+    // 指令积分以实际下发值为起点，不将底盘打滑、测速跳变直接叠加到指令。
+    const Eigen::Vector2d previous =
+        has_last_mpc_cmd_ ? Eigen::Vector2d(last_vx_world_cmd_, last_vy_world_cmd_) : Eigen::Vector2d(x0.tail<2>());
+    // 允许一个预测步的跟踪误差：静摩擦下仍可累加起步指令，持续阻挡时不无限积分。
+    const Eigen::Vector2d error = previous - x0.tail<2>();
+    const Eigen::Vector2d lead = error.cwiseMax(bounds.u_min * bounds.dt).cwiseMin(bounds.u_max * bounds.dt);
+    const Eigen::Vector2d requested = lead - error + u_cmd * dt_ctrl;
+    const Eigen::Vector2d delta = requested.cwiseMax(bounds.u_min * dt_ctrl).cwiseMin(bounds.u_max * dt_ctrl);
+    Eigen::Vector2d vel_world = previous + delta;
     vel_world = vel_world.cwiseMax(bounds.x_min.tail<2>()).cwiseMin(bounds.x_max.tail<2>());
     if (control::FoldGuard::apply_velocity_gate(vel_world, fold_decision)) {
         warn_fold_gate_throttled();

@@ -189,7 +189,7 @@ private:
     double t_track_ = 0.0;
     std::optional<double> last_fold_cmd_pub_sec_;
     double last_fold_warn_sec_ = -1e9;
-    // 保存上一帧 MPC 的 world 速度指令，作为下一帧 x0 的速度状态
+    // 上次下发的全局系速度仅用于指令积分；MPC 速度状态来自里程计。
     double last_vx_world_cmd_ = 0.0;
     double last_vy_world_cmd_ = 0.0;
     bool has_last_mpc_cmd_ = false;
