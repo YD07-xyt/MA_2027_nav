@@ -50,9 +50,15 @@ path_planning → 3d_occ_map + utils
 
 - 感知帧与动态层：`MaMap::process_cloud` 仅对有效里程计（有限位置、有限非零四元数）、时间同步通过、存在有效观测点且未处于倾角暂停的帧返回 `true`，不以占据是否变化为判据；无里程计、不同步、空或全无效观测不写静态地图、不污染原点。导航模式同步空/全无效帧仅推进 STVL 时间衰减并打断穿透计数（可清除过期动态障碍，不新增障碍、不刷新有效帧）；倾角暂停帧冻结衰减与写入。建图有效帧直接复用 `OnlineTerrainMapper` 的真实 hit（`<=trust_range`）/clear（`<=clear_range`）判据：无有效 hit/clear 的回波不写脚印、不递增版本也不视为有效帧；离线直接调用 `integrateFrame` 保留脚印建图兼容行为。`MaMap::invalidate_odom()` 使旧里程计与待处理帧立即失效。STVL 快速确认保持到清除或过期，射线清除要求连续穿透；无事件时间使用注入时钟并隔离事件/本地时钟域。旧分步更新 API 保持兼容。
 - 地图保存事务：三维建图全局导出在稠密分配前复用 `grid_map.max_map_size` 限幅并做 64 位尺寸/分配检查（含 `nx*ny > INT_MAX` 拒绝），超限返回错误且不回退二维保存或覆盖旧文件。`MapIO::save` 在目标同目录独占创建临时子目录存放 `.pgm`/`.yaml`/可选 `.terrain.bin` 暂存与备份，全部成功后提交，失败回滚并清理本次临时产物，回滚异常会报告并保留可恢复备份；无先验重存会事务性移除同名旧 `.terrain.bin`，不删除无关产物；同进程 MapIO 读写串行化，不保证跨进程事务或断电/落盘持久性。导航保存仍输出静态层叠加动态占据的融合图，并保留地形先验与净空阈值语义。
-- ROS 输入门控：`ros2.control_odom_timeout_sec` 与 `ros2.cloud_timeout_sec` 为可选配置，默认 `0`（单位秒，各自独立关闭），跟随节点注入时钟（`use_sim_time` 时 `/clock`，否则 `steady_clock`）。无效 odom（非有限位姿/速度或零/非有限四元数）被丢弃且不刷新有效接收时间，并调用 `MaMap::invalidate_odom()` 清除旧位姿/待处理帧；点云仅在 `process_cloud` 返回 `true` 后记为有效接收。任一启用项未收到、超时或时钟倒退时，控制撤销活动轨迹并持续发零速，恢复后须重新生成并交接新有效轨迹；规划任务 deadline 不因输入失联暂停。
+- [ROS 输入门控](nav_safety/06_input_timeout.md)：实车和仿真 YAML 分别为 `ros2.control_odom_timeout_sec` 和 `ros2.cloud_timeout_sec` 配置 0.2 s、0.5 s，历史配置缺省或显式 `0` 时独立关闭，跟随节点注入时钟（`use_sim_time` 时 `/clock`，否则 `steady_clock`）。无效 odom 不刷新有效接收时间，地图位姿源失效会清除旧位姿/待处理帧；点云仅在 `process_cloud` 返回 `true` 后记为有效接收。任一启用项未收到、超时或时钟倒退时，控制撤销活动轨迹并持续发零速，恢复后须重新生成并交接新有效轨迹；规划任务 deadline 不因输入失联暂停。
 - 任务结束与失败重试：任务成功、失败、超时或目标/航点抢占时清除待交接轨迹并撤销活动轨迹（新有效轨迹前发零速）；失败结束清除同目标去重缓存以允许重试。新任务代次调用 `FsmReplan::reset_task()` 清空轨迹/目标缓存与多点进度并回到 IDLE；同代次超时恢复/重试调用 `FsmReplan::request_replan()` 丢弃已提交轨迹缓存并强制完整重规划，保留已确认目标与多点当前进度。
 - 地图内存与配置：`LayeredMap` 按模式持有图层缓冲，MAPPING 使用持久层并保留跨 `MAPPING -> NAVIGATION -> MAPPING` 的建图数据，NAVIGATION 按固定几何分配动态层；NAV 加载静态图会释放已重置的持久层，切回 MAPPING 时按需恢复，MAPPING 扩图不分配动态层。线上感知与离线建图工具共享 `src/map/src/perception/perception_config.hpp` 中的配置字段映射，同时保留离线 CLI 覆盖与原有默认值。
+
+## 导航安全行为与问题记录
+
+- 感知与输入：[地图模式](nav_safety/12_map_modes.md)、[断流保护](nav_safety/06_input_timeout.md)、[动态交叉预警](nav_safety/13_crossing_guard.md)。导航时持续采集过滤云和已确认动态云，预警不写静态地图。
+- 搜索与任务：[起点恢复](nav_safety/09_start_snap.md)、[搜索预算](nav_safety/15_search_budget.md)、[目标外推](nav_safety/10_goal_adjustment.md)、[碰撞撤销](nav_safety/01_collision_stop.md)、[最终停车](nav_safety/11_stop_at_goal.md)。
+- 运动控制：[实际周期](nav_safety/02_control_period.md)、[速度反馈](nav_safety/04_velocity_feedback.md)、[合量限制](nav_safety/14_vector_limits.md)、[反向抢占](nav_safety/03_reverse_preemption.md)、[制动上限](nav_safety/05_braking.md)、[预测净空](nav_safety/08_prediction_check.md)。[执行器](nav_safety/07_executor.md)允许规划和控制并行。控制拒绝预测轨迹后禁止旧规划提交，由规划组消费重规划请求。
 
 ## 当前验证能力
 
