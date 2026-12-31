@@ -13,7 +13,7 @@
 | ROS 编排 | GlobalPlanner2d 尚含业务编排与状态维护 | 独立任务确认接口与职责后逐步处理 |
 | 配置路径 | `config/planner_sim.yaml` 与 `config/planner.yaml` 内含 `src/navigation/...` 历史相对路径；嵌套路径按进程工作目录解析，覆盖 `planner_params_path` 不改变解析基准 | 确认仓库内资源/部署路径、启动工作目录及相对基准，单独调整配置与测试 |
 | 配置语义 | 静态可解析不代表范围、单位、必填和退化合法；`use_sim_time` 为独立 ROS 参数，不由 YAML 控制 | 明确不变式，再由真实 yaml-cpp 加载与 ROS 参数场景验证 |
-| 并发/性能 | 核心离线模块已有 `bench_nav_pipeline` + `run_bench.py`/`compare_bench.py --strict` 改前/改后对比流程；ROS 回调组、`spin_some()` 调度行为、TSan/ASan 并发插桩与高频分配尚未系统验收 | 补齐真实 ROS 共享状态与调度测试、Sanitizer、按阶段分配测量及同机协议对比 |
+| 并发/性能 | 核心离线模块已有 `bench_nav_pipeline` + `run_bench.py`/`compare_bench.py --strict` 改前/改后对比流程；ROS 回调组、多线程 `spin()` 调度行为、TSan/ASan 并发插桩与高频分配尚未系统验收 | 补齐真实 ROS 共享状态与调度测试、Sanitizer、按阶段分配测量及同机协议对比 |
 | 文档证据 | 静态入口已接入 `check_docs.py` 本地链接检查；工作区 `docs/tools/` 的 9 个已跟踪文件处于删除状态；未跟踪文档不纳入门禁或强制要求 | 先确认旧工具去留，需要时以独立夹具验证路径、输入/输出和失败传播 |
 | 实机 | 无 ROS 运行或实机证据 | 按配置版本与场景记录，不以静态通过或离线自检替代 |
 

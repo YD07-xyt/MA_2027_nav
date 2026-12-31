@@ -359,7 +359,7 @@ GlobalPlanner2d::GlobalPlanner2d(rclcpp::Node::SharedPtr nh_, std::string params
     pub_viz_timer_ = nh->create_wall_timer(
         std::chrono::milliseconds(100),
         [this]() { pub_callback(); },
-        map_cb_group_ // 可视化与地图/里程计同组串行，绝不阻塞 100Hz MPC 控制回调
+        map_cb_group_ // 可视化与地图/里程计同组串行，与控制组可并行调度
     );
 
     // 接收 rviz2 "Publish Point" 工具点选的点（geometry_msgs/PointStamped，默认 /clicked_point），

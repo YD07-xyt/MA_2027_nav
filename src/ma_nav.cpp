@@ -35,12 +35,8 @@ int main(int argc, char** argv) {
         rclcpp::ExecutorOptions(), global_planner_2d.get_num_threads() /* 线程数 */);
     executor.add_node(nh);
 
-    rclcpp::WallRate rate(1000);
-    while (rclcpp::ok()) {
-        // 注意：不要在这里同时调用 spin_some，executor 已经接管 spin
-        executor.spin_some(); 
-        rate.sleep();
-    }
+    // 由执行器调度各互斥回调组；spin 返回时工作线程已退出，回调借用的规划器仍存活。
+    executor.spin();
 
     rclcpp::shutdown();
     return 0;

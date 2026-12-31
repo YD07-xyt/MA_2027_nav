@@ -28,7 +28,7 @@ path_planning → 3d_occ_map + utils
 
 ## 通信与执行边界
 
-节点 main 创建 `MultiThreadedExecutor`（线程数来自 YAML `ros2.num_threads`，`0` 表示使用 CPU 核心数），并在 1000 Hz `WallRate` 循环中调用 `executor.spin_some()`，不使用 `executor.spin()`。
+节点 main 创建 `MultiThreadedExecutor`（线程数来自 YAML `ros2.num_threads`，`0` 表示交由 rclcpp 选择），使用 [`executor.spin()`](nav_safety/07_executor.md) 调度各回调组。
 
 | 数据/任务 | 当前入口与归属 |
 | :--- | :--- |
@@ -42,7 +42,7 @@ path_planning → 3d_occ_map + utils
 | 折叠闭环与导航反馈 | GlobalPlanner2d 发布 `ros2.fold_cmd_topic_name`（默认 `/ma_nav/fold`）、`/ma_nav/nav_feedback`；在 control callback group 订阅 `ros2.fold_feedback_topic_name`（默认 `/ma_nav/fold_state`，`std_msgs/Bool`）驱动 `control::FoldGuard` 闭环门禁 |
 | 地图/隧道保存 | 配置命名的 Trigger 服务，输出路径来自 YAML（相对进程工作目录） |
 
-回调组划分只限制同一 MutuallyExclusive 组内并发，不证明跨组数据安全，也不能保证控制回调不受阻（受 `spin_some()` 轮询、线程调度及共享状态影响）；地图快照、目标/轨迹等共享状态的锁与生命周期按实际成员读写核查。现有 topic、frame、QoS、频率和比赛状态优先级变更均按根规范确认。
+回调组划分只限制同一 MutuallyExclusive 组内并发，不证明跨组数据安全，也不能保证控制回调不受阻（受线程调度及共享状态影响）；地图快照、目标/轨迹等共享状态的锁与生命周期按实际成员读写核查。现有 topic、frame、QoS、频率和比赛状态优先级变更均按根规范确认。
 
 ## 地图与输入安全契约
 

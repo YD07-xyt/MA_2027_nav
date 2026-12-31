@@ -83,7 +83,7 @@ private:
     rclcpp::CallbackGroup::SharedPtr planner_cb_group_;
     rclcpp::CallbackGroup::SharedPtr control_cb_group_; // 控制器
 
-    // 保护 clicked_regions_ 与语义区域写入临界区（MaMap 快照读写由内部锁保护）
+    // 点选与保存由默认互斥组串行调度；MaMap 快照读写由内部锁保护。
     mutable std::shared_mutex map_mutex_;
 
     // 时间源：use_sim_time 时订阅 /clock 并注入 MaMap，否则使用 steady_clock。

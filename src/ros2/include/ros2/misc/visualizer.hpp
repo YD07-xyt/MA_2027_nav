@@ -57,6 +57,7 @@ private:
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr prior_ground_pub;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr prior_overhang_pub;
 
+    // 以下订阅缓存、节流时间和点云缓冲由地图互斥组独占，规划组发布路径时不得复用。
     // 2D 地图/ESDF 与 stvl_prior 3D 调试图层的 revision 缓存：无订阅者或数据未变化时跳过扫描与消息分配。
     PubTrack occ_map_track_;
     PubTrack occ_grid_track_;
