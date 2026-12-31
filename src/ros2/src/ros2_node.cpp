@@ -1097,6 +1097,7 @@ void GlobalPlanner2d::odom_callback(const nav_msgs::msg::Odometry::SharedPtr& ms
     pose_state.v.x() = twist.linear.x;
     pose_state.v.y() = twist.linear.y;
     pose_state.v.z() = twist.linear.z;
+    pose_state.rcv = true;
     pose_state.yaw = yaw;
     pose_state.wz = twist.angular.z;
     const Eigen::Vector3d xytheta(pos.x, pos.y, yaw);

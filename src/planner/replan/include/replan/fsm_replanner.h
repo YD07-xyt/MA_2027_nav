@@ -91,6 +91,7 @@ public:
         MINCO_OPT_FIALED, // 后端样条轨迹优化失败（保留历史枚举拼写）
     };
     using path = tl::expected<ResultPath, PathError>;
+    // 两种目标共用：current_pose.rcv 为 true 时 v.xy 是实测全局速度 (m/s)，否则沿用参考热启动。
     // 接收不可变地图快照；grid_map 为空时返回 PLANNING_FAILED，不改变内部状态与已提交轨迹。
     // 失败只返回单次错误，已提交的轨迹保持不变。
     auto plan(

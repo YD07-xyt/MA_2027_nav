@@ -3530,11 +3530,22 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             ok &= check(collision_count == 3, "FsmReplan revokes even when a detour succeeds");
 
             // 反向刹车段计时跟随注入的 utils::ManualClock
+            replan::FsmReplan preempt(env.planner_cfg);
+            auto moving = st_mid;
+            moving.rcv = true;
+            moving.v << 1.2, 0.0, 0.0;
+            preempt.reset_task();
+            const auto reverse = preempt.plan(st_start, moving, mon_gm);
+            ok &= check(
+                reverse && reverse->ma_spline_traj.brake.duration > 0.0
+                    && reverse->ma_spline_traj.brake.v0.isApprox(Eigen::Vector2d(1.2, 0.0)),
+                "FsmReplan preserves measured velocity across task reset"
+            );
             replan::FsmReplan brake_fsm(env.planner_cfg);
             mon_clk.setSec(20.0);
             brake_fsm.set_clock(mon_clk.asClock());
             const auto r_fwd = brake_fsm.plan(st_goal, st_start, mon_gm);
-            const auto r_rev = brake_fsm.plan(st_start, st_mid, mon_gm);
+            const auto r_rev = brake_fsm.plan(st_start, moving, mon_gm);
             const bool has_brake = r_fwd.has_value() && r_rev.has_value() && r_rev->is_new_trajectory
                 && r_rev->ma_spline_traj.brake.duration > 1e-3;
             ok &= check(has_brake, "FsmReplan generates reverse brake segment for clock test");

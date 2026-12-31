@@ -662,8 +662,7 @@ auto FsmReplan::Impl::plan_goals(
 
     const bool start_moved = (start - robot_pos).norm() > 1e-6;
 
-    // 起点速度/加速度：取机器人在上一条参考（刹车段 + 样条）上最近投影时刻的计划 v(t)、a(t)
-    // （同 navkit prepareHotStart）。不使用里程计速度；没有可用的上一条参考时按静止处理。
+    // 旧轨迹提供热启动加速度；无测速的离线调用仍沿用原参考速度。
     Eigen::Vector2d start_vel = Eigen::Vector2d::Zero();
     Eigen::Vector2d start_acc = Eigen::Vector2d::Zero();
     bool hot_start = false;
@@ -675,6 +674,11 @@ auto FsmReplan::Impl::plan_goals(
             ma_spline_opt::sample_xy(cur_traj, best_t, p, start_vel, start_acc);
             hot_start = true;
         }
+    }
+
+    if (current_pose.rcv) {
+        start_vel = current_pose.v.head<2>();
+        if (!start_vel.allFinite()) return fail(PathError::PLANNING_FAILED);
     }
 
     const int timeout_ms = std::max(1, planner_config_.path_planning_params.search_timeout_ms);
@@ -707,7 +711,7 @@ auto FsmReplan::Impl::plan_goals(
     // ---------- 反向：速度与新路径首段夹角 > 90° ----------
     // 先沿当前速度方向匀减速刹停（刹车段），再从刹停点以零速规划反向轨迹。
     ma_spline_opt::BrakeSegment brake;
-    constexpr double kMinBrakeSpeed = 0.2; // 低于该速度不单独规划刹车段，直接按静止起步
+    constexpr double kMinBrakeSpeed = 0.1; // 与控制侧实测停稳阈值一致，单位 m/s
     const double speed = start_vel.norm();
     if (first_dir.norm() > 0.5 && speed > 1e-6 && start_vel.dot(first_dir) < 0.0) {
         if (speed > kMinBrakeSpeed) {
