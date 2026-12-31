@@ -945,8 +945,9 @@ auto FsmReplan::Impl::plan_brake_segment(
     }
 
     const auto& rp = planner_config_.replan_params;
-    const double a_nom = std::max(rp.brake_acc, 1e-3);
-    const double a_cap = std::max(rp.brake_acc_max, a_nom);
+    const double available = std::max(1e-3, planner_config_.path_planning_params.max_acc);
+    const double a_nom = std::clamp(rp.brake_acc, 1e-3, available);
+    const double a_cap = std::clamp(rp.brake_acc_max, a_nom, available);
     const Eigen::Vector2d dir = v0 / speed;
 
     // 射线最远只需检查以最小减速度刹停的距离

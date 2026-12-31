@@ -21,6 +21,7 @@
 #include <optional>
 #include <spdlog/spdlog.h>
 #include <span>
+#include <stdexcept>
 #include <std_msgs/msg/detail/bool__struct.hpp>
 #include <std_msgs/msg/detail/int16__struct.hpp>
 #include <string>
@@ -284,6 +285,13 @@ GlobalPlanner2d::GlobalPlanner2d(rclcpp::Node::SharedPtr nh_, std::string params
     nav_state(replan::FsmReplan::PathState::IDLE),
     mpc_(config.mpc_params),
     fold_guard_(config.fold_params) {
+    auto& brake = config.planner_config.replan_params;
+    const double brake_limit = std::min(config.mpc_params.u_max.minCoeff(), -config.mpc_params.u_min.maxCoeff());
+    if (!(brake_limit > 0.0)) {
+        throw std::invalid_argument("MPC acceleration bounds must allow braking along both axes");
+    }
+    brake.brake_acc = std::min(brake.brake_acc, brake_limit);
+    brake.brake_acc_max = std::min(brake.brake_acc_max, brake_limit);
     fsm_replanner.set_param(config.planner_config);
 
     // 时间源：use_sim_time=true 时全程跟随 /clock（仿真/回放）；false 使用 steady_clock（真机）。
@@ -504,6 +512,7 @@ void GlobalPlanner2d::revoke_active_trajectory() {
     active_traj_task_gen_ = 0;
     t_track_ = 0.0;
     emergency_stop_until_sec_.reset();
+    awaiting_brake_stop_ = false;
     zero_cmd_required_ = true;
 }
 
@@ -624,6 +633,7 @@ void GlobalPlanner2d::controller_callback() {
             active_traj_task_gen_ = incoming_task_gen;
             mpc_.set_trajectory(ma_traj_interface_);
             t_track_ = ma_traj_interface_->nearest_time(pos);
+            awaiting_brake_stop_ = awaiting_brake_stop_ || ma_traj_interface_->brake_duration() > 0.0;
             if (ma_traj_interface_->brake_emergency()) {
                 const auto brake_ms = static_cast<int64_t>(ma_traj_interface_->brake_duration() * 1000.0);
                 emergency_stop_until_sec_ = gate_snapshot.now_sec + static_cast<double>(brake_ms) * 1e-3;
@@ -664,6 +674,14 @@ void GlobalPlanner2d::controller_callback() {
     const double dt_ctrl =
         last_control_time_sec_.has_value() ? std::clamp(now_sec - last_control_time_sec_.value(), 0.0, 0.05) : 0.0;
     last_control_time_sec_ = now_sec;
+    if (has_valid_traj && awaiting_brake_stop_ && !in_emergency_stop) {
+        if (current_pose_snapshot->v.head<2>().norm() <= 0.1) {
+            awaiting_brake_stop_ = false;
+            t_track_ = ma_traj_interface_->nearest_time_from(pos, ma_traj_interface_->brake_duration());
+        } else if (t_track_ + dt_ctrl >= ma_traj_interface_->brake_duration()) {
+            in_emergency_stop = true;
+        }
+    }
     if (has_valid_traj && !in_emergency_stop) {
         // 刹车段内按时间推进游标（反向样条与刹车段位置重合，按位置搜索会卡在刹停点附近）；之后按位置更新
         if (t_track_ < ma_traj_interface_->brake_duration()) {
@@ -801,6 +819,15 @@ void GlobalPlanner2d::controller_callback() {
     vel_world = vel_world.cwiseMax(bounds.x_min.tail<2>()).cwiseMin(bounds.x_max.tail<2>());
     if (vel_world.norm() > limits.max_vel) {
         vel_world *= limits.max_vel / vel_world.norm();
+    }
+    if (awaiting_brake_stop_) {
+        // 刹车期间不得再加速或提前反向，已发零速时保持零速。
+        const double cap = std::min(previous.norm(), current_pose_snapshot->v.head<2>().norm());
+        if (vel_world.dot(current_pose_snapshot->v.head<2>()) <= 0.0) {
+            vel_world.setZero();
+        } else if (vel_world.norm() > cap) {
+            vel_world *= cap / vel_world.norm();
+        }
     }
     if (control::FoldGuard::apply_velocity_gate(vel_world, fold_decision)) {
         warn_fold_gate_throttled();

@@ -201,6 +201,7 @@ private:
     std::optional<double> last_control_time_sec_;
     // 反向刹车距离不够时的急停截止时刻：之前一直发零速，之后跳过刹车段从样条起点跟踪
     std::optional<double> emergency_stop_until_sec_;
+    bool awaiting_brake_stop_ = false; // 控制组独占：实测停稳后才允许进入反向样条
     // 可视化发布节流时刻（double 秒，跟随注入时钟）
     double last_pub_sec_ = -1.0;
 

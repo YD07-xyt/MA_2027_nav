@@ -3550,6 +3550,10 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 && r_rev->ma_spline_traj.brake.duration > 1e-3;
             ok &= check(has_brake, "FsmReplan generates reverse brake segment for clock test");
             if (has_brake) {
+                ok &= check(
+                    r_rev->ma_spline_traj.brake.acc.norm() <= env.planner_cfg.path_planning_params.max_acc + 1e-9,
+                    "FsmReplan brake acceleration within planning limit"
+                );
                 const double half_brake = 0.5 * r_rev->ma_spline_traj.brake.duration;
                 mon_clk.advanceSec(half_brake);
                 const auto [bp, bv] = sample_xy_pos_vel(r_rev->ma_spline_traj, half_brake);
