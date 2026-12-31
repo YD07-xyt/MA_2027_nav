@@ -937,7 +937,10 @@ void GlobalPlanner2d::plan_omni() {
         fsm_replanner.request_replan();
     }
     const uint64_t expected_epoch = input_snapshot.stale_epoch;
-    const auto stop_execution = [this, task_gen]() {
+    // 同步碰撞通知与半径内停车兜底可能发生在同一次 plan 中，只撤销一次。
+    bool execution_stopped = false;
+    const auto stop_execution = [this, task_gen, &execution_stopped]() {
+        if (execution_stopped) return;
         std::lock_guard<std::mutex> nav_lock(nav_task_mtx_);
         if (nav_task_gen_ != task_gen || goal_poses_.empty()) {
             return;
@@ -947,6 +950,7 @@ void GlobalPlanner2d::plan_omni() {
             clear_pending_handoff_locked();
         }
         ++collision_epoch_;
+        execution_stopped = true;
         // 与非零指令的最终提交串行；不等搜索返回，也不跨组修改 MPC 和速度历史。
         cmd_vel_pub_->publish(geometry_msgs::msg::Twist {});
     };

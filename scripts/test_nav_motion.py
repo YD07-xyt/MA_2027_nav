@@ -91,7 +91,7 @@ def exercise(node, proc, ros, prefix, case, limits, radius):
                 raise RuntimeError(f'{where}: invalid Twist {msg}')
             if math.hypot(vx, vy) > limits['max_vel'] + EPS:
                 raise RuntimeError(f'{where}: speed limit exceeded {(vx, vy)}')
-            if phase in ('start', 'forward', 'approach', 'resume'):
+            if phase in ('start', 'forward', 'approach', 'inside', 'resume'):
                 variation += math.dist(previous, (vx, vy))
                 if variation > limits['max_acc'] * DT + EPS:
                     raise RuntimeError(f'{where}: sum |Δv|={variation:.6f} over {DT}s')
@@ -163,14 +163,21 @@ def exercise(node, proc, ros, prefix, case, limits, radius):
                 return
         raise RuntimeError(f'no sustained reverse after stop, v={previous}')
 
-    # 沿原目标连续驶入半径，保持高速到目标中心附近，之后只改变测速。
+    # 强制以恒速驶入半径：仍在接近时应延续跟踪，不能按半径直接截断。
     while 8.0 - x >= radius:
         step('approach', 0.8)
     before = running
-    while x + 0.8 * DT <= 8.0:
-        step('inside', 0.8)
+    while x + 0.8 * DT < 8.0 - EPS:
+        vx, _ = step('inside', 0.8)
+        if vx <= EPS:
+            raise RuntimeError(f'premature cutoff on clear final approach at x={x:.3f}')
     if running == before:
         raise RuntimeError('no fresh RUNNING inside goal radius')
+    # 合成测速不随指令减速，强行越过停车点后必须零速等待，不能反向追点或提前成功。
+    for _ in range(3):
+        step('overshoot', 0.8)
+    if previous != (0.0, 0.0):
+        raise RuntimeError(f'no stop after overshoot at x={x:.3f}, v={previous}')
     for _ in range(60):
         step('parked', 0.0)
         if success and previous == (0.0, 0.0):

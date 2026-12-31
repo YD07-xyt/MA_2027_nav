@@ -548,11 +548,11 @@ auto FsmReplan::Impl::plan_goals(
         }
     }
 
-    // 中间点保持通过语义，最终点进入半径后等待停稳；若滑出半径下次重新规划。
+    // 半径是任务容差。运动中只有同任务的安全末段可以继续跟踪，仍须经过下方碰撞监控。
     const auto& active_goals = reusing_task ? working_goals_ : new_goals;
-    if (candidate_active_idx + 1 == active_goals.size()
-        && (current_xy - state_xy(active_goals.back())).norm() < rp.goal_reached_radius)
-    {
+    const bool inside_final = candidate_active_idx + 1 == active_goals.size()
+        && (current_xy - state_xy(active_goals.back())).norm() < rp.goal_reached_radius;
+    if (inside_final) {
         if (!reusing_task) {
             old_goals_.assign(goals.begin(), goals.end());
             working_goals_ = std::move(new_goals);
@@ -560,16 +560,13 @@ auto FsmReplan::Impl::plan_goals(
             window_via_goal_indices_.clear();
             window_includes_final_ = true;
         }
-        if (current_pose.rcv && !(current_pose.v.head<2>().norm() <= 0.1)) {
-            request_replan();
-            result_.path_state = PathState::RUNNING;
+        if (!current_pose.rcv || current_pose.v.head<2>().norm() <= 0.1) {
+            result_.path_state = PathState::SUCCESSED;
+            result_.active_goal_index = working_active_idx_;
+            result_.remaining_goals = 0;
+            transition(Event::GOAL_REACHED);
             return result_;
         }
-        result_.path_state = PathState::SUCCESSED;
-        result_.active_goal_index = working_active_idx_;
-        result_.remaining_goals = 0;
-        transition(Event::GOAL_REACHED);
-        return result_;
     }
 
     bool must_replan = (state_ == State::IDLE) || (state_ == State::RETRY_PENDING) || goals_changed || !has_cur_traj;
@@ -584,6 +581,18 @@ auto FsmReplan::Impl::plan_goals(
         if (!must_replan && !window_includes_final_ && rp.horizon_length > 0.0 && elapsed_traj >= 0.3) {
             const double eff_replan_dist = std::min(std::max(0.0, rp.horizon_replan_dist), 0.7 * rp.horizon_length);
             must_replan = (remaining_arc_length(cur_traj, proj.t) <= eff_replan_dist);
+        }
+    }
+    if (inside_final) {
+        // 已越过规划停车点（可能由原目标外推）时不反向追点；清空缓存以便滑出后重算。
+        const auto& path_points = result_.planning_traj.optimized_path;
+        const bool approaching = !must_replan && proj_opt && window_includes_final_ && !path_points.empty()
+            && proj_opt->t < ma_spline_opt::total_duration(cur_traj) && current_pose.v.head<2>().allFinite()
+            && (path_points.back() - current_xy).dot(current_pose.v.head<2>()) > 0.0;
+        if (!approaching) {
+            request_replan();
+            result_.path_state = PathState::RUNNING;
+            return result_;
         }
     }
     if (!must_replan) {

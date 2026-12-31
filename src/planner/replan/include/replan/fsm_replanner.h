@@ -66,7 +66,7 @@ public:
 public:
     // 对外导航/规划结果状态（供 ROS2 编排层判断交接与发布 nav_feedback）
     enum PathState {
-        SUCCESSED, // 已产出可用轨迹，或 remaining_goals 为零且已到达最终点
+        SUCCESSED, // 可执行新轨迹或继续跟踪安全轨迹（含半径内末段）；仅 remaining_goals == 0 表示到达
         FAILED, // 导航任务失败（当前主要由 ROS2 外层 20s 任务超时置位）
         RUNNING, // ROS 任务执行/重试中；plan 返回此状态表示已进最终半径，需停车等待实测停稳
         IDLE, // 初始空闲态，尚未收到目标或尚未生成有效轨迹

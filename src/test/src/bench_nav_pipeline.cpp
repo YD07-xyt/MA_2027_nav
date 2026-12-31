@@ -3557,6 +3557,41 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 "FsmReplan coasting through final point must wait for stop"
             );
             ok &= check_plan_new(arrival.plan(st_goal, st_mid, mon_gm), "FsmReplan replans after overshoot");
+            auto approaching = make_robot_state(Eigen::Vector2d(3.75, 0.0));
+            approaching.v.x() = 0.6;
+            const auto tail = arrival.plan(single_goal, approaching, mon_gm, notify);
+            ok &= check(
+                tail && tail->path_state == replan::FsmReplan::SUCCESSED && tail->remaining_goals == 1
+                    && !tail->is_new_trajectory && tail->ma_spline_traj.success && collision_count == 3,
+                "FsmReplan keeps the safe final spline while approaching inside the radius"
+            );
+            bool end_ok = false;
+            auto blocked_end = make_grid_map_ptr(
+                6.0,
+                6.0,
+                2.0,
+                2.0,
+                0.05,
+                grid_map::OutOfBoundsPolicy::OCCUPIED,
+                [](grid_map::RowMatrixXi& occ) { occ.row(200).setOnes(); },
+                &end_ok
+            );
+            ok &= check(end_ok, "FsmReplan final wall map init");
+            const auto unsafe = arrival.plan(single_goal, approaching, blocked_end, notify);
+            ok &= check(
+                unsafe && unsafe->path_state == replan::FsmReplan::RUNNING && !unsafe->ma_spline_traj.success
+                    && collision_count == 4,
+                "FsmReplan revokes a blocked final spline inside the radius"
+            );
+            ok &= check_plan_new(arrival.plan(st_goal, st_mid, mon_gm), "FsmReplan recovers after final wall");
+            auto past = approaching;
+            past.p.x() = 4.05;
+            const auto overshoot = arrival.plan(st_goal, past, mon_gm);
+            ok &= check(
+                overshoot && overshoot->path_state == replan::FsmReplan::RUNNING && !overshoot->ma_spline_traj.success,
+                "FsmReplan stops instead of chasing the endpoint backwards"
+            );
+            ok &= check_plan_new(arrival.plan(st_goal, st_mid, mon_gm), "FsmReplan replaces exhausted final spline");
             coasting.v.x() = 0.1;
             const auto parked = arrival.plan(st_goal, coasting, mon_gm);
             ok &= check(parked && parked->remaining_goals == 0, "FsmReplan accepts exact stop speed threshold");
