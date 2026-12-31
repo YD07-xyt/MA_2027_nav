@@ -104,6 +104,7 @@ if(MA_NAV_WITH_ROS2)
       replan
       ros2
     )
+    install(PROGRAMS scripts/nav2_rviz_waypoint_bridge.py DESTINATION lib/${PROJECT_NAME})
     # 导出包
     ament_auto_package(
       USE_SCOPED_HEADER_INSTALL_DIR

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""域 104：真实 red1 导出图 + 合成 Super-LIO 输入，隔离验证 ma_nav 地图模式。"""
+"""域 104：真实 red1 导出图 + 合成里程计与点云，隔离验证 ma_nav 地图模式。"""
 
 import os
 from pathlib import Path
@@ -49,6 +49,11 @@ def fixture(work, mode):
     planner['map']['mapping_model'] = mode == 'mapping'
     planner['logger'] = dict(enable=False, dir=str(work))
     ros = planner['ros2']
+    require((ros['frame_id'], ros['odom_topic_name'], ros['map_odom_topic_name'], ros['map_topic_name'])
+            == ('map', '/localization/body_odometry', '', '/localization/lio_world_cloud'),
+            'unexpected Z-Localization simulation inputs')
+    # 该夹具专测独立建图位姿缺失和恢复，显式启用第二路；仿真默认共享车体位姿。
+    ros['map_odom_topic_name'] = '/mapping_odom'
     prefix = f'/modes_{os.getpid()}_{mode}'
     for key in ros:
         if key.endswith(('_topic_name', '_srv_topic')) or key == 'cmd_vel_name':
@@ -83,7 +88,7 @@ def exercise(node, proc, work, mode, ros, prefix):
     scan = PointCloud2(height=1, width=len(data)//16, fields=fields, point_step=16,
                        row_step=len(data), data=data, is_dense=True)
     for msg in (odom, scan, target):
-        msg.header.frame_id = 'world'
+        msg.header.frame_id = ros['frame_id']
 
     start = monotonic()
 
@@ -114,7 +119,7 @@ def exercise(node, proc, work, mode, ros, prefix):
         grid = grids[0]
         pos = grid.info.origin.position
         require((grid.info.width, grid.info.height) == (nx, ny) and [pos.x, pos.y] == origin
-                and abs(grid.info.resolution - 0.05) < 1e-7 and grid.header.frame_id == 'world',
+                and abs(grid.info.resolution - 0.05) < 1e-7 and grid.header.frame_id == 'map',
                 'static geometry mismatch')
         # NAV PGM 的行沿 -X、列沿 +Y；ROS 栅格的 X 下标连续。
         occupied = {(nx - 1 - i//ny) + (i % ny)*nx for i, px in enumerate(pixels) if px == 0}

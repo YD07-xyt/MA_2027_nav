@@ -52,6 +52,8 @@ source install/setup.bash
 
 两个入口默认都启动 RViz，传 `rviz:=false` 可关闭。仿真环境未发布 `/clock` 时，用 `ros2 launch ma_nav sim.launch.py use_sim_time:=false`。
 
+**MuJoCo 联合仿真**使用上级工作区的 `ros2 launch bringup mujoco_nav.launch.py mode:=navigation headless:=true rviz:=true`，选用空闲本机 ROS 域。该入口自动启动 Z-Localization、折叠反馈和多点桥接，RViz 的 `3D Map` 显示地形先验和动态障碍。选择 `Waypoint / Nav Through Poses Mode` → `Nav2 Goal` 逐点标注 → `Start Nav Through Poses`。详见[仿真接口与实测](docs/nav_safety/16_mujoco_zlio_rviz.md)。独立 `sim.launch.py` 需外部提供定位、时钟和执行端，不能与联合入口重复启动。
+
 ### 配置与参数
 
 - 两个入口都从 `ma_nav` 包的 share 目录加载默认 YAML，也可以用 `planner_params_path` 显式指定文件，例如：
@@ -77,6 +79,8 @@ ros2 service call /save_tunnel_regions std_srvs/srv/Trigger "{}"
 rviz2 -d install/ma_nav/share/ma_nav/config/nav.rviz
 ```
 
+独立 `sim.launch.py` 复用的 `nav.rviz` 原固定帧为 `world`，使用 Z-Localization 时将 **Global Options → Fixed Frame** 切到 `map`，或关闭内置 RViz 后用 `rviz2 -d install/ma_nav/share/ma_nav/config/nav.rviz -f map --ros-args -p use_sim_time:=true`。MuJoCo 联合入口已自动设置 `map`。
+
 - 单点/多点目标桥接（Nav2 RViz 面板 → `/goal_pose`、`/goal_poses`，订阅 `/ma_nav/nav_feedback`）：
 
 ```sh
@@ -84,7 +88,7 @@ source /opt/ros/humble/setup.bash
 python3 src/navigation/scripts/nav2_rviz_waypoint_bridge.py
 ```
 
-在工作区根目录运行；脚本还需要对应 ROS 2 环境（如 `nav2_msgs`），参数见 `--help`。
+在工作区根目录运行；脚本还需要对应 ROS 2 环境（如 `nav2_msgs`），参数见 `--help`。安装后也可使用 `ros2 run ma_nav nav2_rviz_waypoint_bridge.py --frame-id map`。不要与联合仿真自动启动的桥接重复运行。
 
 ## 历史环境笔记（非必需）
 

@@ -20,7 +20,7 @@
 
 在 NAV 根目录、ROS 2 Humble 环境中，经授权运行 `python3 -B scripts/test_nav_modes.py`。脚本直接调用已有的 `build/nav-ros-p012/ma_nav`，每个场景启动独立进程。它核对两份默认值，再以 `planner_sim.yaml` 和 `map_sim.yaml` 为模板，在 `.cache/modes_*` 下生成配置。所有保存、日志和临时配置随测试目录清理。原图只读，目录为 `/home/xyt/MA_2027_Sentry/map/mujoco/rmuc2027/red1`，文件为 `global_map.pgm`、`global_map.yaml` 和 `global_map.terrain.bin`。
 
-脚本固定本机域 104，给时钟、输入、目标、服务和被观察的栅格加场景前缀。两条里程计与点云使用同一 `world` 时间戳；合成 IMU 与底盘重合，外参设为零。沿用上级配置的 `x_right=28 m`、`y_left=12 m` 和足迹离地偏移 `0.095 m`，不引入底盘运动、真实外参或云台控制。测试用单调墙钟限制等待时间，避免仿真时钟停住时无限等待。
+脚本固定本机域 104，给时钟、输入、目标、服务和被观察的栅格加场景前缀。切换到 [Z-Localization](16_mujoco_zlio_rviz.md) 后，脚本先核对共享车体位姿的默认配置，再显式启用独立建图位姿，以保留缺失与恢复测试。两条里程计与点云使用同一时间戳，坐标系从历史的 `world` 更新为 `map`；合成 IMU 与底盘重合，外参设为零。沿用上级配置的 `x_right=28 m`、`y_left=12 m` 和足迹离地偏移 `0.095 m`，不引入底盘运动、真实外参或云台控制。测试用单调墙钟限制等待时间，避免仿真时钟停住时无限等待。
 
 **同一目标分辨不同拒绝原因。** 在 `x=100 m, y=0 m` 发送目标。缺图或建图尚未就绪时应报 `map no init`；就绪后，导航按静态图边界拒绝，建图按最大扩图尺寸拒绝。脚本同时观察 `grid_map_occ`、服务响应和实际文件，避免只凭日志判定。`src/map/src/core/map_io.cpp` 的 PGM 行沿 −X、列沿 +Y，不能直接按 ROS 的 `y × width + x` 顺序比较；脚本独立解码原始像素并换算索引。
 

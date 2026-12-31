@@ -33,17 +33,15 @@ rog_map:
   perception:
     robot:
       footprint_radius: 0.20           # 机器人足迹半径 (m)，建图将车走过区域记为可通行地面
-      footprint_ground_offset: 0.09    # base_odom(云台) 原点到脚底地面的高度 (m, base_odom 系；bag 推算 LiDAR 离地 ~0.525 - 0.433 ≈ 0.092 m，按实测微调)
+      footprint_ground_offset: 0.095   # MA27 仿真 big_yaw_link 原点到地面的高度 (m)
       #无用  
       robot_height: 0.24               # 机器人净空高度 (m)：悬空结构下沿距地面 >= 此值直接放行（限高杆实测净空约 0.25 m）
       ##
 
     sensor:
-      # LiDAR 光心相对 base_odom(云台) 的平移 [x, y, z] (m, base_odom 系；与 backend.yaml IMU->云台 外参闭合)
-      t_base_lidar: [-0.038, 0.0, 0.433]
-      # LiDAR 相对 base_odom 的 Z-Y-X 欧拉角 [roll, pitch, yaw] (deg, ROS REP-103 右手系: +X 前, +Y 左, +Z 上)
-      # 倒置 Mid-360 须设 roll=180.0，使传感器系视场 [-7°, +52°] 正确映射到世界系 [-52°, +7°]
-      rpy_deg: [180.0, 0.0, 0.0]
+      # MA27 sentry.yaml：LiDAR 相对 big_yaw_link 的平移 (m) 与 [roll, pitch, yaw] (deg)
+      t_base_lidar: [0.013, 0.222, 0.113]
+      rpy_deg: [-17.0, 0.0, 0.0]
 
 
       fov_min_elev_deg: -7.0           # Mid-360 雷达系垂直视场下限 (deg)

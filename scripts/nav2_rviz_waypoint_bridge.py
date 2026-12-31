@@ -12,6 +12,7 @@ Unlock Nav2Panel in RViz2 without running Nav2 stack or modifying ma_nav C++:
 """
 
 import argparse
+import sys
 import threading
 import time
 from typing import List, Optional
@@ -21,6 +22,7 @@ from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.utilities import remove_ros_args
 
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import FollowWaypoints, NavigateThroughPoses, NavigateToPose
@@ -258,7 +260,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Mark Nav2 action succeeded immediately after publishing instead of waiting for /ma_nav/nav_feedback",
     )
-    return parser.parse_args()
+    return parser.parse_args(remove_ros_args(args=sys.argv)[1:])
 
 
 def main() -> None:

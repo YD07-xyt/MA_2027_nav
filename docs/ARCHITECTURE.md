@@ -8,6 +8,8 @@
 
 `use_sim_time` 是独立的 ROS 节点参数，不从 planner YAML 读取，也不随 `planner_params_path` 或嵌套路径改变：`true` 时订阅 `/clock`（`rosgraph_msgs/Clock`）并让地图/重规划跟随该时钟，`false` 使用 `steady_clock`；launch 同时把该参数传给 `ma_nav` 与 RViz。YAML 中的嵌套路径（如 `ros2.map_params_path`、`ros2.global_map_path`、`ros2.save_global_map_path`、`ros2.tunnel_regions_path`、`logger.dir`）按进程工作目录解析，不相对 YAML 文件或包 share 目录。
 
+[MuJoCo 联合入口与 RViz](nav_safety/16_mujoco_zlio_rviz.md)：上级 `bringup/mujoco_nav.launch.py` 默认建图，仿真使用 Z-Localization 纯里程计，`map` 系车体位姿 `/localization/body_odometry` 同时用于建图和控制，点云为 `/localization/lio_world_cloud`。建图或导航时随 RViz 启动[多点桥接](../scripts/nav2_rviz_waypoint_bridge.py)，由它将 Nav2 action 转换成现有 NAV 目标消息。
+
 `GlobalPlanner2d` 在 [src/ros2](../src/ros2/) 中承担地图更新、规划/控制回调、状态与通信编排；这不是已完成的薄壳隔离。
 
 ## 当前 CMake 结构与直接依赖
