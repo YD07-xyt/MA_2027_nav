@@ -1,4 +1,5 @@
 #include "ros2/ros2_node.h"
+#include "crossing_guard.hpp"
 #include <fstream>
 #include "map/core/grid_map.hpp"
 #include "controller/mpc.h"
@@ -445,6 +446,8 @@ GlobalPlanner2d::GlobalPlanner2d(rclcpp::Node::SharedPtr nh_, std::string params
     );
     ma_map_->set_mapping_model(config.mapping_model);
     if (!config.mapping_model) {
+        crossing_guard_ = std::make_shared<CrossingGuard>();
+        ma_map_->set_viz_capture({true, true});
         load_global_map(config.global_map_path);
         load_clicked_regions(config.tunnel_regions_path);
     }
@@ -523,6 +526,7 @@ void GlobalPlanner2d::sync_mapping_clock_generation(uint64_t rollback_epoch) {
         return;
     }
     mapping_clock_generation_ = rollback_epoch;
+    if (crossing_guard_) crossing_guard_->reset();
     mapping_odom_ready_ = false;
     ma_map_->invalidate_odom();
 }
@@ -770,6 +774,12 @@ void GlobalPlanner2d::controller_callback() {
             }
         }
         revoke_active_trajectory();
+        publish_zero_cmd();
+        return;
+    }
+
+    const auto read_now = [this]() { return clock_.nowSec(); };
+    if (crossing_guard_ && crossing_guard_->crosses(predicted_states, bounds.dt, read_now, margin)) {
         publish_zero_cmd();
         return;
     }
@@ -1067,6 +1077,7 @@ void GlobalPlanner2d::odom_callback(const nav_msgs::msg::Odometry::SharedPtr& ms
         sync_mapping_clock_generation(clock_obs.rollback_epoch);
         if (config.map_odom_topic_name.empty()) {
             // 共享源：同一里程计同时供给建图，必须作废地图侧缓存。
+            if (crossing_guard_) crossing_guard_->reset();
             ma_map_->invalidate_odom();
             mapping_odom_ready_ = false;
         }
@@ -1125,6 +1136,7 @@ void GlobalPlanner2d::map_odom_callback(const nav_msgs::msg::Odometry::SharedPtr
             last_map_odom_invalid_warn_sec_ = now_sec;
             logger::warn(logger::ros2, "Reject invalid mapping odometry (non-finite pose/twist or invalid quaternion)");
         }
+        if (crossing_guard_) crossing_guard_->reset();
         ma_map_->invalidate_odom();
         mapping_odom_ready_ = false;
         return;
@@ -1155,6 +1167,13 @@ void GlobalPlanner2d::map_callback(const sensor_msgs::msg::PointCloud2::SharedPt
         if (observed) {
             const auto cloud_clock = input_gate_.on_cloud();
             sync_mapping_clock_generation(cloud_clock.rollback_epoch);
+        }
+    }
+    if (crossing_guard_) {
+        if (observed && mapping_odom_ready_ && msg->header.frame_id == frame_id) {
+            crossing_guard_->observe_map(*ma_map_, stamp_to_sec(msg->header.stamp), clock_.nowSec());
+        } else {
+            crossing_guard_->reset();
         }
     }
     const auto grid_map = ma_map_->get_grid_map();
@@ -1192,9 +1211,8 @@ void GlobalPlanner2d::pub_callback() {
     if (!ma_map_) return;
 
     // 纯可视化回调：不包含 cmd_vel/折叠/任务状态等控制关键逻辑。
-    // 先同步 stvl_prior 3D 调试点云按需采集开关（退订时立即关闭采集并释放缓存）；
-    // 无订阅者时不取快照、不构建 marker；有订阅时才按 revision 缓存决定是否重绘。
-    visualizer.sync_stvl_viz_capture(*ma_map_);
+    // 导航交叉预警持续消费两份点云；建图模式仍按可视化订阅启停采集。
+    if (!crossing_guard_) visualizer.sync_stvl_viz_capture(*ma_map_);
     if (visualizer.map_viz_active()) {
         visualizer.map_viz_callback(*ma_map_, frame_id);
     }

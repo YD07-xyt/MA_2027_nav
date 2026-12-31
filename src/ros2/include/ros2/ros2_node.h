@@ -61,6 +61,8 @@
 
 namespace planner {
 
+class CrossingGuard;
+
 class GlobalPlanner2d {
 private:
     Config config;
@@ -144,6 +146,7 @@ private:
     std::vector<Eigen::Vector2d> old_waypoints_;
     //地图
     std::shared_ptr<ma_map::MaMap> ma_map_;
+    std::shared_ptr<CrossingGuard> crossing_guard_;
     //重规划
     replan::FsmReplan fsm_replanner;
     std::optional<double> plan_start_time_sec_;

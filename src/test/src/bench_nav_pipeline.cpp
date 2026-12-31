@@ -20,6 +20,7 @@
 #include "controller/input_gate.hpp"
 #include "controller/mpc.h"
 #include "controller/traj_interface.hpp"
+#include "crossing_guard_checks.hpp"
 #include "cv2map.hpp"
 #include "../../map/src/core/map_io_test_hook.hpp"
 #include "../../map/src/perception/perception_config.hpp"
@@ -740,6 +741,7 @@ auto make_terrain_frame(
 
 auto run_sanity_checks(BenchEnv& env) -> bool {
     bool ok = true;
+    ok &= check_crossing_guard();
 
     // 1. GridMap: ESDF 工作区等价性、脏检查与快照复用
     {
