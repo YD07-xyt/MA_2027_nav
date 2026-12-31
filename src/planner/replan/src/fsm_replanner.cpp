@@ -288,7 +288,8 @@ public:
     auto plan_goals(
         std::span<const utils::RobotState> goals,
         const utils::RobotState& current_pose,
-        grid_map::GridMap::ConstPtr grid_map
+        grid_map::GridMap::ConstPtr grid_map,
+        const std::function<void()>& on_collision = {}
     ) -> path;
     auto set_param(const PlannerConfig& planner_config) -> void;
     auto set_clock(utils::Clock clock) -> void;
@@ -459,10 +460,20 @@ auto FsmReplan::plan(
     return impl_->plan_goals(goals, current_pose, std::move(grid_map));
 }
 
+auto FsmReplan::plan(
+    const std::vector<utils::RobotState>& goals,
+    const utils::RobotState& current_pose,
+    grid_map::GridMap::ConstPtr grid_map,
+    const std::function<void()>& on_collision
+) -> path {
+    return impl_->plan_goals(goals, current_pose, std::move(grid_map), on_collision);
+}
+
 auto FsmReplan::Impl::plan_goals(
     std::span<const utils::RobotState> goals,
     const utils::RobotState& current_pose,
-    grid_map::GridMap::ConstPtr grid_map
+    grid_map::GridMap::ConstPtr grid_map,
+    const std::function<void()>& on_collision
 ) -> path {
     const auto& rp = planner_config_.replan_params;
     const Eigen::Vector2d current_xy = state_xy(current_pose);
@@ -556,10 +567,14 @@ auto FsmReplan::Impl::plan_goals(
     }
 
     bool must_replan = (state_ == State::IDLE) || (state_ == State::RETRY_PENDING) || goals_changed || !has_cur_traj;
-    if (!must_replan) {
-        const TrajProjection& proj = proj_opt.value();
-        must_replan = (proj.dist > rp.replan_lateral_dev)
-            || check_trajectory_collision(cur_traj, proj.t, *grid_map, hard_clearance);
+    // 滚动延伸失败时旧轨迹仍可能在执行，RETRY_PENDING 和横偏不能短路碰撞通知。
+    if (proj_opt && (!must_replan || on_collision)) {
+        const TrajProjection& proj = *proj_opt;
+        const bool collision = check_trajectory_collision(cur_traj, proj.t, *grid_map, hard_clearance);
+        if (collision && on_collision) {
+            on_collision();
+        }
+        must_replan = must_replan || collision || proj.dist > rp.replan_lateral_dev;
         if (!must_replan && !window_includes_final_ && rp.horizon_length > 0.0 && elapsed_traj >= 0.3) {
             const double eff_replan_dist = std::min(std::max(0.0, rp.horizon_replan_dist), 0.7 * rp.horizon_length);
             must_replan = (remaining_arc_length(cur_traj, proj.t) <= eff_replan_dist);

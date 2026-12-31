@@ -8,6 +8,7 @@
 #include "utils/type_utils.hpp"
 #include <Eigen/Core>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <vector>
 namespace replan {
@@ -105,6 +106,15 @@ public:
         const std::vector<utils::RobotState>& goals,
         const utils::RobotState& current_pose,
         grid_map::GridMap::ConstPtr grid_map
+    ) -> path;
+
+    // 同任务剩余轨迹碰撞时，在搜索前同步通知调用方撤销执行权（包括失败重试）。
+    // 仅在本次调用内借用，回调不得重入规划器；安全的窗口延伸不通知。缓存及错误返回同上。
+    auto plan(
+        const std::vector<utils::RobotState>& goals,
+        const utils::RobotState& current_pose,
+        grid_map::GridMap::ConstPtr grid_map,
+        const std::function<void()>& on_collision
     ) -> path;
 
 private:

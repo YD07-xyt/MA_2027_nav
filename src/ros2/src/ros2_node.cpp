@@ -545,6 +545,7 @@ void GlobalPlanner2d::controller_callback() {
     //    与规划组提交/清恢复锁存互斥，避免旧 recovery 快照误清刚交接的新轨迹。
     control::InputSnapshot gate_snapshot;
     uint64_t task_gen = 0;
+    uint64_t collision_epoch = 0;
     std::shared_ptr<control::MaSplineTrajectoryInterface> incoming_traj;
     uint64_t incoming_task_gen = 0;
     bool has_incoming = false;
@@ -553,6 +554,7 @@ void GlobalPlanner2d::controller_callback() {
         std::lock_guard<std::mutex> traj_lock(traj_handoff_mtx_);
         gate_snapshot = input_gate_.snapshot();
         task_gen = goal_poses_.empty() ? 0 : nav_task_gen_;
+        collision_epoch = collision_epoch_;
         if (!gate_snapshot.fresh || gate_snapshot.recovery_required) {
             // 超时/恢复待新规划期间撤销待交接轨迹，禁止旧轨迹重新送入。
             clear_pending_handoff_locked();
@@ -569,6 +571,13 @@ void GlobalPlanner2d::controller_callback() {
     const bool need_new_plan = gate_snapshot.recovery_required;
     const uint64_t gate_epoch = gate_snapshot.stale_epoch;
 
+    if (collision_epoch != control_collision_epoch_) {
+        // 即使新轨迹在两次控制之间已到达，也先丢弃急停前的跟踪状态。
+        control_collision_epoch_ = collision_epoch;
+        revoke_active_trajectory();
+        last_vx_world_cmd_ = last_vy_world_cmd_ = 0.0;
+        has_last_mpc_cmd_ = true;
+    }
     if (has_incoming) {
         const bool accept = inputs_fresh && !need_new_plan && task_gen != 0 && incoming_task_gen == task_gen
             && incoming_traj && incoming_traj->valid();
@@ -673,8 +682,9 @@ void GlobalPlanner2d::controller_callback() {
             std::lock_guard<std::mutex> nav_lock(nav_task_mtx_);
             const auto commit_snapshot = input_gate_.snapshot();
             still_allowed = !goal_poses_.empty() && nav_task_gen_ == task_gen && active_traj_task_gen_ == task_gen
-                && ma_traj_interface_ && ma_traj_interface_->valid() && commit_snapshot.fresh
-                && !commit_snapshot.recovery_required && commit_snapshot.stale_epoch == gate_epoch;
+                && collision_epoch_ == collision_epoch && ma_traj_interface_ && ma_traj_interface_->valid()
+                && commit_snapshot.fresh && !commit_snapshot.recovery_required
+                && commit_snapshot.stale_epoch == gate_epoch;
         }
         if (!still_allowed) {
             revoke_active_trajectory();
@@ -759,8 +769,8 @@ void GlobalPlanner2d::controller_callback() {
         std::lock_guard<std::mutex> nav_lock(nav_task_mtx_);
         const auto commit_snapshot = input_gate_.snapshot();
         publish_allowed = !goal_poses_.empty() && nav_task_gen_ == task_gen && active_traj_task_gen_ == task_gen
-            && ma_traj_interface_ && ma_traj_interface_->valid() && commit_snapshot.fresh
-            && !commit_snapshot.recovery_required && commit_snapshot.stale_epoch == gate_epoch;
+            && collision_epoch_ == collision_epoch && ma_traj_interface_ && ma_traj_interface_->valid()
+            && commit_snapshot.fresh && !commit_snapshot.recovery_required && commit_snapshot.stale_epoch == gate_epoch;
         if (publish_allowed) {
             cmd_vel_pub_->publish(twist);
         }
@@ -845,7 +855,19 @@ void GlobalPlanner2d::plan_omni() {
         fsm_replanner.request_replan();
     }
     const uint64_t expected_epoch = input_snapshot.stale_epoch;
-    auto result = fsm_replanner.plan(goals_snapshot, current_pose_snapshot.value(), plan_map);
+    auto result = fsm_replanner.plan(goals_snapshot, current_pose_snapshot.value(), plan_map, [this, task_gen]() {
+        std::lock_guard<std::mutex> nav_lock(nav_task_mtx_);
+        if (nav_task_gen_ != task_gen || goal_poses_.empty()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> traj_lock(traj_handoff_mtx_);
+            clear_pending_handoff_locked();
+        }
+        ++collision_epoch_;
+        // 与非零指令的最终提交串行；不等搜索返回，也不跨组修改 MPC 和速度历史。
+        cmd_vel_pub_->publish(geometry_msgs::msg::Twist {});
+    });
     if (!is_nav_task_current(task_gen)) {
         return;
     }

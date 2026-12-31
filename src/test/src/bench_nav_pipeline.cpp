@@ -3375,10 +3375,37 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 &behind_ok
             );
             ok &= check(behind_ok, "FsmReplan behind obstacle map init");
+            const std::vector<utils::RobotState> single_goal {st_goal};
+            int collision_count = 0;
+            const auto notify = [&]() { ++collision_count; };
             ok &= check_plan_monitor(
-                mon_fsm.plan(st_goal, st_mid, mon_gm_behind),
+                mon_fsm.plan(single_goal, st_mid, mon_gm_behind, notify),
                 "FsmReplan ignores obstacle on already-traversed behind segment"
             );
+            ok &= check(collision_count == 0, "FsmReplan does not revoke for an obstacle behind");
+
+            // x=2 m 的横墙封住全宽，前端无解；重试仍要复查尚未替换的旧轨迹。
+            bool wall_ok = false;
+            auto wall = make_grid_map_ptr(
+                6.0,
+                6.0,
+                2.0,
+                2.0,
+                0.05,
+                grid_map::OutOfBoundsPolicy::OCCUPIED,
+                [](grid_map::RowMatrixXi& occ) { occ.row(160).setOnes(); },
+                &wall_ok
+            );
+            ok &= check(wall_ok, "FsmReplan blocking wall map init");
+            for (int attempt = 1; attempt <= 2; ++attempt) {
+                const auto blocked = mon_fsm.plan(single_goal, st_mid, wall, notify);
+                ok &= check(
+                    !blocked && blocked.error() == replan::FsmReplan::PLANNING_FAILED && collision_count == attempt,
+                    "FsmReplan notifies collision even on failed search and retry"
+                );
+            }
+            ok &= check_plan_new(mon_fsm.plan(single_goal, st_mid, mon_gm, notify), "FsmReplan recovers with new path");
+            ok &= check(collision_count == 2, "FsmReplan clear recovery emits no collision");
 
             // 前方路段 (2.025, 0.125) 出现净空 0.125m 障碍（0.06 < 0.125 < hard_clearance=0.20）：必须触发重规划
             bool ahead_ok = false;
@@ -3394,9 +3421,10 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             );
             ok &= check(ahead_ok, "FsmReplan ahead obstacle map init");
             ok &= check_plan_new(
-                mon_fsm.plan(st_goal, st_mid, mon_gm_ahead),
+                mon_fsm.plan(single_goal, st_mid, mon_gm_ahead, notify),
                 "FsmReplan replans when forward spline violates physical hard_clearance"
             );
+            ok &= check(collision_count == 3, "FsmReplan revokes even when a detour succeeds");
 
             // 反向刹车段计时跟随注入的 utils::ManualClock
             replan::FsmReplan brake_fsm(env.planner_cfg);

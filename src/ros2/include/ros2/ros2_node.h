@@ -150,6 +150,8 @@ private:
     std::optional<double> segment_start_time_sec_;
     size_t last_active_goal_idx_ = 0;
     uint64_t nav_task_gen_ = 0;
+    uint64_t collision_epoch_ = 0; // nav_task_mtx_ 保护，碰撞立即作废正在计算的旧指令
+    uint64_t control_collision_epoch_ = 0; // 控制组独占，上次已处理的碰撞代次
     uint64_t fsm_task_gen_ = 0; // 规划组已通知 FsmReplan 的任务代次（变化时重置任务缓存与多点进度）
     replan::FsmReplan::PathState nav_state;
     auto pub_nav_feedback() -> std_msgs::msg::Int16;
