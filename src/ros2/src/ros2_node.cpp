@@ -735,14 +735,17 @@ void GlobalPlanner2d::controller_callback() {
         return;
     }
 
-    // 用预测的下一时刻状态作为速度指令
+    // dt 是预测网格步长；控制输出只积分本周期实际过去的时间，暂停/回拨时不累加。
     if (predicted_states.size() < 2) {
         abort_command();
         return;
     }
 
     // 4 状态索引: 0=x, 1=y, 2=vx, 3=vy；施加洞口虚拟门禁制动速度包络并回写给下一帧 MPC x0
-    Eigen::Vector2d vel_world(predicted_states[1](2), predicted_states[1](3));
+    const auto& bounds = config.mpc_params;
+    const Eigen::Vector2d accel = u_cmd.cwiseMax(bounds.u_min).cwiseMin(bounds.u_max);
+    Eigen::Vector2d vel_world = x0.tail<2>() + accel * dt_ctrl;
+    vel_world = vel_world.cwiseMax(bounds.x_min.tail<2>()).cwiseMin(bounds.x_max.tail<2>());
     if (control::FoldGuard::apply_velocity_gate(vel_world, fold_decision)) {
         warn_fold_gate_throttled();
     }
