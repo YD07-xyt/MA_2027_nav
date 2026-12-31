@@ -17,6 +17,24 @@ namespace {
     constexpr double K_SQRT2 = 1.4142135623730951; // 对角步长(栅格单位)
 }
 
+struct JPS::SearchBudget {
+    std::chrono::steady_clock::time_point deadline;
+    unsigned steps = 0;
+    bool timed_out = false;
+
+    auto expired() -> bool {
+        if (std::chrono::steady_clock::now() < deadline) return false;
+        timed_out = true;
+        logger::error(logger::planning, "JPS timeout!");
+        return true;
+    }
+
+    // 起点恢复枚举和对角主射线共用计数器。
+    auto poll() -> bool {
+        return ++steps % 256 == 0 && expired();
+    }
+};
+
 auto JPS::sync_map_cache(const grid_map::GridMap& map) -> bool {
     const Eigen::Vector2i voxel_num = map.getVoxelNum();
     nx_ = voxel_num.x();
@@ -56,13 +74,8 @@ auto JPS::sync_map_cache(const grid_map::GridMap& map) -> bool {
     return true;
 }
 
-auto JPS::blocked(const grid_map::GridMap& map, int x, int y) const -> bool {
-    // 越界栅格一律视为被占用(射线不能离开栅格地图)。
-    if (!in_map(x, y)) return true;
-
+auto JPS::cache_blocked(const grid_map::GridMap& map, int x, int y) const -> bool {
     const int a = addr(x, y);
-    const int8_t c = blocked_cache_[a];
-    if (c != 0) return c < 0;
 
     // 栅格中心求值与 esdfData()[a] 等价；越界策略为 OCCUPIED 时取 min(esdf, d_bound)
     double dist = map.esdfData()[static_cast<size_t>(a)];
@@ -83,7 +96,7 @@ auto JPS::heuristic_cells(int dx, int dy) -> double {
     return static_cast<double>(mx) + (K_SQRT2 - 1.0) * static_cast<double>(mn);
 }
 
-auto JPS::has_forced_neighbor(const grid_map::GridMap& map, int x, int y, int dx, int dy) const -> bool {
+inline auto JPS::has_forced_neighbor(const grid_map::GridMap& map, int x, int y, int dx, int dy) const -> bool {
     if (dx != 0 && dy != 0) {
         // 对角来向:强制邻居为 (x-dx, y+dy) 或 (x+dx, y-dy)
         if (blocked(map, x - dx, y) && !blocked(map, x - dx, y + dy)) return true;
@@ -100,10 +113,35 @@ auto JPS::has_forced_neighbor(const grid_map::GridMap& map, int x, int y, int dx
     return false;
 }
 
-auto JPS::jump_ray(const grid_map::GridMap& map, int x, int y, int dx, int dy, Eigen::Vector2i& jp) const -> bool {
+auto JPS::jump_ray(
+    const grid_map::GridMap& map,
+    int x,
+    int y,
+    int dx,
+    int dy,
+    Eigen::Vector2i& jp,
+    SearchBudget& budget
+) const -> bool {
+    // 正交扫描没有子射线。局部计数避免每格写共享预算，也让编译器消去固定轴的分支。
+    const auto straight = [&](int sx, int sy, int ix, int iy) {
+        for (unsigned step = 1;; ++step) {
+            if (step % 256 == 0 && budget.expired()) return false;
+            sx += ix;
+            sy += iy;
+            if (sx != goal_x_ || sy != goal_y_) {
+                if (blocked(map, sx, sy)) return false;
+                if (!has_forced_neighbor(map, sx, sy, ix, iy)) continue;
+            }
+            jp << sx, sy;
+            return true;
+        }
+    };
+    if (dy == 0) return straight(x, y, dx, 0);
+    if (dx == 0) return straight(x, y, 0, dy);
     int cx = x;
     int cy = y;
     while (true) {
+        if (++budget.steps % 16 == 0 && budget.expired()) return false;
         const int nx = cx + dx;
         const int ny = cy + dy;
 
@@ -125,13 +163,11 @@ auto JPS::jump_ray(const grid_map::GridMap& map, int x, int y, int dx, int dy, E
         }
         // 对角移动:若两个正交分量射线中任意一条能找到跳点
         // (前方存在必然转向),则 (cx, cy) 是跳点。
-        if (dx != 0 && dy != 0) {
-            Eigen::Vector2i tmp;
-            if (jump_ray(map, cx, cy, dx, 0, tmp) || jump_ray(map, cx, cy, 0, dy, tmp)) {
-                jp << cx, cy;
-                return true;
-            }
+        if (straight(cx, cy, dx, 0) || (!budget.timed_out && straight(cx, cy, 0, dy))) {
+            jp << cx, cy;
+            return true;
         }
+        if (budget.timed_out) return false;
     }
 }
 
@@ -209,7 +245,8 @@ auto JPS::jps_search(
     const Eigen::Vector2d& goal,
     int timeout_ms
 ) -> std::vector<Eigen::Vector2d> {
-    const auto start_time = std::chrono::steady_clock::now();
+    if (timeout_ms <= 0) return {};
+    SearchBudget budget {std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)};
 
     if (!sync_map_cache(map)) {
         logger::error(logger::planning, "JPS: map is not set!");
@@ -238,7 +275,8 @@ auto JPS::jps_search(
 
     const bool start_snapped = !inside || start_too_close || blocked(map, root_idx.x(), root_idx.y())
         || !has_free_neighbor(map, root_idx.x(), root_idx.y());
-    if (start_snapped && !find_navigable_cell(map, start, root_idx)) {
+    if (start_snapped && !find_navigable_cell(map, start, root_idx, budget)) {
+        if (budget.timed_out || budget.expired()) return {};
         logger::error(
             logger::planning,
             "JPS: no navigable cell within {:.2f} m of start=({:.3f},{:.3f})",
@@ -249,6 +287,7 @@ auto JPS::jps_search(
         return {};
     }
     if (start_snapped) {
+        if (budget.expired()) return {};
         logger::warn(
             logger::planning,
             "JPS: start not navigable, snapped ({:.3f},{:.3f}) -> ({:.3f},{:.3f})",
@@ -285,13 +324,7 @@ auto JPS::jps_search(
     int expanded = 0;
 
     while (!open.empty()) {
-        // 超时检查(与 AStar 的粒度一致)。
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_time).count()
-            > timeout_ms)
-        {
-            logger::error(logger::planning, "JPS timeout!");
-            return {};
-        }
+        if (budget.expired()) return {};
 
         const auto [f, lin] = open.top();
         open.pop();
@@ -303,8 +336,9 @@ auto JPS::jps_search(
             auto path = reconstruct_path(goal_lin);
             // 恢复格与终点同格时，避免精确终点覆盖刚验证过的恢复格心。
             if (!start_snapped) path.front() = start;
-            if (start_snapped && path.size() == 1 && path.front() != goal) path.push_back(goal);
+            if (path.size() == 1 && path.front() != goal) path.push_back(goal);
             path.back() = goal;
+            if (budget.expired()) return {};
             return path;
         }
 
@@ -331,7 +365,10 @@ auto JPS::jps_search(
             const int dy = dirs[i][1];
 
             Eigen::Vector2i jp;
-            if (!jump_ray(map, x, y, dx, dy, jp)) continue;
+            if (!jump_ray(map, x, y, dx, dy, jp, budget)) {
+                if (budget.timed_out) return {};
+                continue;
+            }
 
             const int jlin = addr(jp.x(), jp.y());
             if (closed_gen_[jlin] == gen) continue; // 一致启发 -> 已展开节点不可能再被改进
@@ -353,6 +390,7 @@ auto JPS::jps_search(
         }
     }
 
+    if (budget.expired()) return {};
     // open set 耗尽 -> 无路径。记录足够的上下文以便诊断失败原因
     // (例如起点被 clamp 到地图边界且其邻居全部被占用)。
     logger::error(
@@ -402,9 +440,13 @@ auto JPS::blocked_neighbor_count(const grid_map::GridMap& map, int x, int y) con
 }
 
 // 矩形仅限枚举范围；用精确起点到格心的距离筛选并择近。
-auto JPS::find_navigable_cell(const grid_map::GridMap& map, const Eigen::Vector2d& start, Eigen::Vector2i& out) const
-    -> bool {
-    if (max_snap_radius_ <= 0.0) return false;
+auto JPS::find_navigable_cell(
+    const grid_map::GridMap& map,
+    const Eigen::Vector2d& start,
+    Eigen::Vector2i& out,
+    SearchBudget& budget
+) const -> bool {
+    if (max_snap_radius_ <= 0.0 || budget.expired()) return false;
     const auto bound = [&](int axis, double offset, int size) {
         const double index = (start[axis] + offset - origin_[axis]) / resolution_;
         return static_cast<int>(std::clamp(index, 0.0, static_cast<double>(size - 1)));
@@ -417,6 +459,7 @@ auto JPS::find_navigable_cell(const grid_map::GridMap& map, const Eigen::Vector2
     bool found = false;
     for (int x = xmin; x <= xmax; ++x) {
         for (int y = ymin; y <= ymax; ++y) {
+            if (budget.poll()) return false;
             const Eigen::Vector2i cell(x, y);
             Eigen::Vector2d center;
             map.indexToPos(cell, center);

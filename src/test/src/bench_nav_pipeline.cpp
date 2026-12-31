@@ -742,6 +742,18 @@ auto make_terrain_frame(
 auto run_sanity_checks(BenchEnv& env) -> bool {
     bool ok = true;
     ok &= check_crossing_guard();
+    if (!env.queries.empty()) {
+        path_planning::AStar astar;
+        path_planning::JPS jps;
+        astar.set_safe_threshold(env.planner_cfg.path_planning_params.safe_threshold);
+        jps.set_safe_threshold(env.planner_cfg.path_planning_params.safe_threshold);
+        jps.set_max_snap_radius(env.planner_cfg.path_planning_params.jps_start_snap_radius);
+        const auto& q = env.queries.front();
+        ok &= check(astar.original_astar_search(*env.gm_a, q.start, q.goal, 0).empty(), "A* zero budget");
+        ok &= check(jps.jps_search(*env.gm_a, q.start, q.goal, 0).empty(), "JPS zero budget");
+        ok &= check(!astar.original_astar_search(*env.gm_a, q.start, q.goal, kTimeoutMs).empty(), "A* retry");
+        ok &= check(!jps.jps_search(*env.gm_a, q.start, q.goal, kTimeoutMs).empty(), "JPS retry");
+    }
 
     // 1. GridMap: ESDF 工作区等价性、脏检查与快照复用
     {

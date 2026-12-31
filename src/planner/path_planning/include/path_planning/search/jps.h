@@ -40,6 +40,7 @@ public:
     // 同步只读借用外部 GridMap 快照（调用期间须保持 map 有效且不被并发修改）。
     // 正常搜索从精确起点出发；贴墙自由点允许沿净空不减的方向退离，恢复后首点为安全格心。
     // 起点占据或 OCCUPIED 策略下越界时拒绝；恢复连线不得穿过占据格。
+    // timeout_ms 为从入口起算的 steady_clock 软预算，非正值立即超时；超时不返回部分路径。
     // 返回空 vector = 地图未初始化、起点/终点无效、无路径或超时。
     auto jps_search(
         const grid_map::GridMap& map,
@@ -49,6 +50,8 @@ public:
     ) -> std::vector<Eigen::Vector2d>;
 
 private:
+    struct SearchBudget;
+
     double safe_threshold_ = 0.0;
     double max_snap_radius_ = 1.5;
 
@@ -89,7 +92,14 @@ private:
     auto sync_map_cache(const grid_map::GridMap& map) -> bool;
 
     // 带缓存的逐栅格占用判定;越界栅格一律视为被占用。
-    bool blocked(const grid_map::GridMap& map, int x, int y) const;
+    bool cache_blocked(const grid_map::GridMap& map, int x, int y) const;
+    bool blocked(const grid_map::GridMap& map, int x, int y) const {
+        if (!in_map(x, y)) return true;
+        const int8_t cached = blocked_cache_[addr(x, y)];
+        if (cached != 0) [[likely]]
+            return cached < 0;
+        return cache_blocked(map, x, y);
+    }
 
     // 八叉距离(以栅格为单位),是 8 连通栅格的一致启发函数。
     static double heuristic_cells(int dx, int dy);
@@ -99,7 +109,8 @@ private:
 
     // 从 (x, y) 沿 (dx, dy) 扫描直线射线。成功时把第一个跳点(或终点所在
     // 栅格)写入 jp 并返回 true。
-    bool jump_ray(const grid_map::GridMap& map, int x, int y, int dx, int dy, Eigen::Vector2i& jp) const;
+    bool jump_ray(const grid_map::GridMap& map, int x, int y, int dx, int dy, Eigen::Vector2i& jp, SearchBudget& budget)
+        const;
 
     // 展开 (x, y) 时需要扫描的方向,由来向决定(父节点剪枝)。
     // 起点节点(in == 0,0)扫描全部 8 个方向。
@@ -111,7 +122,12 @@ private:
     // 8 个邻居中被占用栅格的个数(用于诊断日志)。
     int blocked_neighbor_count(const grid_map::GridMap& map, int x, int y) const;
 
-    bool find_navigable_cell(const grid_map::GridMap& map, const Eigen::Vector2d& start, Eigen::Vector2i& out) const;
+    bool find_navigable_cell(
+        const grid_map::GridMap& map,
+        const Eigen::Vector2d& start,
+        Eigen::Vector2i& out,
+        SearchBudget& budget
+    ) const;
 
     bool check_collision(const grid_map::GridMap& map, const Eigen::Vector2d& pos) const;
 

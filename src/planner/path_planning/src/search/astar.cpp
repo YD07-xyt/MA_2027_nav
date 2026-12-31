@@ -53,7 +53,13 @@ auto AStar::original_astar_search(
     const Eigen::Vector2d& goal,
     int timeout_ms
 ) -> std::vector<Eigen::Vector2d> {
-    auto start_time = std::chrono::steady_clock::now();
+    if (timeout_ms <= 0) return {};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    const auto expired = [deadline]() {
+        if (std::chrono::steady_clock::now() < deadline) return false;
+        logger::error(logger::planning, "A* timeout!");
+        return true;
+    };
 
     if (!sync_map_cache(map)) {
         logger::error(logger::planning, "A*: map is not set!");
@@ -94,7 +100,17 @@ auto AStar::original_astar_search(
     const int goal_lin = gx * ny_ + gy;
 
     // 堆条目:(f, h, idx)。f 相同时 h 小者优先,减少等 f 平台上的展开数。
-    using HeapEntry = std::tuple<double, double, int>;
+    struct HeapEntry {
+        double f;
+        double h;
+        int index;
+
+        bool operator>(const HeapEntry& rhs) const {
+            if (f != rhs.f) return f > rhs.f;
+            if (h != rhs.h) return h > rhs.h;
+            return index > rhs.index;
+        }
+    };
     std::priority_queue<HeapEntry, std::vector<HeapEntry>, std::greater<HeapEntry>> open_set;
 
     const double h0 = heuristic_cells(gx - start_idx.x(), gy - start_idx.y());
@@ -103,19 +119,12 @@ auto AStar::original_astar_search(
     open_gen_[start_lin] = gen;
     open_set.emplace(h0, h0, start_lin);
 
-    int iter = 0;
+    unsigned iter = 0;
     while (!open_set.empty()) {
-        // Check timeout(降频检查)
-        if (++iter % K_TIMEOUT_CHECK_INTERVAL == 0
-            && std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_time)
-                    .count()
-                > timeout_ms)
-        {
-            logger::error(logger::planning,"A* timeout!");
-            return {};
-        }
+        // 首次出堆前覆盖缓存初始化，此后降频检查（包括过期堆条目）。
+        if (iter++ % K_TIMEOUT_CHECK_INTERVAL == 0 && expired()) return {};
 
-        const int lin = std::get<2>(open_set.top());
+        const int lin = open_set.top().index;
         open_set.pop();
 
         // 惰性删除:已展开过的过期条目直接跳过
@@ -128,6 +137,7 @@ auto AStar::original_astar_search(
             path.front() = start; // 与原实现一致:首点为精确起点
             if (path.size() > 1) path.back() = goal;
             else path.push_back(goal);
+            if (expired()) return {};
             return path;
         }
 
@@ -135,36 +145,29 @@ auto AStar::original_astar_search(
         const int y = lin % ny_;
         const double g_cur = g_score_[lin];
 
-        // Expand neighbors (8 directions)
-        for (int dx = -1; dx <= 1; ++dx) {
-            for (int dy = -1; dy <= 1; ++dy) {
-                if (dx == 0 && dy == 0) continue;
-
-                const int nx = x + dx;
-                const int ny = y + dy;
-                if (nx < 0 || nx >= nx_ || ny < 0 || ny >= ny_) continue;
-
-                const int nlin = nx * ny_ + ny;
-                if (closed_gen_[nlin] == gen) continue;
-
-                // 终点栅格即使中心落在膨胀区内也允许进入(精确终点已在入口校验)
+        // 保持原来的 dx、dy 枚举顺序；已入堆的格子在本次搜索中已确认可通行。
+        constexpr int dirs[][2] = {{-1, -1}, {-1, 0}, {-1, 1}, {0, -1}, {0, 1}, {1, -1}, {1, 0}, {1, 1}};
+        for (const auto& [dx, dy]: dirs) {
+            const int nx = x + dx;
+            const int ny = y + dy;
+            if (nx < 0 || nx >= nx_ || ny < 0 || ny >= ny_) continue;
+            const int nlin = nx * ny_ + ny;
+            if (closed_gen_[nlin] == gen) continue;
+            const double tentative_g = g_cur + ((dx && dy) ? K_SQRT2 : 1.0);
+            if (open_gen_[nlin] == gen) {
+                if (tentative_g >= g_score_[nlin]) continue;
+            } else {
                 if (nlin != goal_lin && blocked(map, nx, ny)) continue;
-
-                const double step_cost = (dx != 0 && dy != 0) ? K_SQRT2 : 1.0; // Orthogonal/diagonal cost
-                const double tentative_g = g_cur + step_cost;
-
-                if (open_gen_[nlin] != gen || tentative_g < g_score_[nlin]) {
-                    // New node or found better path
-                    g_score_[nlin] = tentative_g;
-                    parent_[nlin] = lin;
-                    open_gen_[nlin] = gen;
-                    const double h = heuristic_cells(gx - nx, gy - ny);
-                    open_set.emplace(tentative_g + h, h, nlin);
-                }
+                open_gen_[nlin] = gen;
             }
+            g_score_[nlin] = tentative_g;
+            parent_[nlin] = lin;
+            const double h = heuristic_cells(gx - nx, gy - ny);
+            open_set.emplace(tentative_g + h, h, nlin);
         }
     }
 
+    if (expired()) return {};
     logger::error(logger::planning, "A*: no path!");
     return {}; // Open set empty, no path found
 }

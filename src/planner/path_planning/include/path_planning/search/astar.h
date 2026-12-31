@@ -35,6 +35,7 @@ public:
     }
     // 同步只读借用外部 GridMap 快照（调用期间须保持 map 有效且不被并发修改）。
     // 返回航点路径(栅格中心,首点为精确起点,末点为精确终点)。
+    // timeout_ms 为从入口起算的 steady_clock 软预算，非正值立即超时；超时不返回部分路径。
     // 返回空 vector = 地图未初始化、起点/终点碰撞、无路径或超时。
     auto original_astar_search(
         const grid_map::GridMap& map,
