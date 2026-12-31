@@ -622,6 +622,11 @@ auto FsmReplan::Impl::plan_goals(
         return fail(PathError::PLANNING_FAILED);
     }
     Eigen::Vector2d goal = get_safe_pos(state_xy(win_goal_state), *grid_map, safe_threshold);
+    // 只修正最终目标到其可完成范围；滑动窗口中间终点仍可绕障调整。
+    if (win_includes_final && (goal - state_xy(win_goal_state)).norm() >= rp.goal_reached_radius) {
+        if (on_collision) on_collision();
+        return fail(PathError::PLANNING_FAILED);
+    }
     if (oob_occupied && !grid_map->isInsideMap(robot_pos)
         && (!grid_map->isInsideMap(start) || grid_map->isCollision(start, safe_threshold)))
     {

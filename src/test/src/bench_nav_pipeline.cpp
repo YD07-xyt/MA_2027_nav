@@ -3529,6 +3529,17 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             );
             ok &= check(collision_count == 3, "FsmReplan revokes even when a detour succeeds");
 
+            // 右边界 x=6，原目标仅距墙 1cm；外推到净空 0.35m 会超过 0.30m 到达半径。
+            replan::FsmReplan near_wall_fsm(env.planner_cfg);
+            const std::vector<utils::RobotState> edge_goal {make_robot_state(Eigen::Vector2d(5.99, 0.0))};
+            bool stopped = false;
+            const auto shifted = near_wall_fsm.plan(edge_goal, st_mid, mon_gm, [&]() { stopped = true; });
+            ok &= check(!shifted && stopped, "FsmReplan rejects adjusted final outside arrival radius");
+            ok &= check_plan_new(
+                near_wall_fsm.plan(make_robot_state(Eigen::Vector2d(5.8, 0.0)), st_mid, mon_gm),
+                "FsmReplan permits small final adjustment within radius"
+            );
+
             // 反向刹车段计时跟随注入的 utils::ManualClock
             replan::FsmReplan preempt(env.planner_cfg);
             auto moving = st_mid;
