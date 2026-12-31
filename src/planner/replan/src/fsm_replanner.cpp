@@ -548,7 +548,7 @@ auto FsmReplan::Impl::plan_goals(
         }
     }
 
-    // 仅当所有中间点均已通过，且当前位于最终点到达半径内时直接完成，不规划退化路径（A* 单点）。
+    // 中间点保持通过语义，最终点进入半径后等待停稳；若滑出半径下次重新规划。
     const auto& active_goals = reusing_task ? working_goals_ : new_goals;
     if (candidate_active_idx + 1 == active_goals.size()
         && (current_xy - state_xy(active_goals.back())).norm() < rp.goal_reached_radius)
@@ -559,6 +559,11 @@ auto FsmReplan::Impl::plan_goals(
             working_active_idx_ = candidate_active_idx;
             window_via_goal_indices_.clear();
             window_includes_final_ = true;
+        }
+        if (current_pose.rcv && !(current_pose.v.head<2>().norm() <= 0.1)) {
+            request_replan();
+            result_.path_state = PathState::RUNNING;
+            return result_;
         }
         result_.path_state = PathState::SUCCESSED;
         result_.active_goal_index = working_active_idx_;

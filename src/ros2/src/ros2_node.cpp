@@ -501,6 +501,7 @@ void GlobalPlanner2d::finish_nav_task(replan::FsmReplan::PathState state, uint64
             clear_pending_handoff_locked();
         }
         // 持锁构建并发布终态反馈，确保终态先于新任务接收被发布。
+        cmd_vel_pub_->publish(geometry_msgs::msg::Twist {});
         const auto terminal_msg = make_nav_feedback_msg(state);
         nav_feedback_pub_->publish(terminal_msg);
     }
@@ -929,16 +930,6 @@ void GlobalPlanner2d::plan_omni() {
         return;
     }
 
-    // 单点快速到达收尾；多点由 fsm_replanner 顺序过点后在 remaining_goals == 0 时收尾。
-    if (goals_snapshot.size() == 1) {
-        const Eigen::Vector2d cur_xy(current_pose_snapshot->p.x(), current_pose_snapshot->p.y());
-        const Eigen::Vector2d final_xy(goals_snapshot.back().p.x(), goals_snapshot.back().p.y());
-        if ((cur_xy - final_xy).norm() < config.planner_config.replan_params.goal_reached_radius) {
-            finish_nav_task(replan::FsmReplan::PathState::SUCCESSED, task_gen);
-            return;
-        }
-    }
-
     // 本次规划全程使用同一份地图快照（双缓冲），地图线程的更新不会改写它。
     const auto plan_map = ma_map_->get_grid_map();
     if (input_snapshot.recovery_required) {
@@ -946,7 +937,7 @@ void GlobalPlanner2d::plan_omni() {
         fsm_replanner.request_replan();
     }
     const uint64_t expected_epoch = input_snapshot.stale_epoch;
-    auto result = fsm_replanner.plan(goals_snapshot, current_pose_snapshot.value(), plan_map, [this, task_gen]() {
+    const auto stop_execution = [this, task_gen]() {
         std::lock_guard<std::mutex> nav_lock(nav_task_mtx_);
         if (nav_task_gen_ != task_gen || goal_poses_.empty()) {
             return;
@@ -958,7 +949,8 @@ void GlobalPlanner2d::plan_omni() {
         ++collision_epoch_;
         // 与非零指令的最终提交串行；不等搜索返回，也不跨组修改 MPC 和速度历史。
         cmd_vel_pub_->publish(geometry_msgs::msg::Twist {});
-    });
+    };
+    auto result = fsm_replanner.plan(goals_snapshot, current_pose_snapshot.value(), plan_map, stop_execution);
     if (!is_nav_task_current(task_gen)) {
         return;
     }
@@ -990,13 +982,6 @@ void GlobalPlanner2d::plan_omni() {
     }
     auto path_result = result.value();
 
-    // 规划失败保留当前任务，下一帧继续重试；超时期限由上方统一处理。
-    if (path_result.path_state != replan::FsmReplan::PathState::SUCCESSED) {
-        logger::debug(logger::ros2, "PathState not SUCCESSED, waiting...");
-        mark_running_if_current();
-        return;
-    }
-
     // 通过中间途径点时刷新单段超时计时（总任务上限不变）。
     if (path_result.active_goal_index > active_idx_before) {
         std::lock_guard<std::mutex> lock(nav_task_mtx_);
@@ -1007,6 +992,18 @@ void GlobalPlanner2d::plan_omni() {
         }
     }
 
+    if (path_result.path_state == replan::FsmReplan::PathState::RUNNING) {
+        stop_execution();
+        std::lock_guard<std::mutex> lock(nav_task_mtx_);
+        if (nav_task_gen_ == task_gen && !goal_poses_.empty()) {
+            nav_feedback_pub_->publish(make_nav_feedback_msg(nav_state));
+        }
+        return;
+    }
+    if (path_result.path_state != replan::FsmReplan::PathState::SUCCESSED) {
+        mark_running_if_current();
+        return;
+    }
     // 多点或单点最终点已到达：立即收尾，不再下发旧轨迹。
     if (path_result.remaining_goals == 0) {
         finish_nav_task(replan::FsmReplan::PathState::SUCCESSED, task_gen);

@@ -19,7 +19,7 @@ public:
         Eigen::Vector3d goal_deviation;
         //double replan_interval; // 路径最大年龄（s），超过则强制重规划
         double replan_lateral_dev; // 横向偏差阈值（m），机器人偏离参考路径超过则重规划
-        double goal_reached_radius; // 起点≈终点判定半径（m）：机器人距目标小于该值时直接退出不规划，
+        double goal_reached_radius; // 最终点判定半径（m），有测速时还须合速度 <= 0.1 m/s，
         // 避免退化路径（A* 单点）与无意义的周期重规划
         // 后端执行轨迹（刹车段+样条）提交验收与监控态前向碰撞检测的统一硬净空（m），须 > 0（运行期夹紧至 <= safe_threshold）
         double hard_clearance = 0.20;
@@ -66,9 +66,9 @@ public:
 public:
     // 对外导航/规划结果状态（供 ROS2 编排层判断交接与发布 nav_feedback）
     enum PathState {
-        SUCCESSED, // 规划优化成功并产出可用轨迹，或机器人已进入 goal_reached_radius 到达目标
+        SUCCESSED, // 已产出可用轨迹，或 remaining_goals 为零且已到达最终点
         FAILED, // 导航任务失败（当前主要由 ROS2 外层 20s 任务超时置位）
-        RUNNING, // 导航执行/重试中（收到目标后或单次规划失败等待下一帧重试时由 ROS2 层置位）
+        RUNNING, // ROS 任务执行/重试中；plan 返回此状态表示已进最终半径，需停车等待实测停稳
         IDLE, // 初始空闲态，尚未收到目标或尚未生成有效轨迹
     };
 

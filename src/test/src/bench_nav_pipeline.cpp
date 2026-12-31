@@ -3535,6 +3535,19 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             bool stopped = false;
             const auto shifted = near_wall_fsm.plan(edge_goal, st_mid, mon_gm, [&]() { stopped = true; });
             ok &= check(!shifted && stopped, "FsmReplan rejects adjusted final outside arrival radius");
+            replan::FsmReplan arrival(env.planner_cfg);
+            auto coasting = st_goal;
+            coasting.v.x() = 0.11;
+            const auto waiting = arrival.plan(st_goal, coasting, mon_gm);
+            ok &= check(
+                waiting && waiting->path_state == replan::FsmReplan::RUNNING && waiting->remaining_goals == 1
+                    && !waiting->is_new_trajectory,
+                "FsmReplan coasting through final point must wait for stop"
+            );
+            ok &= check_plan_new(arrival.plan(st_goal, st_mid, mon_gm), "FsmReplan replans after overshoot");
+            coasting.v.x() = 0.1;
+            const auto parked = arrival.plan(st_goal, coasting, mon_gm);
+            ok &= check(parked && parked->remaining_goals == 0, "FsmReplan accepts exact stop speed threshold");
             ok &= check_plan_new(
                 near_wall_fsm.plan(make_robot_state(Eigen::Vector2d(5.8, 0.0)), st_mid, mon_gm),
                 "FsmReplan permits small final adjustment within radius"
