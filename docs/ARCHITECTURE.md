@@ -58,6 +58,7 @@ path_planning → 3d_occ_map + utils
 
 ## 导航安全行为与问题记录
 
+- [仿真长直起步](nav_safety/17_start_acc.md)：`planner_config.replan_params.start_acc` 只设置新任务静止起步的 MA Spline 加速度边界，默认关闭，仿真模板取 2.0 m/s²。MPC 和 FoldGuard 继续使用原投影进度。
 - 感知与输入：[地图模式](nav_safety/12_map_modes.md)、[断流保护](nav_safety/06_input_timeout.md)、[动态交叉预警](nav_safety/13_crossing_guard.md)。导航时持续采集过滤云和已确认动态云，预警不写静态地图。
 - 搜索与任务：[起点恢复](nav_safety/09_start_snap.md)、[搜索预算](nav_safety/15_search_budget.md)、[目标外推](nav_safety/10_goal_adjustment.md)、[碰撞撤销](nav_safety/01_collision_stop.md)、[最终停车](nav_safety/11_stop_at_goal.md)。
 - [终点平滑减速](nav_safety/11b_final_approach.md)：进入最终半径后，仍向规划停车点接近的安全末段继续由 MPC 跟踪。`plan()` 返回可用轨迹不代表任务完成；只有 `remaining_goals == 0` 才按到达收尾。

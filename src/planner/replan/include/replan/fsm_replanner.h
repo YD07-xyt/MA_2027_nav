@@ -36,6 +36,7 @@ public:
         double horizon_length = 12.0; ///< 滑动规划视野长度 (m)；<= 0 表示不截断全量规划
         double horizon_replan_dist = 6.0; ///< 有后续未纳入点时触发滚动延伸的剩余弧长阈值 (m)
         int max_waypoints = 64; ///< 单次多点任务允许的最大航点数上限，须 >= 1
+        double start_acc = 0.0; ///< 新任务静止长直起步的样条初始加速度 (m/s²)，非负，0 关闭
     };
     struct PlannerConfig {
         ReplanParam replan_params;

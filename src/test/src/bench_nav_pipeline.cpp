@@ -3472,6 +3472,54 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             const auto st_mid = make_robot_state(Eigen::Vector2d(0.0, 0.0));
             const auto st_goal = make_robot_state(Eigen::Vector2d(4.0, 0.0));
 
+            // 用优化后的实际样条检查起步边界，不能只检查传给优化器的参数。
+            {
+                auto cfg = env.planner_cfg;
+                auto& rp = cfg.replan_params;
+                for (const char* invalid: {"-1", ".nan", ".inf"}) {
+                    bool rejected = false;
+                    try {
+                        utils::yaml_config::load_replan_param(YAML::Load(std::string("start_acc: ") + invalid), rp);
+                    } catch (const std::invalid_argument&) {
+                        rejected = true;
+                    }
+                    ok &= check(rejected, "FsmReplan rejects invalid start_acc");
+                }
+                const auto initial_acc = [](const auto& result, double expected_x) {
+                    if (!result || !result->is_new_trajectory) return false;
+                    Eigen::Vector2d p, v, a;
+                    ma_spline_opt::sample_xy(result->ma_spline_traj, 0.0, p, v, a);
+                    return (a - Eigen::Vector2d(expected_x, 0.0)).norm() < 1e-6;
+                };
+                replan::FsmReplan cold(cfg);
+                ok &= check(initial_acc(cold.plan(st_goal, st_mid, mon_gm), 0.0), "Default start remains smooth");
+                utils::yaml_config::load_replan_param(YAML::Load("start_acc: 2.0"), rp);
+                cfg.path_planning_params.max_acc = 1.5;
+                cold.set_param(cfg);
+                cold.reset_task();
+                ok &= check(initial_acc(cold.plan(st_start, st_mid, mon_gm), -1.5), "Cold start direction and cap");
+                cold.request_replan();
+                ok &= check(initial_acc(cold.plan(st_start, st_mid, mon_gm), 0.0), "No boost on recovery");
+                cold.reset_task();
+                const auto nearby = make_robot_state(Eigen::Vector2d(0.6, 0.0));
+                ok &= check(initial_acc(cold.plan(nearby, st_mid, mon_gm), 0.0), "No boost on short goals");
+                cold.reset_task();
+                auto rolling = st_mid;
+                rolling.v.x() = 0.2;
+                ok &= check(initial_acc(cold.plan(st_goal, rolling, mon_gm), 0.0), "No boost while moving");
+                cold.reset_task();
+                auto unknown = st_mid;
+                unknown.rcv = false;
+                ok &= check(initial_acc(cold.plan(st_goal, unknown, mon_gm), 0.0), "No boost without odometry");
+                cold.reset_task();
+                const std::vector<utils::RobotState> short_leg {nearby, st_goal};
+                ok &= check(initial_acc(cold.plan(short_leg, st_mid, mon_gm), 0.0), "No boost before a near via");
+                cfg.ma_spline_opt_params.a_max = 1.2;
+                cold.set_param(cfg);
+                cold.reset_task();
+                ok &= check(initial_acc(cold.plan(st_goal, st_mid, mon_gm), 1.2), "Respect spline acceleration cap");
+            }
+
             ok &= check_plan_new(
                 mon_fsm.plan(st_goal, st_start, mon_gm),
                 "FsmReplan monitor test initial trajectory planned"

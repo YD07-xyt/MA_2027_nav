@@ -187,6 +187,7 @@ inline void load_replan_param(const YAML::Node& node, ReplanParam& param) {
     read_opt(node, "projection_search_resolution", param.projection_search_resolution);
     read_opt(node, "brake_acc", param.brake_acc);
     read_opt(node, "brake_acc_max", param.brake_acc_max);
+    read_non_neg(node, "start_acc", param.start_acc, "planner_config.replan_params.start_acc");
     if (node["start_oob_recover_dist"]) {
         const double v = node["start_oob_recover_dist"].as<double>();
         param.start_oob_recover_dist = (std::isfinite(v) && v >= 0.0) ? v : 0.3;

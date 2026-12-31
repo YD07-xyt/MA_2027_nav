@@ -602,6 +602,7 @@ auto FsmReplan::Impl::plan_goals(
         return result_;
     }
 
+    const bool new_task = state_ == State::IDLE && !reusing_task && !has_cur_traj;
     transition(Event::START);
     auto fail = [&](PathError err) -> path {
         transition(Event::PLAN_FAILED);
@@ -796,6 +797,17 @@ auto FsmReplan::Impl::plan_goals(
         const double along = first_dir.norm() > 0.5 ? std::max(0.0, start_vel.dot(first_dir)) : 0.0;
         start_vel = along * first_dir;
         start_acc.setZero();
+    } else if (rp.start_acc > 0.0 && new_task && current_pose.rcv && speed <= 0.03 && brake.duration == 0.0) {
+        // 仅调整冷启动的样条边界，不给底盘强加最低速度；近目标和近转角仍从零加速度起步。
+        const auto& path = trajectory->optimized_path;
+        const double min_run = std::max(1.0, 2.0 * rp.goal_reached_radius);
+        if (path.size() >= 2 && (path[1] - path[0]).norm() >= min_run && (goal - start).norm() >= min_run
+            && (state_xy(active_goals[candidate_active_idx]) - robot_pos).norm() >= min_run)
+        {
+            const double limit =
+                std::min(planner_config_.path_planning_params.max_acc, planner_config_.ma_spline_opt_params.a_max);
+            if (limit > 0.0) start_acc = std::min(rp.start_acc, limit) * first_dir;
+        }
     }
 
     ma_input.start_vel = start_vel;
