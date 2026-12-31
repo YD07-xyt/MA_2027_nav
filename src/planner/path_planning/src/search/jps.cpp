@@ -1,4 +1,5 @@
 #include "path_planning/search/jps.h"
+#include "path_planning/detail/clear_snap_segment.hpp"
 #include "utils/logger.hpp"
 
 #include <algorithm>
@@ -13,7 +14,7 @@
 namespace path_planning {
 
 namespace {
-constexpr double K_SQRT2 = 1.4142135623730951; // 对角步长(栅格单位)
+    constexpr double K_SQRT2 = 1.4142135623730951; // 对角步长(栅格单位)
 }
 
 auto JPS::sync_map_cache(const grid_map::GridMap& map) -> bool {
@@ -215,8 +216,9 @@ auto JPS::jps_search(
         return {};
     }
 
-    // 与 AStar::original_astar_search 相同的起终点有效性检查。
-    if (check_collision(map, start)) {
+    // 起点可在安全距离内退离，但不能从实体障碍内部起步。
+    const bool start_too_close = check_collision(map, start);
+    if (start_too_close && map.isCollision(start)) {
         logger::error(logger::planning, "JPS: start point in collision!");
         return {};
     }
@@ -225,36 +227,27 @@ auto JPS::jps_search(
         return {};
     }
 
-    // 把起点/终点吸附到栅格,并限制在地图范围内。
-    Eigen::Vector2i start_idx;
+    // 图外起点不能先截断到边界，否则会少算恢复距离。
+    Eigen::Vector2i root_idx;
     Eigen::Vector2i goal_idx;
-    map.posToIndex(start, start_idx);
+    const bool inside = map.isInsideMap(start);
+    if (inside) map.posToIndex(start, root_idx);
     map.posToIndex(goal, goal_idx);
-    start_idx.x() = std::clamp(start_idx.x(), 0, nx_ - 1);
-    start_idx.y() = std::clamp(start_idx.y(), 0, ny_ - 1);
     goal_idx.x() = std::clamp(goal_idx.x(), 0, nx_ - 1);
     goal_idx.y() = std::clamp(goal_idx.y(), 0, ny_ - 1);
 
-    // 起点所在栅格可能被占用 / 孤立(贴地图边界或处于狭窄凹坑中)。
-    // A* 只检查离散点所以能容忍这种情况,而 JPS 需要一个自由栅格作为
-    // 扩展起点——因此按 max_snap_radius_ 吸附到最近的可通行自由栅格(0 表示仅查起点格自身)。
-    const double snap_radius_m = (std::isfinite(max_snap_radius_) && max_snap_radius_ >= 0.0) ? max_snap_radius_ : 0.0;
-    const int max_snap_radius =
-        (snap_radius_m > 0.0) ? std::max(1, static_cast<int>(snap_radius_m / resolution_ + 0.5)) : 0;
-    Eigen::Vector2i root_idx;
-    if (!find_navigable_cell(map, start_idx.x(), start_idx.y(), max_snap_radius, root_idx)) {
+    const bool start_snapped = !inside || start_too_close || blocked(map, root_idx.x(), root_idx.y())
+        || !has_free_neighbor(map, root_idx.x(), root_idx.y());
+    if (start_snapped && !find_navigable_cell(map, start, root_idx)) {
         logger::error(
             logger::planning,
-            "JPS: no navigable cell within {:.2f} m of start cell ({},{}), start=({:.3f},{:.3f})",
-            snap_radius_m,
-            start_idx.x(),
-            start_idx.y(),
+            "JPS: no navigable cell within {:.2f} m of start=({:.3f},{:.3f})",
+            max_snap_radius_,
             start.x(),
             start.y()
         );
         return {};
     }
-    const bool start_snapped = (root_idx != start_idx);
     if (start_snapped) {
         logger::warn(
             logger::planning,
@@ -308,9 +301,9 @@ auto JPS::jps_search(
 
         if (lin == goal_lin) {
             auto path = reconstruct_path(goal_lin);
-            // 与 AStar 约定一致:raw path 以精确起点开始
-            // (仅当搜索根就是真实起点栅格时),并始终以精确终点结束。
+            // 恢复格与终点同格时，避免精确终点覆盖刚验证过的恢复格心。
             if (!start_snapped) path.front() = start;
+            if (start_snapped && path.size() == 1 && path.front() != goal) path.push_back(goal);
             path.back() = goal;
             return path;
         }
@@ -408,24 +401,35 @@ auto JPS::blocked_neighbor_count(const grid_map::GridMap& map, int x, int y) con
     return cnt;
 }
 
-// 环形搜索最近的一个自由且至少有一个自由邻居的栅格。
-auto JPS::find_navigable_cell(const grid_map::GridMap& map, int x, int y, int max_radius, Eigen::Vector2i& out) const
+// 矩形仅限枚举范围；用精确起点到格心的距离筛选并择近。
+auto JPS::find_navigable_cell(const grid_map::GridMap& map, const Eigen::Vector2d& start, Eigen::Vector2i& out) const
     -> bool {
-    for (int r = 0; r <= max_radius; ++r) {
-        for (int dx = -r; dx <= r; ++dx) {
-            for (int dy = -r; dy <= r; ++dy) {
-                if (std::max(std::abs(dx), std::abs(dy)) != r) continue;
-                const int nx = x + dx;
-                const int ny = y + dy;
-                if (!in_map(nx, ny)) continue;
-                if (blocked(map, nx, ny)) continue;
-                if (!has_free_neighbor(map, nx, ny)) continue;
-                out << nx, ny;
-                return true;
-            }
+    if (max_snap_radius_ <= 0.0) return false;
+    const auto bound = [&](int axis, double offset, int size) {
+        const double index = (start[axis] + offset - origin_[axis]) / resolution_;
+        return static_cast<int>(std::clamp(index, 0.0, static_cast<double>(size - 1)));
+    };
+    const int xmin = bound(0, -max_snap_radius_, nx_);
+    const int xmax = bound(0, max_snap_radius_, nx_);
+    const int ymin = bound(1, -max_snap_radius_, ny_);
+    const int ymax = bound(1, max_snap_radius_, ny_);
+    double best = max_snap_radius_;
+    bool found = false;
+    for (int x = xmin; x <= xmax; ++x) {
+        for (int y = ymin; y <= ymax; ++y) {
+            const Eigen::Vector2i cell(x, y);
+            Eigen::Vector2d center;
+            map.indexToPos(cell, center);
+            const double distance = (center - start).norm();
+            if (distance > best || (found && distance == best)) continue;
+            if (blocked(map, x, y) || !has_free_neighbor(map, x, y)) continue;
+            if (!detail::clear_snap_segment(map, start, center, safe_threshold_)) continue;
+            out = cell;
+            best = distance;
+            found = true;
         }
     }
-    return false;
+    return found;
 }
 
 } // namespace path_planning

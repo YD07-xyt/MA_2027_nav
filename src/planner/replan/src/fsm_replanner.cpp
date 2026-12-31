@@ -1,5 +1,6 @@
 #include "replan/fsm_replanner.h"
 
+#include "path_planning/detail/clear_snap_segment.hpp"
 #include "path_planning/path_planning.hpp"
 #include "traj_optimize/grid_map_esdf.hpp"
 #include "traj_optimize/ma_spline_opt/traj_optimizer.h"
@@ -616,6 +617,10 @@ auto FsmReplan::Impl::plan_goals(
     // 若起点/中间点/窗口终点过于靠近障碍物或导航模式轻微越界，沿 ESDF/虚拟墙梯度外推到安全点
     const Eigen::Vector2d robot_pos = current_xy;
     Eigen::Vector2d start = get_safe_pos(robot_pos, *grid_map, safe_threshold);
+    // 前端只看外推后的起点，须在此检查真实起点到落点的直连段。越界距离已经入口校验。
+    if (start != robot_pos && !path_planning::detail::clear_snap_segment(*grid_map, robot_pos, start, safe_threshold)) {
+        return fail(PathError::PLANNING_FAILED);
+    }
     Eigen::Vector2d goal = get_safe_pos(state_xy(win_goal_state), *grid_map, safe_threshold);
     if (oob_occupied && !grid_map->isInsideMap(robot_pos)
         && (!grid_map->isInsideMap(start) || grid_map->isCollision(start, safe_threshold)))
@@ -709,6 +714,11 @@ auto FsmReplan::Impl::plan_goals(
             brake = plan_brake_segment(robot_pos, start_vel, *grid_map, safe_threshold);
             const Eigen::Vector2d stop = brake_pos(brake, brake.duration);
             start = get_safe_pos(stop, *grid_map, safe_threshold);
+            // 刹停点不享受定位轻微越界的恢复豁免。
+            if (oob_occupied && !grid_map->isInsideMap(stop)) return fail(PathError::PLANNING_FAILED);
+            if (start != stop && !path_planning::detail::clear_snap_segment(*grid_map, stop, start, safe_threshold)) {
+                return fail(PathError::PLANNING_FAILED);
+            }
             logger::info(
                 logger::fsm_replan,
                 "reverse replan: v={:.2f} brake a={:.2f} T={:.2f}s dist={:.2f}m emergency={}",

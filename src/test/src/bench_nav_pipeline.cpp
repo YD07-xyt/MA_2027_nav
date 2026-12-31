@@ -843,6 +843,82 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
         }
     }
 
+    // 09. JPS 起点恢复：0.25 m 栅格，虚拟墙净空要求 0.375 m。
+    {
+        bool esdf_ok = false;
+        const auto gm = make_grid_map_ptr(
+            2.0,
+            2.0,
+            2.0,
+            2.0,
+            0.25,
+            grid_map::OutOfBoundsPolicy::OCCUPIED,
+            [](grid_map::RowMatrixXi& occ) {
+                fill_occ_rect(occ, 6, 10, 6, 10);
+                fill_occ_rect(occ, 7, 9, 7, 9, 0);
+            },
+            &esdf_ok
+        );
+        ok &= check(esdf_ok, "JPS snap fixture ESDF init");
+        path_planning::JPS jps;
+        const Eigen::Vector2d goal = cell_center(*gm, 13, 1);
+        jps.set_safe_threshold(0.1875);
+        jps.set_max_snap_radius(0.25);
+        const Eigen::Vector2d safe_corner(-1.8125, -1.8125);
+        ok &= check(
+            !gm->isCollision(safe_corner, 0.1875) && jps.jps_search(*gm, safe_corner, goal, kTimeoutMs).empty(),
+            "JPS rejects square-ring corner outside metric disk even when exact start is safe"
+        );
+        jps.set_safe_threshold(0.375);
+        const Eigen::Vector2d corner = cell_center(*gm, 0, 0);
+        jps.set_max_snap_radius(0.3);
+        ok &= check(
+            jps.jps_search(*gm, corner, goal, kTimeoutMs).empty(),
+            "JPS rejects diagonal snap sqrt(2)*0.25 beyond 0.30 m"
+        );
+        jps.set_max_snap_radius(0.375);
+        const auto diagonal = jps.jps_search(*gm, corner, goal, kTimeoutMs);
+        ok &= check(
+            !diagonal.empty() && diagonal.front() == cell_center(*gm, 1, 1) && diagonal.back() == goal,
+            "JPS retreats from virtual corner to nearest safe center"
+        );
+        const Eigen::Vector2d near_wall(-0.625, 0.125);
+        const Eigen::Vector2d away(-1.625, 0.125);
+        jps.set_max_snap_radius(0.25);
+        const auto retreat = jps.jps_search(*gm, near_wall, away, kTimeoutMs);
+        ok &= check(
+            !retreat.empty() && retreat.front() == Eigen::Vector2d(-0.875, 0.125) && retreat.back() == away,
+            "JPS allows retreat from ESDF margin exactly at radius"
+        );
+        const Eigen::Vector2d same_cell_goal(-0.9375, 0.125);
+        const auto short_path = jps.jps_search(*gm, near_wall, same_cell_goal, kTimeoutMs);
+        ok &= check(
+            short_path.size() == 2 && short_path.front() == Eigen::Vector2d(-0.875, 0.125)
+                && short_path.back() == same_cell_goal,
+            "JPS preserves validated snap center when goal shares its cell"
+        );
+        ok &= check(
+            jps.jps_search(*gm, Eigen::Vector2d(-0.5625, 0.125), away, kTimeoutMs).empty(),
+            "JPS measures radius from exact start rather than its cell center"
+        );
+        jps.set_max_snap_radius(1.25);
+        const Eigen::Vector2d pocket = cell_center(*gm, 8, 8);
+        ok &= check(
+            !gm->isCollision(pocket, 0.375) && jps.jps_search(*gm, pocket, goal, kTimeoutMs).empty(),
+            "JPS cannot snap out of an isolated safe cell across a closed one-cell wall"
+        );
+        ok &= check(
+            jps.jps_search(*gm, cell_center(*gm, 6, 8), away, kTimeoutMs).empty(),
+            "JPS rejects start in solid wall"
+        );
+        jps.set_max_snap_radius(0.0);
+        const auto direct = jps.jps_search(*gm, away, cell_center(*gm, 1, 1), kTimeoutMs);
+        ok &= check(
+            !direct.empty() && direct.front() == away && jps.jps_search(*gm, near_wall, away, kTimeoutMs).empty(),
+            "JPS zero radius disables recovery but preserves normal search"
+        );
+    }
+
     // 4. TrajOptimize: 作用域 ESDF 优化成功且不穿墙
     {
         ma_spline_opt::MaSplineTrajectoryOptimizer<minco_opt::GridMapESDF> opt;
@@ -1439,6 +1515,31 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
         ok &= check_plan_failed(
             nav_fsm.plan(nav_goal_in, nav_start_far_oob, nav_gm),
             "FsmReplan nav mode rejects start beyond start_oob_recover_dist"
+        );
+
+        // 09. 同一轻微越界起点，外推落点虽安全，但入图第一列有实体墙时必须拒绝。
+        bool entry_ok = false;
+        const auto entry_wall = make_grid_map_ptr(
+            3.0,
+            3.0,
+            3.0,
+            3.0,
+            0.05,
+            grid_map::OutOfBoundsPolicy::OCCUPIED,
+            [](grid_map::RowMatrixXi& occ) {
+                fill_occ_rect(occ, 55, 64, 55, 64);
+                fill_occ_rect(occ, 0, 0, 0, 119);
+            },
+            &entry_ok
+        );
+        replan::FsmReplan blocked_entry_fsm(env.planner_cfg);
+        ok &= check(
+            entry_ok && !entry_wall->isCollision(Eigen::Vector2d(-2.65, -1.5), 0.3),
+            "FsmReplan entry wall leaves projected start clear"
+        );
+        ok &= check_plan_failed(
+            blocked_entry_fsm.plan(nav_goal_in, nav_start_near_oob, entry_wall),
+            "FsmReplan rejects slightly OOB recovery through a one-cell entry wall"
         );
 
         replan::FsmReplan recover_fsm(env.planner_cfg);

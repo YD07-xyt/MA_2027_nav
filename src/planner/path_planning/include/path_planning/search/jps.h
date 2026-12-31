@@ -32,14 +32,14 @@ public:
     auto set_safe_threshold(const double& safe_threshold) -> void {
         safe_threshold_ = safe_threshold;
     }
-    // 起点格不可通行时环形找最近自由格的最大半径 (m)；非有限或负值按 0（不向外吸附）处理。
+    // 精确起点到恢复格心的最大欧氏距离 (m)；非有限或负值按 0（禁用恢复）处理。
     auto set_max_snap_radius(double max_snap_radius) -> void {
         max_snap_radius_ = (std::isfinite(max_snap_radius) && max_snap_radius >= 0.0) ? max_snap_radius : 0.0;
     }
 
     // 同步只读借用外部 GridMap 快照（调用期间须保持 map 有效且不被并发修改）。
-    // JPS 搜索。返回航点路径(栅格中心,首点为精确起点,与
-    // AStar::original_astar_search 的约定一致)。
+    // 正常搜索从精确起点出发；贴墙自由点允许沿净空不减的方向退离，恢复后首点为安全格心。
+    // 起点占据或 OCCUPIED 策略下越界时拒绝；恢复连线不得穿过占据格。
     // 返回空 vector = 地图未初始化、起点/终点无效、无路径或超时。
     auto jps_search(
         const grid_map::GridMap& map,
@@ -111,10 +111,7 @@ private:
     // 8 个邻居中被占用栅格的个数(用于诊断日志)。
     int blocked_neighbor_count(const grid_map::GridMap& map, int x, int y) const;
 
-    // 环形搜索在 max_radius 个栅格内最近的"可通行"栅格(自由且至少有一个
-    // 自由邻居)。用于从被占用 / 孤立 / 地图外的起点恢复搜索,与 A* 对地图外
-    // 点的容忍行为保持一致。
-    bool find_navigable_cell(const grid_map::GridMap& map, int x, int y, int max_radius, Eigen::Vector2i& out) const;
+    bool find_navigable_cell(const grid_map::GridMap& map, const Eigen::Vector2d& start, Eigen::Vector2i& out) const;
 
     bool check_collision(const grid_map::GridMap& map, const Eigen::Vector2d& pos) const;
 
