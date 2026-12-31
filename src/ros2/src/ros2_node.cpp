@@ -730,9 +730,17 @@ void GlobalPlanner2d::controller_callback() {
     const Eigen::Vector2d error = previous - x0.tail<2>();
     const Eigen::Vector2d lead = error.cwiseMax(bounds.u_min * bounds.dt).cwiseMin(bounds.u_max * bounds.dt);
     const Eigen::Vector2d requested = lead - error + u_cmd * dt_ctrl;
-    const Eigen::Vector2d delta = requested.cwiseMax(bounds.u_min * dt_ctrl).cwiseMin(bounds.u_max * dt_ctrl);
+    Eigen::Vector2d delta = requested.cwiseMax(bounds.u_min * dt_ctrl).cwiseMin(bounds.u_max * dt_ctrl);
+    const auto& limits = config.planner_config.path_planning_params;
+    const double max_step = limits.max_acc * dt_ctrl;
+    if (delta.norm() > max_step) {
+        delta *= max_step / delta.norm();
+    }
     Eigen::Vector2d vel_world = previous + delta;
     vel_world = vel_world.cwiseMax(bounds.x_min.tail<2>()).cwiseMin(bounds.x_max.tail<2>());
+    if (vel_world.norm() > limits.max_vel) {
+        vel_world *= limits.max_vel / vel_world.norm();
+    }
     if (control::FoldGuard::apply_velocity_gate(vel_world, fold_decision)) {
         warn_fold_gate_throttled();
     }
