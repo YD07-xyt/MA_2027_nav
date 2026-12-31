@@ -32,6 +32,40 @@ namespace planner {
 
 namespace {
 
+    // 分段检查 MPC 实际预测位置。贴墙起步允许从膨胀带退离，不能向障碍更深处移动。
+    auto
+    prediction_blocked(const grid_map::GridMap& map, const std::vector<control::StateVector>& states, double margin)
+        -> bool {
+        const double step = 0.5 * map.getResolution();
+        const Eigen::Vector2d start = states.front().head<2>();
+        double required = std::min(map.getDistance(start), margin);
+        for (size_t i = 1; i < states.size(); ++i) {
+            const Eigen::Vector2d from = states[i - 1].head<2>();
+            const Eigen::Vector2d segment = states[i].head<2>() - from;
+            const double count = std::ceil(segment.norm() / step);
+            if (!std::isfinite(count) || count > 1024) {
+                return true;
+            }
+            const int n = std::max(1, static_cast<int>(count));
+            for (int j = 1; j <= n; ++j) {
+                const Eigen::Vector2d p = from + (static_cast<double>(j) / n) * segment;
+                if (required < 0 && !map.isInsideMap(p)) {
+                    const double d = map.getDistance(p);
+                    if (d < required - 1e-6) return true;
+                    required = std::max(required, d);
+                    continue;
+                }
+                if (map.isCollision(p, required - 1e-6)) {
+                    return true;
+                }
+                if (required < margin) {
+                    required = std::max(required, std::min(margin, map.getDistance(p)));
+                }
+            }
+        }
+        return false;
+    }
+
     template<typename T>
     auto copy_locked(std::mutex& mtx, const T& value) -> T {
         std::lock_guard<std::mutex> lock(mtx);
@@ -723,6 +757,23 @@ void GlobalPlanner2d::controller_callback() {
         return;
     }
 
+    const auto execution_map = ma_map_->get_grid_map();
+    const auto& planner = config.planner_config;
+    const double margin = std::min(planner.replan_params.hard_clearance, planner.path_planning_params.safe_threshold);
+    if (!execution_map || prediction_blocked(*execution_map, predicted_states, margin)) {
+        {
+            std::lock_guard<std::mutex> nav_lock(nav_task_mtx_);
+            if (nav_task_gen_ == task_gen && !goal_poses_.empty()) {
+                prediction_replan_ = true;
+                std::lock_guard<std::mutex> traj_lock(traj_handoff_mtx_);
+                clear_pending_handoff_locked();
+            }
+        }
+        revoke_active_trajectory();
+        publish_zero_cmd();
+        return;
+    }
+
     // 指令积分以实际下发值为起点，不将底盘打滑、测速跳变直接叠加到指令。
     const Eigen::Vector2d previous =
         has_last_mpc_cmd_ ? Eigen::Vector2d(last_vx_world_cmd_, last_vy_world_cmd_) : Eigen::Vector2d(x0.tail<2>());
@@ -789,6 +840,7 @@ void GlobalPlanner2d::plan_omni() {
     std::vector<utils::RobotState> goals_snapshot;
     uint64_t task_gen = 0;
     size_t active_idx_before = 0;
+    bool force_replan = false;
     double deadline = 0.0;
     {
         std::lock_guard<std::mutex> lock(nav_task_mtx_);
@@ -797,6 +849,8 @@ void GlobalPlanner2d::plan_omni() {
             return;
         }
         goals_snapshot = goal_poses_;
+        force_replan = prediction_replan_;
+        prediction_replan_ = false;
         task_gen = nav_task_gen_;
         active_idx_before = last_active_goal_idx_;
         if (!plan_start_time_sec_.has_value()) {
@@ -812,6 +866,8 @@ void GlobalPlanner2d::plan_omni() {
         // 新任务代次：重置 FsmReplan 任务缓存与多点进度；只有同代次恢复才保留进度。
         fsm_replanner.reset_task();
         fsm_task_gen_ = task_gen;
+    } else if (force_replan) {
+        fsm_replanner.request_replan();
     }
     // 任务计时不因输入超时/缺位姿中断；到截止时间仍按失败收尾。
     if (now >= deadline) {
@@ -940,7 +996,7 @@ void GlobalPlanner2d::plan_omni() {
         bool handed_off = false;
         {
             std::lock_guard<std::mutex> nav_lock(nav_task_mtx_);
-            if (nav_task_gen_ != task_gen || goal_poses_.empty()) {
+            if (nav_task_gen_ != task_gen || goal_poses_.empty() || prediction_replan_) {
                 return;
             }
             std::lock_guard<std::mutex> traj_lock(traj_handoff_mtx_);
