@@ -59,7 +59,9 @@ path_planning → 3d_occ_map + utils
 ## 导航安全行为与问题记录
 
 - [仿真长直起步](nav_safety/17_start_acc.md)：`planner_config.replan_params.start_acc` 只设置新任务静止起步的 MA Spline 加速度边界，默认关闭，仿真模板取 2.0 m/s²。MPC 和 FoldGuard 继续使用原投影进度。
-- 感知与输入：[地图模式](nav_safety/12_map_modes.md)、[断流保护](nav_safety/06_input_timeout.md)、[动态交叉预警](nav_safety/13_crossing_guard.md)。导航时持续采集过滤云和已确认动态云，预警不写静态地图。
+- 感知与输入：[地图模式](nav_safety/12_map_modes.md)、[断流保护](nav_safety/06_input_timeout.md)、[原交叉预警](nav_safety/13_crossing_guard.md)。导航模式地图组把当帧确认命中交给 `DynamicTracker`；`CrossingGuard` 锁内复制 `MotionFrame`，规划与控制分别复核。调试云按订阅采集，预测不写占据图。实车与仿真走同一实现。
+- 动态感知：[六车基准与 RViz](nav_safety/18_dynamic_benchmark.md)、[命中与占据](nav_safety/19_current_hits.md)、[遮挡与清除](nav_safety/20_visibility.md)、[悬空结构](nav_safety/21_overhang.md)、[体素聚类](nav_safety/22_dbscan.md)。
+- 动态规划：[CV 与关联](nav_safety/23_tracking.md)、[合并与重关联](nav_safety/24_occlusion.md)、[时序距离](nav_safety/25_dynamic_risk.md)、[样条候选](nav_safety/26_dynamic_spline.md)、[制动与实测](nav_safety/27_dynamic_validation.md)。
 - 搜索与任务：[起点恢复](nav_safety/09_start_snap.md)、[搜索预算](nav_safety/15_search_budget.md)、[目标外推](nav_safety/10_goal_adjustment.md)、[碰撞撤销](nav_safety/01_collision_stop.md)、[最终停车](nav_safety/11_stop_at_goal.md)。
 - [终点平滑减速](nav_safety/11b_final_approach.md)：进入最终半径后，仍向规划停车点接近的安全末段继续由 MPC 跟踪。`plan()` 返回可用轨迹不代表任务完成；只有 `remaining_goals == 0` 才按到达收尾。
 - 运动控制：[实际周期](nav_safety/02_control_period.md)、[速度反馈](nav_safety/04_velocity_feedback.md)、[合量限制](nav_safety/14_vector_limits.md)、[反向抢占](nav_safety/03_reverse_preemption.md)、[制动上限](nav_safety/05_braking.md)、[预测净空](nav_safety/08_prediction_check.md)。[执行器](nav_safety/07_executor.md)允许规划和控制并行。控制拒绝预测轨迹后禁止旧规划提交，由规划组消费重规划请求。
