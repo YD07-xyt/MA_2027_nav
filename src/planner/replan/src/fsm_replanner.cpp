@@ -9,6 +9,7 @@
 #include "utils/type_utils.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -66,6 +67,32 @@ namespace {
             return (t < brake.duration) ? brake_pos(brake, t) : sample_spline(t);
         }
     };
+
+    // 查询窗口始于投影进度，末段不足一秒时按停在终点处理。轨迹采样包含已有刹车段。
+    struct Encounter {
+        double gap = std::numeric_limits<double>::infinity();
+        double time = 0;
+        Eigen::Vector2d point = Eigen::Vector2d::Zero();
+    };
+    auto closest_encounter(
+        const ma_spline_opt::MAsplineOutput& out,
+        double from,
+        const ma_map::MotionFrame& motion,
+        double now,
+        double clearance
+    ) -> Encounter {
+        Encounter result;
+        ExecTrajSampler sampler(out);
+        Eigen::Vector2d prev = sampler.sample(from);
+        constexpr double dt = 0.025;
+        for (int k = 1; (k - 1) * dt < motion.horizon; ++k) {
+            const Eigen::Vector2d p = sampler.sample(from + k * dt);
+            const double gap = motion.gap(prev, p, (k - 1) * dt, k * dt, now, clearance);
+            if (gap < result.gap) result = {gap, k * dt, p};
+            prev = p;
+        }
+        return result;
+    }
 
     // 点到线段 [a, b] 的最短距离。
     auto
@@ -290,7 +317,8 @@ public:
         std::span<const utils::RobotState> goals,
         const utils::RobotState& current_pose,
         grid_map::GridMap::ConstPtr grid_map,
-        const std::function<void()>& on_collision = {}
+        const std::function<void()>& on_collision = {},
+        const ma_map::MotionFrame* motion = nullptr
     ) -> path;
     auto set_param(const PlannerConfig& planner_config) -> void;
     auto set_clock(utils::Clock clock) -> void;
@@ -465,16 +493,18 @@ auto FsmReplan::plan(
     const std::vector<utils::RobotState>& goals,
     const utils::RobotState& current_pose,
     grid_map::GridMap::ConstPtr grid_map,
-    const std::function<void()>& on_collision
+    const std::function<void()>& on_collision,
+    const ma_map::MotionFrame* motion
 ) -> path {
-    return impl_->plan_goals(goals, current_pose, std::move(grid_map), on_collision);
+    return impl_->plan_goals(goals, current_pose, std::move(grid_map), on_collision, motion);
 }
 
 auto FsmReplan::Impl::plan_goals(
     std::span<const utils::RobotState> goals,
     const utils::RobotState& current_pose,
     grid_map::GridMap::ConstPtr grid_map,
-    const std::function<void()>& on_collision
+    const std::function<void()>& on_collision,
+    const ma_map::MotionFrame* motion
 ) -> path {
     const auto& rp = planner_config_.replan_params;
     const Eigen::Vector2d current_xy = state_xy(current_pose);
@@ -491,6 +521,17 @@ auto FsmReplan::Impl::plan_goals(
     const double r_opt = std::clamp(rp.via_opt_radius, 0.0, r_pass);
     const double via_hyst = std::max(0.0, rp.via_time_pass_hysteresis);
     const double elapsed_traj = elapsed_since_last_traj();
+    if (motion
+        && (!motion->valid(clock_.nowSec())
+            || std::none_of(motion->targets.begin(), motion->targets.begin() + motion->count, [](const auto& t) {
+                   return t.moving;
+               })))
+        motion = nullptr;
+    bool notified = false;
+    const auto stop_once = [&]() {
+        if (!notified && on_collision) on_collision();
+        notified = true;
+    };
 
     const bool goals_changed = goals_sequence_changed(old_goals_, goals, rp.goal_deviation.head<2>());
     const auto& cur_traj = result_.ma_spline_traj;
@@ -573,10 +614,9 @@ auto FsmReplan::Impl::plan_goals(
     // 滚动延伸失败时旧轨迹仍可能在执行，RETRY_PENDING 和横偏不能短路碰撞通知。
     if (proj_opt && (!must_replan || on_collision)) {
         const TrajProjection& proj = *proj_opt;
-        const bool collision = check_trajectory_collision(cur_traj, proj.t, *grid_map, hard_clearance);
-        if (collision && on_collision) {
-            on_collision();
-        }
+        const bool collision = check_trajectory_collision(cur_traj, proj.t, *grid_map, hard_clearance)
+            || (motion && closest_encounter(cur_traj, proj.t, *motion, clock_.nowSec(), hard_clearance).gap <= 0);
+        if (collision) stop_once();
         must_replan = must_replan || collision || proj.dist > rp.replan_lateral_dev;
         if (!must_replan && !window_includes_final_ && rp.horizon_length > 0.0 && elapsed_traj >= 0.3) {
             const double eff_replan_dist = std::min(std::max(0.0, rp.horizon_replan_dist), 0.7 * rp.horizon_length);
@@ -639,7 +679,7 @@ auto FsmReplan::Impl::plan_goals(
     Eigen::Vector2d goal = get_safe_pos(state_xy(win_goal_state), *grid_map, safe_threshold);
     // 只修正最终目标到其可完成范围；滑动窗口中间终点仍可绕障调整。
     if (win_includes_final && (goal - state_xy(win_goal_state)).norm() >= rp.goal_reached_radius) {
-        if (on_collision) on_collision();
+        stop_once();
         return fail(PathError::PLANNING_FAILED);
     }
     if (oob_occupied && !grid_map->isInsideMap(robot_pos)
@@ -845,6 +885,58 @@ auto FsmReplan::Impl::plan_goals(
         return fail(PathError::MINCO_OPT_FIALED);
     }
 
+    if (motion) {
+        const auto encounter = closest_encounter(ma_output, 0, *motion, clock_.nowSec(), hard_clearance);
+        if (encounter.gap <= 0) {
+            stop_once();
+            // 只对冲突段做两次有界侧向引导；临时软锚点不参与任务进度，不改动已有途径点。
+            // 反向制动和起点恢复不插入转向；无安全解走原零速等待/重试出口。
+            if (brake.duration > 0 || start_moved || encounter.time <= 0.1 || first_dir.norm() < 0.5)
+                return fail(PathError::PLANNING_FAILED);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
+            double best = std::numeric_limits<double>::infinity();
+            const Eigen::Vector2d normal(-first_dir.y(), first_dir.x());
+            for (double side: {-1., 1.}) {
+                if (std::chrono::steady_clock::now() >= deadline || !motion->valid(clock_.nowSec())) break;
+                const Eigen::Vector2d guide = encounter.point + side * (safe_threshold + 0.35) * normal;
+                if (!grid_map->isInsideMap(guide) || grid_map->isCollision(guide, safe_threshold)) continue;
+                auto input = ma_input;
+                auto& knots = input.timed_trajectory;
+                if (knots.size() < 2) break;
+                auto it = std::lower_bound(
+                    knots.begin() + 1,
+                    knots.end() - 1,
+                    encounter.time,
+                    [](const auto& knot, double t) { return knot.t < t; }
+                );
+                const int idx = static_cast<int>(it - knots.begin());
+                const double time = 0.5 * ((it - 1)->t + it->t);
+                if (!(time > (it - 1)->t && time < it->t)) continue;
+                knots.insert(it, ma_spline_opt::TimedReferencePoint {time, guide, 0.});
+                for (auto& anchor: input.via_anchors)
+                    if (anchor.knot_index >= idx) ++anchor.knot_index;
+                input.via_anchors.push_back({idx, guide, 0.05, planner_config_.ma_spline_opt_params.via_point_weight});
+                auto trial = ma_opt_.optimize(input, grid_map_esdf);
+                if (!is_traj_valid(trial) || trial.via_anchor_times.size() != input.via_anchors.size()
+                    || check_trajectory_collision(trial, 0., *grid_map, hard_clearance))
+                    continue;
+                const auto risk = closest_encounter(trial, 0, *motion, clock_.nowSec(), hard_clearance);
+                if (risk.gap <= 0) continue;
+                const double score = ma_spline_opt::total_duration(trial) + std::max(0., safe_threshold - risk.gap);
+                if (score < best) {
+                    trial.via_anchor_times.pop_back();
+                    ma_output = std::move(trial);
+                    best = score;
+                }
+            }
+            if (!std::isfinite(best)) return fail(PathError::PLANNING_FAILED);
+        }
+        const double now = clock_.nowSec();
+        if (!motion->valid(now) || closest_encounter(ma_output, 0, *motion, now, hard_clearance).gap <= 0) {
+            stop_once();
+            return fail(PathError::PLANNING_FAILED);
+        }
+    }
     // 优化成功后再组装并整体提交，失败时保持旧轨迹与旧任务进度不变。
     ResultPath candidate;
     candidate.planning_traj = std::move(trajectory.value());

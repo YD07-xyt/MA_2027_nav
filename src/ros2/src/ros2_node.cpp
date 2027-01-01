@@ -264,6 +264,69 @@ namespace {
         return region;
     }
 
+    auto motion_markers(const ma_map::MotionFrame& frame, const std_msgs::msg::Header& header)
+        -> visualization_msgs::msg::MarkerArray {
+        using Marker = visualization_msgs::msg::Marker;
+        visualization_msgs::msg::MarkerArray result;
+        result.markers.reserve(1 + frame.count * 6);
+        auto& clear = result.markers.emplace_back();
+        clear.header = header;
+        clear.action = Marker::DELETEALL;
+        for (int i = 0; i < frame.count; ++i) {
+            const auto& t = frame.targets[i];
+            Marker m;
+            m.header = header;
+            m.ns = "cluster";
+            m.id = t.id;
+            m.lifetime = rclcpp::Duration::from_seconds(0.2);
+            m.pose.orientation.w = 1.;
+            m.pose.position.x = t.center.x();
+            m.pose.position.y = t.center.y();
+            m.pose.position.z = 0.18;
+            m.type = Marker::CYLINDER;
+            m.scale.x = m.scale.y = 2 * t.radius;
+            m.scale.z = 0.30;
+            m.color.a = 0.5f;
+            m.color.b = 1.f;
+            m.color.g = t.missed > 0 ? 0.2f : 1.f;
+            result.markers.push_back(m);
+            if (!t.moving) continue;
+            auto arrow = m;
+            arrow.ns = "velocity";
+            arrow.type = Marker::ARROW;
+            arrow.points = {m.pose.position, m.pose.position};
+            arrow.pose.position = {};
+            arrow.points[1].x += t.velocity.x();
+            arrow.points[1].y += t.velocity.y();
+            arrow.scale.x = 0.025;
+            arrow.scale.y = arrow.scale.z = 0.06;
+            arrow.color.a = 1.f;
+            result.markers.push_back(arrow);
+            auto label = m;
+            label.type = Marker::TEXT_VIEW_FACING;
+            label.ns = "id";
+            label.text = std::to_string(t.id);
+            label.pose.position.z = 0.5;
+            label.scale.z = 0.14;
+            result.markers.push_back(label);
+            for (int ms: {300, 600, 1000}) {
+                const double dt = ms * 0.001;
+                if (dt + t.missed > frame.horizon) continue;
+                m.ns = "risk_" + std::to_string(ms);
+                m.pose.position.x = t.center.x() + dt * t.velocity.x();
+                m.pose.position.y = t.center.y() + dt * t.velocity.y();
+                m.scale.x = m.scale.y = 2 * t.envelope(dt);
+                m.scale.z = 0.03;
+                m.color.r = 1.f;
+                m.color.g = 0.3f;
+                m.color.b = 0.f;
+                m.color.a = 0.28f;
+                result.markers.push_back(m);
+            }
+        }
+        return result;
+    }
+
     auto fail_with_error(const std::string& reason, std::string* error_msg) -> bool {
         logger::error(logger::ros2, "{}", reason);
         if (error_msg != nullptr) {
@@ -455,7 +518,7 @@ GlobalPlanner2d::GlobalPlanner2d(rclcpp::Node::SharedPtr nh_, std::string params
     ma_map_->set_mapping_model(config.mapping_model);
     if (!config.mapping_model) {
         crossing_guard_ = std::make_shared<CrossingGuard>();
-        ma_map_->set_viz_capture({true, true});
+        tracks_pub_ = nh->create_publisher<visualization_msgs::msg::MarkerArray>("/ma_nav/dynamic_tracks", 1);
         load_global_map(config.global_map_path);
         load_clicked_regions(config.tunnel_regions_path);
     }
@@ -798,7 +861,10 @@ void GlobalPlanner2d::controller_callback() {
     }
 
     const auto read_now = [this]() { return clock_.nowSec(); };
-    if (crossing_guard_ && crossing_guard_->crosses(predicted_states, bounds.dt, read_now, margin)) {
+    const auto dynamic = crossing_guard_ ? crossing_guard_->snapshot(read_now) : ma_map::MotionFrame {};
+    const double check_time = read_now();
+    const double dynamic_gap = CrossingGuard::minimum_gap(dynamic, predicted_states, bounds.dt, check_time, margin);
+    if (dynamic_gap <= 0) {
         publish_zero_cmd();
         return;
     }
@@ -816,6 +882,11 @@ void GlobalPlanner2d::controller_callback() {
     if (delta.norm() > max_step) {
         delta *= max_step / delta.norm();
     }
+    // 硬冲突外的预警带：在原合加速度预算内减速让行；硬冲突仍优先立即零速。
+    if (dynamic_gap < limits.safe_threshold - margin && !awaiting_brake_stop_) {
+        delta = -std::min(1., max_step / std::max(previous.norm(), 1e-9)) * previous;
+        delta = delta.cwiseMax(bounds.u_min * dt_ctrl).cwiseMin(bounds.u_max * dt_ctrl);
+    }
     Eigen::Vector2d vel_world = previous + delta;
     vel_world = vel_world.cwiseMax(bounds.x_min.tail<2>()).cwiseMin(bounds.x_max.tail<2>());
     if (vel_world.norm() > limits.max_vel) {
@@ -832,6 +903,22 @@ void GlobalPlanner2d::controller_callback() {
     }
     if (control::FoldGuard::apply_velocity_gate(vel_world, fold_decision)) {
         warn_fold_gate_throttled();
+    }
+    // 门禁、合量限制后的实际速度与 MPC 预测可能不同，复核一个预测步及实测速度的制动包络。
+    if (dynamic.count
+        && CrossingGuard::braking_conflict(
+            dynamic,
+            pos,
+            current_pose_snapshot->v.head<2>(),
+            vel_world,
+            bounds.dt,
+            limits.max_acc,
+            check_time,
+            margin
+        ))
+    {
+        publish_zero_cmd();
+        return;
     }
     last_vx_world_cmd_ = vel_world.x();
     last_vy_world_cmd_ = vel_world.y();
@@ -954,7 +1041,15 @@ void GlobalPlanner2d::plan_omni() {
         // 与非零指令的最终提交串行；不等搜索返回，也不跨组修改 MPC 和速度历史。
         cmd_vel_pub_->publish(geometry_msgs::msg::Twist {});
     };
-    auto result = fsm_replanner.plan(goals_snapshot, current_pose_snapshot.value(), plan_map, stop_execution);
+    const auto motion =
+        crossing_guard_ ? crossing_guard_->snapshot([this]() { return clock_.nowSec(); }) : ma_map::MotionFrame {};
+    auto result = fsm_replanner.plan(
+        goals_snapshot,
+        current_pose_snapshot.value(),
+        plan_map,
+        stop_execution,
+        motion.count ? &motion : nullptr
+    );
     if (!is_nav_task_current(task_gen)) {
         return;
     }
@@ -1200,7 +1295,11 @@ void GlobalPlanner2d::map_callback(const sensor_msgs::msg::PointCloud2::SharedPt
     }
     if (crossing_guard_) {
         if (observed && mapping_odom_ready_ && msg->header.frame_id == frame_id) {
-            crossing_guard_->observe_map(*ma_map_, stamp_to_sec(msg->header.stamp), clock_.nowSec());
+            crossing_guard_->observe_map(*ma_map_, stamp_to_sec(msg->header.stamp), clock_obs.now_sec);
+            if (tracks_pub_->get_subscription_count()) {
+                const auto motion = crossing_guard_->snapshot([this]() { return clock_.nowSec(); });
+                tracks_pub_->publish(motion_markers(motion, msg->header));
+            }
         } else {
             crossing_guard_->reset();
         }
@@ -1240,8 +1339,8 @@ void GlobalPlanner2d::pub_callback() {
     if (!ma_map_) return;
 
     // 纯可视化回调：不包含 cmd_vel/折叠/任务状态等控制关键逻辑。
-    // 导航交叉预警持续消费两份点云；建图模式仍按可视化订阅启停采集。
-    if (!crossing_guard_) visualizer.sync_stvl_viz_capture(*ma_map_);
+    // 跟踪直接消费当帧命中；两种模式均按可视化订阅启停调试云采集。
+    visualizer.sync_stvl_viz_capture(*ma_map_);
     if (visualizer.map_viz_active()) {
         visualizer.map_viz_callback(*ma_map_, frame_id);
     }

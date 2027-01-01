@@ -117,6 +117,7 @@ private:
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr fold_feedback_sub_;
     rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_pub_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr clicked_region_pub_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr tracks_pub_;
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr fold_pub_;
     rclcpp::Publisher<std_msgs::msg::Int16>::SharedPtr nav_feedback_pub_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_map_srv_;

@@ -1,5 +1,6 @@
 #pragma once
 #include "map/core/grid_map.hpp"
+#include "map/perception/motion.hpp"
 #include "traj_optimize/ma_spline_opt/optimizer_config.h"
 
 #include "path_planning/post_processing.h"
@@ -112,11 +113,14 @@ public:
 
     // 剩余轨迹碰撞或最终目标因碰撞被推出到达范围时，搜索前同步通知撤销执行权（包括失败重试）。
     // 仅在本次调用内借用，回调不得重入规划器；安全的窗口延伸不通知。缓存及错误返回同上。
+    // motion 可选，借用同地图坐标系、同注入时钟的跟踪快照。过期不外推；动态冲突也撤销，
+    // 仅安全候选可提交，无可用候选时返回失败，调用方停车等待重试。
     auto plan(
         const std::vector<utils::RobotState>& goals,
         const utils::RobotState& current_pose,
         grid_map::GridMap::ConstPtr grid_map,
-        const std::function<void()>& on_collision
+        const std::function<void()>& on_collision,
+        const ma_map::MotionFrame* motion = nullptr
     ) -> path;
 
 private:
