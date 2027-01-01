@@ -56,6 +56,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1517,6 +1518,59 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
         const utils::RobotState nav_start_far_oob = make_robot_state(Eigen::Vector2d(-3.8, 0.0));
         const utils::RobotState nav_start_near_oob = make_robot_state(Eigen::Vector2d(-3.12, -1.5));
 
+        {
+            utils::ManualClock now;
+            now.setSec(10.);
+            replan::FsmReplan dynamic_fsm(env.planner_cfg);
+            dynamic_fsm.set_clock(now.asClock());
+            // 复用的地图原点有一根方柱，选择 y=-1.25 m 的双侧开阔走廊。
+            auto start = make_robot_state({-1.8, -1.25});
+            start.rcv = true;
+            start.v = Eigen::Vector3d(1., 0., 0.);
+            const std::vector<utils::RobotState> goals {make_robot_state({1.8, -1.25})};
+            const auto straight = dynamic_fsm.plan(goals, start, nav_gm);
+            ok &= check_plan_new(straight, "open corridor initial trajectory");
+            ma_map::MotionFrame motion;
+            motion.received = 10.;
+            motion.count = 1;
+            auto& target = motion.targets[0];
+            target.center = {-0.7, 0.35};
+            target.velocity = {0., -2.};
+            target.radius = .18;
+            target.moving = true;
+            int stops = 0;
+            const auto turn = dynamic_fsm.plan(goals, start, nav_gm, [&]() { ++stops; }, &motion);
+            bool safe = turn && turn->is_new_trajectory && turn->ma_spline_traj.via_anchor_times.empty();
+            double lateral = 0.;
+            if (safe)
+                for (int i = 0; i <= 200; ++i) {
+                    const double t = .005 * i;
+                    Eigen::Vector2d p, v, a;
+                    ma_spline_opt::sample_xy(turn->ma_spline_traj, t, p, v, a);
+                    lateral = std::max(lateral, std::abs(p.y() + 1.25));
+                    safe &= (p - Eigen::Vector2d(-.7, .35 - 2. * t)).norm() > .38;
+                }
+            ok &=
+                check(safe && lateral > .05 && stops == 1, "crossing triggers a safe side spline without task anchors");
+            if (!safe || lateral <= .05 || stops != 1)
+                std::fprintf(
+                    stderr,
+                    "side spline: returned=%d lateral=%.4f stops=%d\n",
+                    int(turn.has_value()),
+                    lateral,
+                    stops
+                );
+            target.center = start.p.head<2>();
+            stops = 0;
+            const auto blocked = dynamic_fsm.plan(goals, start, nav_gm, [&]() { ++stops; }, &motion);
+            ok &= check(!blocked && stops == 1, "no safe candidate revokes exactly once");
+            now.setSec(10.3);
+            ok &= check_plan_new(
+                dynamic_fsm.plan(goals, start, nav_gm, {}, &motion),
+                "stale prediction does not block retry"
+            );
+        }
+
         ok &= check_plan_new(
             nav_fsm.plan(nav_goal_in, nav_start, nav_gm),
             "FsmReplan nav mode initial interior plan succeeds"
@@ -2130,6 +2184,67 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             const auto nav_static_only = makeNavCloud(false);
             const auto nav_with_dyn = makeNavCloud(true);
 
+            {
+                auto roof = std::make_shared<ma_map::StaticTerrainPrior>(n_prior);
+                auto semantic = std::make_shared<grid_map::GridMap>();
+                semantic->init(n_geom, grid_map::OutOfBoundsPolicy::OCCUPIED);
+                for (int ix = 50; ix <= 60; ++ix)
+                    for (int iy = 45; iy <= 55; ++iy) {
+                        semantic->set_semantics({ix, iy}, grid_map::GridMap::Semantics::TUNNEL);
+                        if (ix == 53 || ix == 57) roof->setOverhangMinZ(ix, iy, .25f);
+                    }
+                ma_map::StaticNavContext tunnel {nullptr, roof, semantic};
+                ma_map::DynamicStvlLayer layer;
+                std::vector<Eigen::Vector3d> beam;
+                for (int iy = 48; iy <= 52; ++iy)
+                    beam.emplace_back(1.775, (iy - 50) * .05 + .025, .25);
+                ok &= check(
+                    layer.update(beam, sp, q_base, sm, tunnel, 1.).obstacle_cells.empty(),
+                    "bracketed tunnel roof gap"
+                );
+                for (auto& pt: beam)
+                    pt.z() = .20;
+                ok &= check(
+                    !layer.update(beam, sp, q_base, sm, tunnel, 1.1).obstacle_cells.empty(),
+                    "keep obstacle below roof"
+                );
+                layer.reset();
+                tunnel.terrain_prior.reset();
+                for (auto& pt: beam)
+                    pt.z() = .30;
+                ok &= check(
+                    !layer.update(beam, sp, q_base, sm, tunnel, 1.2).obstacle_cells.empty(),
+                    "tunnel tag alone cannot erase foreground"
+                );
+            }
+            {
+                const auto sensor = make_mid360_sensor(Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
+                const auto origin = sensor.computePose(Eigen::Vector3d::Zero(), q_base);
+                const std::vector<Eigen::Vector3d> pair {{1.025, .025, .325}, {1.025, .075, .325}};
+                const std::vector<Eigen::Vector3d> far {pair[0] * 4., pair[1] * 4.};
+                const std::vector<Eigen::Vector3d> near {pair[0] * .6, pair[1] * .6};
+                ma_map::DynamicStvlLayer layer;
+                ok &= check(
+                    layer.update(pair, origin, q_base, sensor, {}, 1.).obstacle_cells.empty(),
+                    "two new sparse hits alone are unconfirmed"
+                );
+                layer.reset();
+                (void)layer.update(far, origin, q_base, sensor, {}, 1.);
+                ok &= check(
+                    !layer.update(pair, origin, q_base, sensor, {}, 1.1).obstacle_cells.empty(),
+                    "previous free rays support sparse pair"
+                );
+                const auto hidden = layer.update(near, origin, q_base, sensor, {}, 1.5);
+                ok &= check(
+                    !hidden.obstacle_cells.empty(),
+                    "occluded old pair survives 0.4s, longer than visible timeout"
+                );
+                ok &= check(
+                    layer.update({}, origin, q_base, sensor, {}, 1.6).obstacle_cells.empty(),
+                    "occluded pair eventually expires"
+                );
+            }
+
             // Frame 1: 纯静态场景 + +0.10m Z 漂移 -> 零误检 + 精确跟踪 Z 漂移
             const auto f1 = stvl.update(nav_static_only, sp, q_base, sm, sctx, 0.0);
             ok &= check(
@@ -2160,8 +2275,13 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             fast_cfg.decay_blind_sec = 0.30f;
             ma_map::DynamicStvlLayer fast_layer(fast_cfg);
             (void)fast_layer.update(nav_static_only, sp, q_base, sm, sctx, 0.0);
-            const auto ff1 = fast_layer.update(nav_with_dyn, sp, q_base, sm, sctx, 0.1);
-            const auto ff2 = fast_layer.update(nav_static_only, sp, q_base, sm, sctx, 0.2);
+            std::vector<Eigen::Vector3f> current_hits;
+            const auto ff1 =
+                fast_layer.update(nav_with_dyn, sp, q_base, sm, sctx, 0.1, nullptr, nullptr, &current_hits);
+            ok &= check(!current_hits.empty(), "actual hits available without visualization");
+            const auto ff2 =
+                fast_layer.update(nav_static_only, sp, q_base, sm, sctx, 0.2, nullptr, nullptr, &current_hits);
+            ok &= check(current_hits.empty(), "unmatched STVL occupancy is not a measurement");
             ok &= check(
                 !ff1.obstacle_cells.empty() && !ff2.obstacle_cells.empty() && fast_layer.activeVoxelCount() > 0,
                 "DynamicStvlLayer fast-confirmed obstacle persists across unmatched frame until clear/expire"
@@ -4068,6 +4188,47 @@ auto register_benchmarks(BenchEnv* env) -> void {
         }
         st.SetItemsProcessed(st.iterations());
     })->Unit(benchmark::kMillisecond);
+
+    benchmark::RegisterBenchmark(
+        "Perception/ForegroundAndTracking_15kPts",
+        [](benchmark::State& st) {
+            const auto sensor = make_mid360_sensor();
+            const Eigen::Quaterniond q = Eigen::Quaterniond::Identity();
+            const auto pose = sensor.computePose(Eigen::Vector3d::Zero(), q);
+            ma_map::DynamicStvlLayer layer;
+            ma_map::DynamicTracker tracker;
+            std::vector<Eigen::Vector3f> hits;
+            std::vector<Eigen::Vector3d> pts;
+            pts.reserve(15000);
+            for (int i = 0; i < 14600; ++i)
+                pts.emplace_back(.6 + .03 * (i % 146), -2. + .04 * (i / 146), .0);
+            std::vector<double> times;
+            times.reserve(1000);
+            int i = 0;
+            for (auto _: st) {
+                pts.resize(14600);
+                const double t = 0.1 * ++i;
+                for (int j = 0; j < 4; ++j)
+                    for (int k = 0; k < 100; ++k)
+                        pts.emplace_back(1. + .05 * (k % 10) + .5 * std::sin(t), -1.5 + j, .15 + .05 * (k / 10));
+                const auto start = std::chrono::steady_clock::now();
+                const auto frame = layer.update(pts, pose, q, sensor, {}, t, nullptr, nullptr, &hits);
+                const auto tracks = tracker.update(hits, .05, t, t);
+                const auto end = std::chrono::steady_clock::now();
+                if (tracks.count != 4 || frame.obstacle_cells.empty()) {
+                    st.SkipWithError("expected four clusters");
+                    break;
+                }
+                times.push_back(std::chrono::duration<double, std::micro>(end - start).count());
+            }
+            if (!times.empty()) {
+                std::sort(times.begin(), times.end());
+                st.counters["pipeline_p99_us"] = times[static_cast<size_t>(std::ceil(.99 * times.size())) - 1];
+            }
+        }
+    )
+        ->Iterations(1000)
+        ->Unit(benchmark::kMillisecond);
 
     benchmark::RegisterBenchmark("Perception/OnlineMapper_Integrate_15kPts", [](benchmark::State& st) {
         const ma_map::SensorModel sm = make_mid360_sensor();

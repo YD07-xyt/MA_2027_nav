@@ -6,7 +6,6 @@
 
 #include <cstdint>
 #include <cstdio>
-#include <optional>
 #include <vector>
 
 inline auto check_crossing_guard() -> bool {
@@ -14,24 +13,14 @@ inline auto check_crossing_guard() -> bool {
         struct Config {
             double grid_map_resolution = 0.05;
         };
-        std::vector<Eigen::Vector3f> dynamic, filtered;
+        std::vector<Eigen::Vector3f> dynamic;
         std::uint64_t revision = 0;
 
         auto get_config() const -> Config {
             return {};
         }
-        auto get_robot_position() const -> std::optional<Eigen::Vector3d> {
-            return Eigen::Vector3d::Zero();
-        }
-        auto dynamic_3d_revision() const -> std::uint64_t {
-            return revision;
-        }
-        auto copy_dynamic_3d_cloud(std::vector<Eigen::Vector3f>& out) const -> std::uint64_t {
+        auto copy_dynamic_hits(std::vector<Eigen::Vector3f>& out) const -> std::uint64_t {
             out = dynamic;
-            return revision;
-        }
-        auto copy_filtered_cloud(std::vector<Eigen::Vector3f>& out) const -> std::uint64_t {
-            out = filtered;
             return revision;
         }
     } cloud;
@@ -45,19 +34,14 @@ inline auto check_crossing_guard() -> bool {
     };
     struct TestGuard: planner::CrossingGuard {
         bool crosses(std::span<const Eigen::Vector4d> states, double dt, double now, double margin) {
-            return CrossingGuard::crosses(states, dt, [now]() { return now; }, margin);
+            return minimum_gap(snapshot([now]() { return now; }), states, dt, now, margin) <= 0;
         }
     } guard;
     auto frame = [&](double sec, float y, bool hit = true) {
         ++cloud.revision;
-        // 确认云为体素中心，过滤云为格内偏心回波；同 XY 的地面回波不能替代障碍命中。
+        // 只交接本帧实际命中的确认体素；地面和残影均不属于该集合。
         cloud.dynamic = {{0.775f, y, 0.225f}, {0.825f, y, 0.225f}, {0.875f, y, 0.225f}, {0.825f, y, 0.275f}};
-        cloud.filtered = {{0.775f, y, 0.025f}, {0.825f, y, 0.025f}, {0.875f, y, 0.025f}};
-        if (hit) {
-            for (const auto& p: cloud.dynamic) {
-                cloud.filtered.emplace_back(p.x() + 0.01f, p.y() - 0.01f, p.z() + 0.01f);
-            }
-        }
+        if (!hit) cloud.dynamic.clear();
         guard.observe_map(cloud, sec, sec + 10.0);
     };
 
@@ -68,13 +52,30 @@ inline auto check_crossing_guard() -> bool {
     check(!guard.crosses(path, 0.8, 11.1, 0.2), "two frames insufficient");
     frame(1.2, 0.825f);
     check(guard.crosses(path, 0.8, 11.2, 0.2), "simultaneous encounter inside segment");
+    check(
+        guard.braking_conflict(
+            guard.snapshot([]() { return 11.2; }),
+            {.025, .025},
+            {2., 0.},
+            {0., 0.},
+            .05,
+            3.,
+            11.2,
+            .2
+        ),
+        "zero command still has physical braking exposure"
+    );
     check(!guard.crosses(path, 0.2, 11.2, 0.2), "same geometry, different time");
     check(!guard.crosses(path, 0.8, 11.5, 0.2), "expired observation");
 
     frame(2.0, 2.025f);
     frame(2.1, 1.825f);
     frame(2.2, 1.625f);
-    check(!guard.crosses(path, 1.6, 12.2, 0.2), "encounter beyond horizon");
+    check(guard.crosses(path, 1.6, 12.2, 0.2), "0.8 second encounter within 1s horizon");
+    frame(2.5, 3.425f);
+    frame(2.6, 3.225f);
+    frame(2.7, 3.025f);
+    check(!guard.crosses(path, 3.0, 12.7, 0.2), "encounter beyond horizon");
     frame(3.0, 0.025f);
     frame(3.1, 0.025f);
     frame(3.2, 0.025f);
@@ -108,5 +109,43 @@ inline auto check_crossing_guard() -> bool {
     check(guard.crosses(path, 0.8, 18.2, 0.2), "one voxel per frame after float rounding");
     guard.observe_map(cloud, 8.3, 18.3);
     check(!guard.crosses(path, 0.8, 18.3, 0.2), "duplicate revision invalidates prediction");
+    ma_map::DynamicTracker tracker;
+    auto pair = [&](int k, bool merged) {
+        std::vector<Eigen::Vector3f> hits;
+        const float x = 0.2f * (k - 3);
+        for (float center: {x, -x}) {
+            for (float y: {-0.05f, 0.f, 0.05f})
+                hits.emplace_back(center, y, 0.25f);
+            if (merged) break;
+        }
+        hits.emplace_back(4.f, 4.f, 0.25f);
+        return tracker.update(hits, 0.05, 1 + 0.1 * k, 20 + 0.1 * k);
+    };
+    pair(0, false);
+    pair(1, false);
+    const auto before = pair(2, false);
+    const auto joined = pair(3, true);
+    const auto after = pair(4, false);
+    check(
+        before.count == 2 && before.targets[0].moving && std::abs(before.targets[0].velocity.x() - 2.) < 0.2,
+        "two moving clusters, isolated noise excluded, known 2m/s"
+    );
+    check(
+        joined.count == 2 && joined.targets[0].missed > 0 && joined.targets[1].missed > 0,
+        "merged return must not correct either track"
+    );
+    check(
+        after.count == 2 && after.targets[0].id == before.targets[0].id && after.targets[0].center.x() > 0.1
+            && after.targets[1].id == before.targets[1].id && after.targets[1].center.x() < -0.1,
+        "identity survives merge, split and reversed spatial order"
+    );
+    tracker.update({}, 0.05, 1.5, 20.5);
+    tracker.update({}, 0.05, 1.6, 20.6);
+    check(tracker.update({}, 0.05, 1.7, 20.7).count == 0, "bounded coasting");
+    std::vector<Eigen::Vector3f> dense;
+    for (int i = 0; i < 33; ++i)
+        for (float y: {0.f, .05f, .10f})
+            dense.emplace_back(.3f * i, y, .3f);
+    check(tracker.update(dense, .05, 2., 21.).count == 0, "33 targets reject whole frame");
     return ok;
 }
