@@ -93,6 +93,9 @@ public:
     // 查询导航模式 STVL 已确认 3D 动态障碍体素中心点云（世界系, m）与单调版本号；线程安全。
     auto dynamic_3d_revision() const -> uint64_t;
     auto copy_dynamic_3d_cloud(std::vector<Eigen::Vector3f>& out) const -> uint64_t;
+    // 地图组串行：仅在导航 process_cloud 成功后立即复制世界系当帧确认体素中心 (m)。
+    // 返回帧版本（空观测也递增），4097 项为超限哨兵，须整帧弃用。与可视化订阅无关。
+    auto copy_dynamic_hits(std::vector<Eigen::Vector3f>& out) const -> uint64_t;
 
     // 查询建图模式 OnlineTerrainMapper 累积静态 3D 体素版本号及 AABB 窗口内静态体素点云（世界系, m）；线程安全。
     // max_points > 0 时限制输出点数上限。

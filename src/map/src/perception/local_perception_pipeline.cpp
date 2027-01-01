@@ -72,6 +72,7 @@ auto LocalPerceptionPipeline::setMode(MapMode mode) -> void {
 
 auto LocalPerceptionPipeline::resetDynamic() -> void {
     dynamic_stvl_.reset();
+    current_hits_.clear();
     std::lock_guard<std::mutex> lock(viz_mtx_);
     if (!last_dynamic_3d_.empty()) {
         last_dynamic_3d_.clear();
@@ -267,12 +268,14 @@ auto LocalPerceptionPipeline::processPendingFrame(const StaticNavContext& static
             static_ctx,
             pending_stamp_sec,
             want_dynamic_3d ? &scratch_dynamic_3d_ : nullptr,
-            want_filtered ? &scratch_filtered_cloud_ : nullptr
+            want_filtered ? &scratch_filtered_cloud_ : nullptr,
+            &current_hits_
         );
         if (dynamic_stvl_.tiltHeld()) {
             frame.reset();
         } else {
             observed = has_valid_nav_point;
+            if (observed) ++hits_revision_;
         }
     }
     const bool publish_filtered = want_filtered && (frame.has_value() || !scratch_filtered_cloud_.empty());

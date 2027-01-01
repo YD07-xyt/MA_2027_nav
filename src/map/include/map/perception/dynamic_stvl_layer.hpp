@@ -18,7 +18,7 @@ namespace ma_map {
 // 核心职责：
 // - 利用纯静态 ESDF（StaticNavContext::static_esdf）在墙体/高台边沿 wall_suppress_dist 范围内抑制静物残影；
 // - 利用 2.5D 静态先验（.terrain.bin）自动跟踪 LIO 垂直漂移 delta_z，精确剥离地面/斜坡/高台顶面与已知限高杆/洞顶；
-// - 利用与雷达安装角无关的全向极坐标深度图（360x180）实现 O(N_pts + N_active) 射线清除与分级衰减，彻底杜绝拖影。
+// - 利用全向极坐标深度图（360x180）区分穿透、遮挡与未知，限制历史占据的保留时间。
 // 线程契约：由 LocalPerceptionPipeline 在 map callback 线程串行调用。
 class DynamicStvlLayer {
 public:
@@ -30,7 +30,7 @@ public:
         float ground_margin_per_m = 0.012f; // 距离自适应贴地余量系数 (m/m)
         float dynamic_max_height = 0.85f; // 相对地面动态障碍检测高度上限 (m)
         float overhang_margin = 0.06f; // 低于静态悬空下沿此余量以上视为静态悬空结构 (m)
-        float tunnel_clearance_z = 0.22f; // 无 .terrain.bin 时，TUNNEL 语义区高于此高度的回波视为洞顶 (m)
+        float tunnel_clearance_z = 0.22f; // 局部缺格时允许双侧洞顶证据补齐的最低相对高度 (m)
         double fallback_ground_offset = 0.0; // 无 .terrain.bin 时，base_odom Z 相对地面偏置 (m)
         float ray_clear_margin = 0.15f; // 极坐标深度图射线穿透判定余量 (m)
         int miss_clear_frames = 2; // 视场内连续射线穿透此帧数即刻抹除动态体素
@@ -54,6 +54,7 @@ public:
     auto setConfig(const Config& cfg) -> void;
     auto setClock(utils::Clock clock) -> void {
         clock_ = clock;
+        previous_stamp_ = -1.0;
         // 时钟源替换后旧本地时间基线不再可比，下一帧按标称 dt 重新建立基线。
         has_last_time_ = false;
         last_time_was_explicit_ = false;
@@ -70,6 +71,7 @@ public:
     // - 快速确认和跨帧确认均保持到清除或过期；无穿透证据会打断连续清除计数。
     // - debug_cloud != nullptr 时输出已确认的 3D 动态障碍体素中心；
     // - filtered_cloud != nullptr 时输出本帧通过前端过滤（finite/自滤/min_range/max_range）的 3D 点云。
+    // current_hits 仅含本帧命中的确认体素，最多 4096 个，4097 表示整帧超限，调用方必须丢弃。
     auto update(
         std::span<const Eigen::Vector3d> pts_world,
         const SensorPose& pose,
@@ -78,7 +80,8 @@ public:
         const StaticNavContext& static_ctx,
         double now_sec = -1.0,
         std::vector<Eigen::Vector3f>* debug_cloud = nullptr,
-        std::vector<Eigen::Vector3f>* filtered_cloud = nullptr
+        std::vector<Eigen::Vector3f>* filtered_cloud = nullptr,
+        std::vector<Eigen::Vector3f>* current_hits = nullptr
     ) -> LocalTerrainFrame;
 
     auto estimatedDriftZ() const -> float {
@@ -140,7 +143,8 @@ private:
         const StaticNavContext& static_ctx
     ) -> void;
     auto estimateRobustDrift(std::vector<float>& samples, float& est) -> bool;
-    auto isRayClearedInRangeImage(int az_idx, int el_idx, float voxel_range) const -> bool;
+    enum class Visibility { Unknown, Occluded, Clear };
+    auto visibility(const std::vector<float>& image, int az_idx, int el_idx, float voxel_range) const -> Visibility;
 
     Config cfg_;
     double inv_voxel_size_ = 20.0;
@@ -149,6 +153,9 @@ private:
 
     ankerl::unordered_dense::map<VoxelKey, DynamicVoxel, VoxelKeyHash> active_voxels_;
     std::vector<float> range_img_; // kAzBins * kElBins，0.0f 表示该角格无回波，>0 表示该角格最小测距 (m)
+    std::vector<float> previous_image_;
+    SensorPose previous_sensor_;
+    double previous_stamp_ = -1.0;
     std::vector<float> drift_samples_;
     std::vector<float> drift_wide_samples_;
     std::vector<float> drift_inliers_;

@@ -152,6 +152,10 @@ auto MaMap::copy_dynamic_3d_cloud(std::vector<Eigen::Vector3f>& out) const -> ui
     return impl_->perception.copyDynamic3dCloud(out);
 }
 
+auto MaMap::copy_dynamic_hits(std::vector<Eigen::Vector3f>& out) const -> uint64_t {
+    return impl_->perception.copyDynamicHits(out);
+}
+
 auto MaMap::static_3d_revision() const -> uint64_t {
     return impl_->perception.static3dRevision();
 }

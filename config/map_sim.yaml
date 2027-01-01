@@ -81,7 +81,7 @@ rog_map:
       ground_margin_per_m: 0.012       # 距离自适应贴地余量系数 (m/m)
       dynamic_max_height: 0.85         # 相对地面动态障碍检测高度上限 (m)
       overhang_margin: 0.06            # 已知静态悬空下沿抑制余量 (m)
-      tunnel_clearance_z: 0.22         # 无 .terrain.bin 时 TUNNEL 语义区洞顶抑制高度 (m)
+      tunnel_clearance_z: 0.22         # 隧道局部缺格双侧同高补齐最低相对高度 (m)
       ray_clear_margin: 0.15           # 极坐标深度图射线穿透清除余量 (m)
       miss_clear_frames: 2             # 视场内连续射线穿透即刻清除帧数
       decay_in_fov_sec: 0.35           # 视场内未命中衰减时间 (s)

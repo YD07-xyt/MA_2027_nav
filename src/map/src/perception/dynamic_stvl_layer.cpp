@@ -54,6 +54,8 @@ auto DynamicStvlLayer::setConfig(const Config& cfg) -> void {
     }
     inv_voxel_size_ = 1.0 / cfg_.voxel_size;
     range_img_.assign(static_cast<size_t>(kAzBins) * static_cast<size_t>(kElBins), 0.0f);
+    previous_image_ = range_img_;
+    previous_stamp_ = -1.0;
     drift_samples_.reserve(2048);
     drift_wide_samples_.reserve(2048);
     drift_inliers_.reserve(2048);
@@ -63,12 +65,14 @@ auto DynamicStvlLayer::setConfig(const Config& cfg) -> void {
 }
 
 auto DynamicStvlLayer::interruptEvidence() -> void {
+    previous_stamp_ = -1.0;
     for (auto& kv: active_voxels_) {
         kv.second.miss_in_fov = 0;
     }
 }
 
 auto DynamicStvlLayer::reset() -> void {
+    previous_stamp_ = -1.0;
     active_voxels_.clear();
     std::fill(range_img_.begin(), range_img_.end(), 0.0f);
     drift_samples_.clear();
@@ -256,9 +260,10 @@ auto DynamicStvlLayer::estimateRobustDrift(std::vector<float>& samples, float& e
     return true;
 }
 
-auto DynamicStvlLayer::isRayClearedInRangeImage(int az_idx, int el_idx, float voxel_range) const -> bool {
+auto DynamicStvlLayer::visibility(const std::vector<float>& image, int az_idx, int el_idx, float voxel_range) const
+    -> Visibility {
     const float clear_thresh = voxel_range + cfg_.ray_clear_margin;
-    bool has_behind_hit = false;
+    float nearest = std::numeric_limits<float>::infinity();
     for (int de = -1; de <= 1; ++de) {
         const int e = el_idx + de;
         if (e < 0 || e >= kElBins) {
@@ -267,17 +272,15 @@ auto DynamicStvlLayer::isRayClearedInRangeImage(int az_idx, int el_idx, float vo
         const size_t row_off = static_cast<size_t>(e) * static_cast<size_t>(kAzBins);
         for (int da = -1; da <= 1; ++da) {
             const int a = (az_idx + da + kAzBins) % kAzBins;
-            const float r_bin = range_img_[row_off + static_cast<size_t>(a)];
+            const float r_bin = image[row_off + static_cast<size_t>(a)];
             if (r_bin <= 0.0f) {
                 continue;
             }
-            if (r_bin <= clear_thresh) {
-                return false;
-            }
-            has_behind_hit = true;
+            if (r_bin + cfg_.ray_clear_margin < voxel_range) return Visibility::Occluded;
+            nearest = std::min(nearest, r_bin);
         }
     }
-    return has_behind_hit;
+    return std::isfinite(nearest) && nearest > clear_thresh ? Visibility::Clear : Visibility::Unknown;
 }
 
 auto DynamicStvlLayer::update(
@@ -288,8 +291,10 @@ auto DynamicStvlLayer::update(
     const StaticNavContext& static_ctx,
     double now_sec,
     std::vector<Eigen::Vector3f>* debug_cloud,
-    std::vector<Eigen::Vector3f>* filtered_cloud
+    std::vector<Eigen::Vector3f>* filtered_cloud,
+    std::vector<Eigen::Vector3f>* current_hits
 ) -> LocalTerrainFrame {
+    if (current_hits) current_hits->clear();
     if (debug_cloud != nullptr) {
         debug_cloud->clear();
     }
@@ -343,6 +348,7 @@ auto DynamicStvlLayer::update(
     {
         updateDriftEstimate(pts_world, pose, sensor, static_ctx);
 
+        previous_image_.swap(range_img_);
         std::fill(range_img_.begin(), range_img_.end(), 0.0f);
 
         const StaticTerrainPrior* prior = (static_ctx.terrain_prior && static_ctx.terrain_prior->isValid())
@@ -434,13 +440,24 @@ auto DynamicStvlLayer::update(
             // 已知静态悬空结构（限高杆/洞顶）抑制
             if (prior != nullptr) {
                 const float oh_z = prior->sampleOverhangMinZ(xy, 1);
-                if (std::isfinite(oh_z) && z_corr >= oh_z - cfg_.overhang_margin) {
-                    continue;
+                if (std::isfinite(oh_z)) {
+                    const float below = std::min(cfg_.overhang_margin, static_cast<float>(0.5 * cfg_.voxel_size));
+                    if (z_corr >= oh_z - below) continue;
+                } else if (used_prior && height_above_ground >= cfg_.tunnel_clearance_z && sem_snap
+                           && sem_snap->isInsideMap(xy) && sem_snap->is_tunnel(xy))
+                {
+                    // 仅补同一隧道内双侧都有同高下沿的小缺口，不用语义整列屏蔽车辆。
+                    bool roof = false;
+                    for (int axis = 0; axis < 2 && !roof; ++axis) {
+                        const Eigen::Vector2d offset = 2.0 * prior->geometry.resolution * Eigen::Vector2d::Unit(axis);
+                        if (!sem_snap->is_tunnel(xy - offset) || !sem_snap->is_tunnel(xy + offset)) continue;
+                        const float a = prior->sampleOverhangMinZ(xy - offset, 0);
+                        const float b = prior->sampleOverhangMinZ(xy + offset, 0);
+                        roof = std::isfinite(a) && std::isfinite(b) && std::abs(a - b) <= cfg_.voxel_size
+                            && std::abs(z_corr - 0.5f * (a + b)) <= 0.5f * cfg_.voxel_size;
+                    }
+                    if (roof) continue;
                 }
-            } else if (sem_snap != nullptr && sem_snap->isInsideMap(xy) && sem_snap->is_tunnel(xy)
-                       && height_above_ground >= cfg_.tunnel_clearance_z)
-            {
-                continue;
             }
 
             const VoxelKey key {
@@ -506,19 +523,21 @@ auto DynamicStvlLayer::update(
         const bool in_fov = sensor.inFov(pl, cfg_.nav_max_range);
         // 射线清除不再受名义 inFov() 硬门控：只要极坐标深度图在体素方向存在严格更远的真实回波，
         // 该激光束就物理穿过了体素（即使落在视场边界容差附近）。in_fov 仍只用于选择衰减时间常数。
-        bool penetrated = false;
+        Visibility evidence = Visibility::Unknown;
         if (pl.allFinite()) {
             int az_idx = 0;
             int el_idx = 0;
             lidarDirToBins(pl, az_idx, el_idx);
             const float voxel_r = static_cast<float>(pl.norm());
-            penetrated = isRayClearedInRangeImage(az_idx, el_idx, voxel_r);
+            evidence = visibility(range_img_, az_idx, el_idx, voxel_r);
         }
-        dv.miss_in_fov =
-            penetrated ? static_cast<uint16_t>(std::min<int>(static_cast<int>(dv.miss_in_fov) + 1, 65535)) : 0;
+        dv.miss_in_fov = evidence == Visibility::Clear
+            ? static_cast<uint16_t>(std::min<int>(static_cast<int>(dv.miss_in_fov) + 1, 65535))
+            : 0;
 
         const bool ray_erased = (static_cast<int>(dv.miss_in_fov) >= cfg_.miss_clear_frames);
-        const bool time_expired = in_fov ? (dv.age_sec > cfg_.decay_in_fov_sec) : (dv.age_sec > cfg_.decay_blind_sec);
+        const bool visible = in_fov && evidence != Visibility::Occluded;
+        const bool time_expired = dv.age_sec > (visible ? cfg_.decay_in_fov_sec : cfg_.decay_blind_sec);
         if (ray_erased || time_expired) {
             erase_scratch_.push_back(key);
         }
@@ -556,6 +575,19 @@ auto DynamicStvlLayer::update(
                 }
             }
             dv.confirmed = (neighbor_hits >= 2);
+            // 两格稀疏前景：上一帧从当时雷达位姿看穿该体素，且中心角格也有真实远回波。
+            if (neighbor_hits == 1 && previous_stamp_ >= 0 && now_sec > previous_stamp_
+                && now_sec - previous_stamp_ <= 0.2)
+            {
+                const Eigen::Vector3d p = cfg_.voxel_size * Eigen::Vector3d(key.vx + 0.5, key.vy + 0.5, key.vz + 0.5);
+                const Eigen::Vector3d pl = previous_sensor_.worldToLidar(p);
+                int a = 0, e = 0;
+                if (pl.allFinite()) {
+                    lidarDirToBins(pl, a, e);
+                    dv.confirmed = previous_image_[e * kAzBins + a] > 0
+                        && visibility(previous_image_, a, e, static_cast<float>(pl.norm())) == Visibility::Clear;
+                }
+            }
         }
 
         if (!dv.confirmed) {
@@ -563,6 +595,13 @@ auto DynamicStvlLayer::update(
         }
 
         confirmed_voxels_scratch_.push_back(key);
+        if (current_hits && dv.last_hit_frame == cur_frame && current_hits->size() <= 4096) {
+            current_hits->emplace_back(
+                static_cast<float>((key.vx + 0.5) * cfg_.voxel_size),
+                static_cast<float>((key.vy + 0.5) * cfg_.voxel_size),
+                static_cast<float>((key.vz + 0.5) * cfg_.voxel_size)
+            );
+        }
         if (debug_cloud != nullptr) {
             debug_cloud->emplace_back(
                 static_cast<float>((static_cast<double>(key.vx) + 0.5) * cfg_.voxel_size),
@@ -572,6 +611,8 @@ auto DynamicStvlLayer::update(
         }
     }
 
+    previous_stamp_ = pts_world.empty() ? -1.0 : now_sec;
+    previous_sensor_ = pose;
     std::sort(
         confirmed_voxels_scratch_.begin(),
         confirmed_voxels_scratch_.end(),

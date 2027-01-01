@@ -60,6 +60,10 @@ public:
         return dynamic_3d_rev_.load(std::memory_order_acquire);
     }
     auto copyDynamic3dCloud(std::vector<Eigen::Vector3f>& out) const -> uint64_t;
+    auto copyDynamicHits(std::vector<Eigen::Vector3f>& out) const -> uint64_t {
+        out = current_hits_;
+        return hits_revision_;
+    }
     auto static3dRevision() const -> uint64_t {
         return online_mapper_.revision();
     }
@@ -118,6 +122,8 @@ private:
     std::atomic<uint8_t> viz_capture_mask_ {0};
     std::vector<Eigen::Vector3f> scratch_filtered_cloud_;
     std::vector<Eigen::Vector3f> scratch_dynamic_3d_;
+    std::vector<Eigen::Vector3f> current_hits_;
+    uint64_t hits_revision_ = 0;
     mutable std::mutex viz_mtx_;
     std::vector<Eigen::Vector3f> last_filtered_cloud_;
     std::vector<Eigen::Vector3f> last_dynamic_3d_;
