@@ -12,76 +12,60 @@ class CrossingGuard {
     std::uint64_t revision_ = 0;
     std::mutex mutex_;
     ma_map::MotionFrame last_;
+    // 最近一帧的已确认命中可能不足以聚类。仅为盲侧控制保留两侧各一个点，不注入航迹。
+    std::array<Eigen::Vector2d, 2> corners_;
 
 public:
     void reset() {
         tracker_.reset();
         std::lock_guard lock(mutex_);
-        last_.count = 0;
+        last_ = {};
     }
 
+    // 只有容量不足返回 false；重复版本仍只作废预测，不伪报容量异常。
     template<class Map>
-    void observe_map(const Map& map, double stamp, double received) {
+    bool observe_map(
+        const Map& map,
+        double stamp,
+        double received,
+        const Eigen::Vector2d& pos = Eigen::Vector2d::Zero(),
+        const Eigen::Vector2d& blind = Eigen::Vector2d::Zero()
+    ) {
         const auto rev = map.copy_dynamic_hits(hits_);
         if (rev == revision_) {
             reset();
-            return;
+            return true;
         }
         revision_ = rev;
         const auto next = tracker_.update(hits_, map.get_config().grid_map_resolution, stamp, received);
+        std::array<Eigen::Vector2d, 2> corners;
+        corners.fill(Eigen::Vector2d::Constant(std::numeric_limits<double>::infinity()));
+        if (next.stamp > 0. && blind.squaredNorm() > 1.) {
+            const Eigen::Vector2d axis = blind.normalized(), side(-axis.y(), axis.x());
+            for (const auto& hit: hits_) {
+                const Eigen::Vector2d point = hit.head<2>().cast<double>();
+                const Eigen::Vector2d delta = point - pos;
+                if (delta.dot(axis) <= 0. || delta.squaredNorm() > 1.5 * 1.5) continue;
+                auto& nearest = corners[delta.dot(side) > 0.];
+                if (delta.squaredNorm() < (nearest - pos).squaredNorm()) nearest = point;
+            }
+        }
         std::lock_guard lock(mutex_);
         last_ = next;
+        corners_ = corners;
+        return !next.overloaded;
     }
 
     template<class Now>
-    auto snapshot(Now read_now) -> ma_map::MotionFrame {
+    auto snapshot(Now read_now, std::array<Eigen::Vector2d, 2>* corners = nullptr) -> ma_map::MotionFrame {
         std::lock_guard lock(mutex_);
-        if (!last_.valid(read_now())) last_.count = 0;
+        const double now = read_now();
+        if (!last_.valid(now)) last_.count = 0;
+        if (corners) {
+            if (last_.stamp > 0. && now >= last_.received && now - last_.received <= last_.fresh) *corners = corners_;
+            else corners->fill(Eigen::Vector2d::Constant(std::numeric_limits<double>::infinity()));
+        }
         return last_;
-    }
-
-    static auto minimum_gap(
-        const ma_map::MotionFrame& motion,
-        std::span<const Eigen::Vector4d> states,
-        double dt,
-        double now,
-        double clearance
-    ) -> double {
-        double gap = std::numeric_limits<double>::infinity();
-        if (!motion.count || !std::isfinite(dt) || dt <= 0) return gap;
-        for (size_t k = 1; k < states.size() && (k - 1) * dt < motion.horizon; ++k) {
-            gap = std::min(
-                gap,
-                motion.gap(states[k - 1].head<2>(), states[k].head<2>(), (k - 1) * dt, k * dt, now, clearance)
-            );
-        }
-        return gap;
-    }
-
-    static auto braking_conflict(
-        const ma_map::MotionFrame& motion,
-        const Eigen::Vector2d& pos,
-        const Eigen::Vector2d& measured,
-        const Eigen::Vector2d& command,
-        double step,
-        double decel,
-        double now,
-        double clearance
-    ) -> bool {
-        if (!motion.valid(now)) return false;
-        if (motion.gap(pos, pos + step * command, 0, step, now, clearance) <= 0) return true;
-        const double speed = measured.norm();
-        if (speed <= 0.1 || !(decel > 0)) return false;
-        const double stop = speed / decel;
-        Eigen::Vector2d prev = pos;
-        for (double t = 0; t < std::min(motion.horizon, step + stop); t += 0.025) {
-            const double end = std::min(t + 0.025, step + stop);
-            const double braking = std::max(0., end - step);
-            const Eigen::Vector2d next = pos + (end - 0.5 * braking * braking / stop) * measured;
-            if (motion.gap(prev, next, t, end, now, clearance) <= 0) return true;
-            prev = next;
-        }
-        return false;
     }
 };
 

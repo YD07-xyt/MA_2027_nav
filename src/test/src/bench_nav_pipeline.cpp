@@ -743,6 +743,51 @@ auto make_terrain_frame(
 auto run_sanity_checks(BenchEnv& env) -> bool {
     bool ok = true;
     ok &= check_crossing_guard();
+    {
+        const control::MpcParam bounds;
+        const auto launch = control::launch_request({.25, 0}, {.18, 0}, {0, 0}, 2., 3.);
+        const auto first =
+            control::limited_velocity(bounds, {0., 0.}, {0., 0.}, {.25, 0}, .01, 3., 3., 0., false, launch);
+        ok &= check(
+            first.isApprox(Eigen::Vector2d(.03, 0.))
+                && control::launch_request({.25, 0}, {0., .18}, {0, 0}, 2., 3.) == 0.
+                && control::launch_request({.25, 0}, {.18, 0}, {0, 0}, 0., 3.) == 0.,
+            "launch uses available acceleration only for an aligned, enabled start"
+        );
+        const auto turn = control::limited_velocity(bounds, {1., 0.}, {1., 0.}, {1., 2.}, .01, 3., 3., .8, false, 0.);
+        ok &= check(
+            turn.x() < 1. && turn.y() > 0. && (turn - Eigen::Vector2d(1., 0.)).norm() <= .030001,
+            "warning preserves lateral action during bounded deceleration"
+        );
+        const auto held =
+            control::limited_velocity(bounds, {0., 0.}, {0., 0.}, {1., 0.}, .01, 3., 3., .8, false, launch);
+        ok &= check(held.isZero(), "strong warning cannot restart a stopped chassis");
+        Eigen::Vector2d drive = Eigen::Vector2d::Zero();
+        bool bounded = true;
+        for (int tick = 0; tick < 30; ++tick) {
+            const auto next =
+                control::limited_velocity(bounds, drive, {0., 0.}, {1., 0.}, .01, 3., 3., 0., false, launch);
+            bounded &= (next - drive).norm() <= .030001;
+            drive = next;
+        }
+        ok &=
+            check(bounded && drive.x() > .25 && drive.x() <= .330001 && drive.y() == 0., "no runaway on stalled start");
+    }
+    {
+        control::InputGate gate(0., 0.);
+        const auto old = gate.snapshot();
+        gate.on_capacity_exceeded();
+        const auto blocked = gate.snapshot();
+        gate.on_cloud();
+        const auto recovered = gate.snapshot();
+        ok &= check(
+            !blocked.fresh && blocked.recovery_required && recovered.fresh && recovered.recovery_required
+                && gate.commit_new_plan(old.stale_epoch, recovered.now_sec + 1.) == control::PlanCommitResult::Rejected
+                && gate.commit_new_plan(recovered.stale_epoch, recovered.now_sec + 1.)
+                    == control::PlanCommitResult::Accepted,
+            "overload revokes even without timeouts; only a healthy frame plus new plan recovers"
+        );
+    }
     if (!env.queries.empty()) {
         path_planning::AStar astar;
         path_planning::JPS jps;
@@ -1226,6 +1271,76 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
         }
     }
 
+    {
+        struct Straight: control::TrajectoryTypes {
+            int sequence_calls = 0;
+            bool valid() const {
+                return true;
+            }
+            bool sample(double t, ReferencePoint& ref) const {
+                ref.state << t, 0., 1., 0.;
+                return true;
+            }
+            bool sample_sequence(double t, double dt, int n, std::vector<ReferencePoint>& refs) {
+                ++sequence_calls;
+                refs.resize(n + 1);
+                for (int i = 0; i <= n; ++i)
+                    sample(t + dt * i, refs[i]);
+                return true;
+            }
+        };
+        auto line = std::make_shared<Straight>();
+        control::Mpc<Straight> mpc(env.mpc_param);
+        mpc.set_trajectory(line);
+        bool grid_ok = false;
+        const auto map = make_grid_map_ptr(6., 6., 2., 2., .05, grid_map::OutOfBoundsPolicy::OCCUPIED, {}, &grid_ok);
+        control::InputVector u;
+        std::vector<control::StateVector> states;
+        std::vector<control::InputVector> inputs;
+        ma_map::MotionFrame f;
+        f.count = 1;
+        f.targets[0].moving = true;
+        f.targets[0].radius = .2;
+        auto solve = [&](double y, double now, double vy) {
+            f.targets[0].center = {.55, y};
+            line->sequence_calls = 0;
+            return grid_ok && mpc.solve_tracking({0., 0., 1., vy}, 0., u, states, inputs, f, now, .2, *map, true);
+        };
+        ok &= check(
+            solve(.46, 0., 0.) && u.y() < -.1 && states[10].y() < -.02,
+            "QP actively steers right before left obstacle"
+        );
+        ok &= check(solve(-.46, 0., 0.) && u.y() > .1 && states[10].y() > .02, "new QP normal replaces old side");
+        ok &= check(
+            solve(3., 0., 0.) && std::abs(u.y()) < .01 && line->sequence_calls == 1,
+            "inactive constraints release without extra solve"
+        );
+        ok &= check(
+            solve(.46, .21, 1.8) && line->sequence_calls == 2 && states.back().x() < 1.,
+            "large cross-track mismatch conditionally resamples once"
+        );
+        // 直行 1 m/s 的首解在 1 s 内会切入墙体，慢参考应在同样的预测跨度内留出净空。
+        const auto corner = make_grid_map_ptr(
+            6.,
+            6.,
+            2.,
+            2.,
+            .05,
+            grid_map::OutOfBoundsPolicy::OCCUPIED,
+            [](grid_map::RowMatrixXi& occ) { occ.row(140).setOnes(); },
+            &grid_ok
+        );
+        line->sequence_calls = 0;
+        ok &= check(
+            grid_ok && mpc.solve_tracking({0., 0., 1., 0.}, 0., u, states, inputs, {}, 0., .2, *corner, true)
+                && line->sequence_calls == 2 && states.back().x() < .8 && states.back().x() > .4 && u.x() < 0.
+                && !control::prediction_blocked(*corner, states, .2),
+            "static cut-in tries one feasible slower reference without shortening the prediction horizon"
+        );
+        f.overloaded = true;
+        ok &= check(!solve(.46, 0., 0.), "overload cannot enter dynamic QP");
+    }
+
     // 7. 双模式地图架构自检：GridGeometry / Option A 虚拟墙 / MapIO / LayeredMap 动态扩图 / 导航越界闭环
     {
         // 7a. GridGeometry 半开区间与 GridMap Option A 四边界虚拟墙
@@ -1550,9 +1665,8 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                     lateral = std::max(lateral, std::abs(p.y() + 1.25));
                     safe &= (p - Eigen::Vector2d(-.7, .35 - 2. * t)).norm() > .38;
                 }
-            ok &=
-                check(safe && lateral > .05 && stops == 1, "crossing triggers a safe side spline without task anchors");
-            if (!safe || lateral <= .05 || stops != 1)
+            ok &= check(safe && lateral > .05 && stops == 0, "distant crossing changes spline without zeroing drive");
+            if (!safe || lateral <= .05 || stops != 0)
                 std::fprintf(
                     stderr,
                     "side spline: returned=%d lateral=%.4f stops=%d\n",
@@ -1569,6 +1683,25 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 dynamic_fsm.plan(goals, start, nav_gm, {}, &motion),
                 "stale prediction does not block retry"
             );
+            start.v.setZero();
+            for (int attempt: {1, 2}) {
+                dynamic_fsm.request_replan(attempt);
+                int held = 0;
+                const auto wait = dynamic_fsm.plan(goals, start, nav_gm, [&]() { ++held; });
+                ok &= check(!wait && held == 1, "stalled vehicle waits before retry");
+                now.setSec(10.3 + .4 * attempt);
+                const auto retry = dynamic_fsm.plan(goals, start, nav_gm);
+                bool shifted = false;
+                if (retry && retry->is_new_trajectory && retry->ma_spline_traj.via_anchor_times.empty()) {
+                    const auto& out = retry->ma_spline_traj;
+                    for (int i = 1; i < 100; ++i) {
+                        Eigen::Vector2d p, v, a;
+                        ma_spline_opt::sample_xy(out, .01 * i * ma_spline_opt::total_duration(out), p, v, a);
+                        shifted |= (attempt == 1 ? 1. : -1.) * (p.y() + 1.25) > .1;
+                    }
+                }
+                ok &= check(shifted, "stuck retry changes side without consuming task anchors");
+            }
         }
 
         ok &= check_plan_new(
@@ -2254,6 +2387,14 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
 
             // Frame 2: 动态障碍物出现 -> 单帧 3D 成簇即刻检测
             const auto f2 = stvl.update(nav_with_dyn, sp, q_base, sm, sctx, 0.1);
+            ma_map::DynamicStvlLayer::Config tiny;
+            tiny.max_active_voxels = 1;
+            ma_map::DynamicStvlLayer limited(tiny);
+            ok &= check(
+                limited.update(nav_with_dyn, sp, q_base, sm, sctx, .1).capacity_exceeded
+                    && !limited.update(nav_static_only, sp, q_base, sm, sctx, .2).capacity_exceeded,
+                "STVL new voxel rejection is reported for the affected frame only"
+            );
             ok &= check(
                 !f2.obstacle_cells.empty(),
                 "DynamicStvlLayer detects moving obstacle immediately via 3D cluster confirm"
@@ -2350,6 +2491,40 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             ok &= check(
                 d_dup && d_resize && d_clear && dyn_count() == 0,
                 "DynamicObstacleLayer sparse duplicate/resize/reset/clear equivalence"
+            );
+            auto partial = make_terrain_frame(
+                .1,
+                {{.45, .25, .2}, {.45, .35, .2}, {.45, .45, .2}, {.45, .55, .2}, {.45, .65, .2}}
+            );
+            partial.has_robot_pos = true;
+            const bool expanded = dyn.updateChanged(partial) && dyn.observedCells().size() == 5
+                && dyn.occupancy()[dg2.toAddress(7, 5)] && dyn.occupancy()[dg2.toAddress(8, 5)]
+                && !dyn.updateChanged(partial);
+            partial.robot_pos.x() = -1.;
+            const bool tapered = dyn.updateChanged(partial) && !dyn.occupancy()[dg2.toAddress(8, 5)]
+                && dyn.occupancy()[dg2.toAddress(7, 5)];
+            partial.obstacle_cells.resize(2);
+            ok &= check(dyn.updateChanged(partial) && dyn_count() == 2, "distant sparse returns do not expand");
+            partial.robot_pos.setZero();
+            ok &= check(
+                dyn.updateChanged(partial) && dyn.observedCells().size() == 2 && dyn.occupancy()[dg2.toAddress(7, 3)]
+                    && !dyn.occupancy()[dg2.toAddress(8, 3)],
+                "two close confirmed cells reserve one footprint radius, not a full missing face"
+            );
+            partial.obstacle_cells.resize(1);
+            ok &= check(
+                expanded && tapered && dyn.updateChanged(partial) && dyn_count() == 1
+                    && dyn.observedCells().size() == 1,
+                "only supported foreground gets temporary clearance; never persist padding as returns"
+            );
+            partial.obstacle_cells.clear();
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j)
+                    partial.obstacle_cells.emplace_back(.15 + .1 * i, .25 + .1 * j, .2);
+            ok &= check(
+                dyn.updateChanged(partial) && dyn.observedCells().size() == 16 && dyn.occupancy()[dg2.toAddress(7, 5)]
+                    && !dyn.occupancy()[dg2.toAddress(8, 5)],
+                "well observed foreground retains clearance without duplicating missing-face padding"
             );
 
             const auto dup_frame = make_terrain_frame(0.1, {{0.25, 0.25, 0.0}, {0.25, 0.25, 0.0}, {-0.25, -0.25, 0.0}});
@@ -3530,7 +3705,17 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                     "FoldGuard triggers fold_cmd and finite braking envelope approaching tunnel"
                 );
 
-                // 抵达门禁停车缓冲边界内（距 T_in 仅 0.10m < gate_stop_buffer=0.15m）：硬截停至零速
+                const auto pending = step_at(.30, 10.15);
+                ok &= check(
+                    pending.gate_active && pending.max_speed > 0.
+                        && pending.max_speed * .2 + pending.max_speed * pending.max_speed / 6. <= .25 + 1e-6,
+                    "unconfirmed gate reserves chassis response distance before braking"
+                );
+                // 从缓冲区边缘逐格靠近，不能因亚格余量发出不稳定的微小速度。
+                for (int i = 0; i <= 20; ++i) {
+                    const auto gate = step_at(.44 + i * .005, 10.16 + i * .001);
+                    ok &= check(gate.gate_active && (gate.max_speed == 0. || gate.max_speed > .1), "no gate creep");
+                }
                 const auto d_stop = step_at(0.60, 10.2);
                 Eigen::Vector2d v_cmd(2.0, 0.0);
                 const bool clamped_zero = control::FoldGuard::apply_velocity_gate(v_cmd, d_stop);
@@ -3659,6 +3844,162 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
             );
             ok &= check(behind_ok, "FsmReplan behind obstacle map init");
             const std::vector<utils::RobotState> single_goal {st_goal};
+            // x=1 近车遮挡；下侧入口宽但 x>=2.1 被封，上侧只有入口略窄。
+            bool corridor_ok = false;
+            auto corridor = make_grid_map_ptr(
+                6.0,
+                6.0,
+                2.0,
+                2.0,
+                .05,
+                grid_map::OutOfBoundsPolicy::OCCUPIED,
+                [](grid_map::RowMatrixXi& occ) {
+                    fill_occ_rect(occ, 135, 144, 35, 44);
+                    fill_occ_rect(occ, 162, 185, 15, 25);
+                    fill_occ_rect(occ, 136, 143, 68, 69);
+                },
+                &corridor_ok
+            );
+            replan::FsmReplan passing(env.planner_cfg);
+            passing.set_clock(mon_clk.asClock());
+            ma_map::MotionFrame stopped_car;
+            stopped_car.received = mon_clk.asClock().nowSec();
+            stopped_car.count = 1;
+            stopped_car.targets[0].center = {1., 0.};
+            const auto around = passing.plan(single_goal, st_mid, corridor, {}, &stopped_car);
+            ok &= check(
+                corridor_ok && around && around->remaining_goals == 1 && around->ma_spline_traj.via_anchor_times.empty()
+                    && around->planning_traj.via_knot_indices.empty()
+                    && std::any_of(
+                        around->planning_traj.optimized_path.begin(),
+                        around->planning_traj.optimized_path.end(),
+                        [](const auto& p) { return p.y() > .5; }
+                    ),
+                "near foreground chooses open exit without advancing task anchors"
+            );
+            auto tight = make_grid_map_ptr(
+                6.,
+                6.,
+                2.,
+                2.,
+                .05,
+                grid_map::OutOfBoundsPolicy::OCCUPIED,
+                [](grid_map::RowMatrixXi& occ) {
+                    fill_occ_rect(occ, 135, 144, 35, 44);
+                    fill_occ_rect(occ, 162, 185, 15, 25);
+                    fill_occ_rect(occ, 120, 200, 64, 65);
+                },
+                &corridor_ok
+            );
+            passing.reset_task();
+            const auto compact = passing.plan(single_goal, st_mid, tight, {}, &stopped_car);
+            ok &= check(
+                corridor_ok && tight->isCollision({1., .95}, .3) && compact
+                    && std::any_of(
+                        compact->planning_traj.optimized_path.begin(),
+                        compact->planning_traj.optimized_path.end(),
+                        [](const auto& p) { return p.y() > .5; }
+                    ),
+                "choose a narrower through lane over the wide blind alley"
+            );
+            // 临时目标在前方换 ID 且同向移动；原侧保持到新出口，单帧消失不能抢回直线。
+            replan::FsmReplan overtake(env.planner_cfg);
+            overtake.set_clock(mon_clk.asClock());
+            auto leader = stopped_car;
+            leader.targets[0].id = 7;
+            ok &= check(overtake.plan(single_goal, st_mid, corridor, {}, &leader).has_value(), "overtake entry");
+            mon_clk.setSec(10.2);
+            leader.received = 10.2;
+            leader.targets[0].center.x() = 1.3;
+            leader.targets[0].id = 8;
+            leader.targets[0].moving = true;
+            leader.targets[0].velocity.x() = .6;
+            ok &= check_plan_monitor(
+                overtake.plan(single_goal, st_mid, mon_gm, {}, &leader),
+                "hold side after ID switch"
+            );
+            mon_clk.setSec(10.4);
+            leader.received = 10.4;
+            leader.targets[0].center.x() = 1.6;
+            const auto extended = overtake.plan(single_goal, st_mid, mon_gm, {}, &leader);
+            ok &= check(
+                extended && extended->is_new_trajectory && extended->remaining_goals == 1
+                    && std::any_of(
+                        extended->planning_traj.optimized_path.begin(),
+                        extended->planning_traj.optimized_path.end(),
+                        [](const auto& p) { return p.x() > 2.6 && p.y() > .5; }
+                    ),
+                "moving leader shifts exit forward on same side"
+            );
+            mon_clk.setSec(10.65);
+            ok &= check_plan_monitor(overtake.plan(single_goal, st_mid, mon_gm), "dropout cannot immediately cut back");
+            mon_clk.setSec(10.85);
+            const auto clear = overtake.plan(single_goal, st_mid, mon_gm);
+            ok &= check(
+                clear && clear->is_new_trajectory && clear->planning_traj.optimized_path.size() == 2,
+                "expired hold releases clear direct path"
+            );
+            // 横穿车移开，绕行路仍然安全；直达恢复后应切回短路，不能一直追旧的侧向引导点。
+            mon_clk.setSec(10.4);
+            stopped_car.received = 10.4;
+            stopped_car.targets[0].center.y() = 1.5;
+            int interrupted = 0;
+            auto committed_turn = st_mid;
+            committed_turn.v = Eigen::Vector3d(.65, .75, 0.);
+            const auto keep_turn =
+                passing.plan(single_goal, committed_turn, mon_gm, [&]() { ++interrupted; }, &stopped_car);
+            ok &= check_plan_monitor(keep_turn, "do not cut across a fast lateral pass for a transient opening");
+            const auto direct = passing.plan(single_goal, st_mid, mon_gm, [&]() { ++interrupted; }, &stopped_car);
+            ok &= check(
+                direct && direct->is_new_trajectory && interrupted == 0 && direct->remaining_goals == 1
+                    && std::all_of(
+                        direct->planning_traj.optimized_path.begin(),
+                        direct->planning_traj.optimized_path.end(),
+                        [](const auto& p) { return std::abs(p.y()) < .1; }
+                    ),
+                "cleared crossing releases the temporary detour without stopping"
+            );
+            mon_clk.setSec(10.0);
+            // 两侧都开阔，横穿车向 +Y 运动；应从车尾侧通过，避免追着它向 +Y 转向。
+            auto crossing_map = make_grid_map_ptr(
+                6.0,
+                6.0,
+                2.0,
+                2.0,
+                .05,
+                grid_map::OutOfBoundsPolicy::OCCUPIED,
+                [](grid_map::RowMatrixXi& occ) { fill_occ_rect(occ, 135, 144, 35, 44); },
+                &corridor_ok
+            );
+            passing.reset_task();
+            auto transverse = stopped_car;
+            transverse.received = 10.;
+            transverse.targets[0].center = {1., 0.};
+            transverse.targets[0].moving = true;
+            transverse.targets[0].velocity = {0., .9};
+            transverse.targets[0].radius = .25;
+            const auto behind = passing.plan(single_goal, st_mid, crossing_map, {}, &transverse);
+            ok &= check(
+                corridor_ok && behind && behind->ma_spline_traj.via_anchor_times.empty()
+                    && std::any_of(
+                        behind->planning_traj.optimized_path.begin(),
+                        behind->planning_traj.optimized_path.end(),
+                        [](const auto& p) { return p.y() < -.5; }
+                    ),
+                "pass behind a crossing vehicle when both sides are open"
+            );
+            passing.reset_task();
+            transverse.targets[0].center = {1., -.65};
+            const auto early = passing.plan(single_goal, st_mid, mon_gm, {}, &transverse);
+            ok &= check(
+                early && early->remaining_goals == 1 && early->ma_spline_traj.via_anchor_times.empty()
+                    && std::any_of(
+                        early->planning_traj.optimized_path.begin(),
+                        early->planning_traj.optimized_path.end(),
+                        [](const auto& p) { return p.y() < -.5; }
+                    ),
+                "crossing before occupancy selects tail side without adding a mission goal"
+            );
             int collision_count = 0;
             const auto notify = [&]() { ++collision_count; };
             ok &= check_plan_monitor(
@@ -3745,6 +4086,83 @@ auto run_sanity_checks(BenchEnv& env) -> bool {
                 &end_ok
             );
             ok &= check(end_ok, "FsmReplan final wall map init");
+            replan::FsmReplan occupied_goal(env.planner_cfg);
+            utils::ManualClock goal_clock;
+            goal_clock.setSec(1.);
+            occupied_goal.set_clock(goal_clock.asClock());
+            int waits = 0;
+            auto stop_goal = [&]() { ++waits; };
+            const auto no_goal = occupied_goal.plan(single_goal, st_mid, blocked_end, stop_goal);
+            goal_clock.setSec(1.1);
+            const auto still_blocked = occupied_goal.plan(single_goal, st_mid, blocked_end, stop_goal);
+            ok &= check(!no_goal && !still_blocked && waits == 2, "occupied goal holds zero without false arrival");
+            ok &= check_plan_new(
+                occupied_goal.plan(single_goal, st_mid, mon_gm, stop_goal),
+                "cleared goal resumes before retry backoff expires"
+            );
+            ma_map::MotionFrame parked_car;
+            parked_car.count = 1;
+            parked_car.targets[0].center = {4., 0.};
+            parked_car.targets[0].radius = .25;
+            const auto near_goal = make_robot_state({3., 0.});
+            auto stopped_side = near_goal;
+            for (int retry = 0; retry < 4; ++retry) {
+                parked_car.received = 2. + .3 * retry;
+                goal_clock.setSec(parked_car.received);
+                const auto side = occupied_goal.plan(single_goal, near_goal, blocked_end, stop_goal, &parked_car);
+                if (retry < 3) {
+                    ok &= check(!side, "occupied goal waits before lateral yield");
+                } else {
+                    ok &= check(
+                        side && side->remaining_goals == 1 && side->is_new_trajectory
+                            && !side->planning_traj.optimized_path.empty()
+                            && std::abs(side->planning_traj.optimized_path.back().y()) > .5,
+                        "safe side step is not task completion"
+                    );
+                    if (side && !side->planning_traj.optimized_path.empty())
+                        stopped_side = make_robot_state(side->planning_traj.optimized_path.back());
+                }
+            }
+            // 首次侧让已经停稳，目标仍被占：必须能进入第二次有限尝试，不能永久监控已走完的轨迹。
+            for (int retry = 0; retry < 4; ++retry) {
+                parked_car.received = 6. + .3 * retry;
+                goal_clock.setSec(parked_car.received);
+                const auto next = occupied_goal.plan(single_goal, stopped_side, blocked_end, stop_goal, &parked_car);
+                if (retry < 3) {
+                    ok &= check(!next, "completed side step resumes occupied-goal backoff");
+                } else {
+                    ok &= check(
+                        next && next->is_new_trajectory && next->remaining_goals == 1
+                            && !next->planning_traj.optimized_path.empty()
+                            && (next->planning_traj.optimized_path.back() - stopped_side.p.head<2>()).norm() > .5,
+                        "persistent occupancy permits a second side step"
+                    );
+                    if (next && !next->planning_traj.optimized_path.empty())
+                        stopped_side = make_robot_state(next->planning_traj.optimized_path.back());
+                }
+            }
+            goal_clock.setSec(9.8);
+            const auto glimpse = occupied_goal.plan(single_goal, stopped_side, mon_gm, stop_goal);
+            ok &= check(glimpse && glimpse->is_new_trajectory, "a brief release still permits immediate approach");
+            for (int retry = 0; retry < 5; ++retry) {
+                parked_car.received = 10. + .3 * retry;
+                goal_clock.setSec(parked_car.received);
+                const int before = waits;
+                const auto held = occupied_goal.plan(single_goal, stopped_side, blocked_end, stop_goal, &parked_car);
+                ok &= check(!held && waits == before + 1, "no third side step while occupancy persists");
+            }
+            const auto released = occupied_goal.plan(single_goal, stopped_side, mon_gm, stop_goal);
+            ok &= check(
+                released && released->is_new_trajectory && !released->planning_traj.optimized_path.empty()
+                    && (released->planning_traj.optimized_path.back() - st_goal.p.head<2>()).norm() < .1,
+                "yielding vehicle replans to original goal as soon as it clears"
+            );
+            ok &= check(
+                control::braking_blocked(*blocked_end, {3.4, 0}, {2., 0}, {0., 0}, .05, 3., .2)
+                    && control::braking_blocked(*blocked_end, {3.4, 0}, {0., 0}, {2., 0}, .05, 3., .2)
+                    && !control::braking_blocked(*blocked_end, {3.4, 0}, {0., 0}, {0., .5}, .05, 3., .2),
+                "wall at x=4: measured slide and final command checked independently; parallel exit allowed"
+            );
             const auto unsafe = arrival.plan(single_goal, approaching, blocked_end, notify);
             ok &= check(
                 unsafe && unsafe->path_state == replan::FsmReplan::RUNNING && !unsafe->ma_spline_traj.success
@@ -4152,6 +4570,40 @@ auto register_benchmarks(BenchEnv* env) -> void {
             benchmark::DoNotOptimize(u_cmd.data());
         }
         st.SetItemsProcessed(st.iterations());
+    })->Unit(benchmark::kMicrosecond);
+
+    // 两个动态约束槽，交替采样位置；计时含线性化、必要时二次参考，独立于历史空场基准。
+    benchmark::RegisterBenchmark("Controller/DynamicTracking", [env](benchmark::State& st) {
+        control::Mpc<control::MaSplineTrajectoryInterface> mpc(env->mpc_param);
+        mpc.set_trajectory(env->mpc_traj);
+        ma_map::MotionFrame frame;
+        frame.count = 2;
+        std::vector<control::StateVector> states;
+        std::vector<control::InputVector> inputs;
+        std::vector<double> us;
+        us.reserve(10000);
+        size_t idx = 0;
+        for (auto _: st) {
+            const auto& s = env->mpc_samples[idx++ % env->mpc_samples.size()];
+            for (int i = 0; i < 2; ++i) {
+                auto& car = frame.targets[i];
+                car.center = s.x0.head<2>() + Eigen::Vector2d(.6, i ? .55 : -.55);
+                car.velocity = {.15, i ? -.3 : .3};
+                car.moving = true;
+                car.radius = .2;
+            }
+            control::InputVector u;
+            const auto start = std::chrono::steady_clock::now();
+            if (!mpc.solve_tracking(s.x0, s.t_now, u, states, inputs, frame, 0., .2, *env->gm_a, true)) {
+                st.SkipWithError("dynamic MPC solve failed");
+                break;
+            }
+            us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count());
+        }
+        if (!us.empty()) {
+            std::sort(us.begin(), us.end());
+            st.counters["p99_us"] = us[static_cast<size_t>(std::ceil(us.size() * .99)) - 1];
+        }
     })->Unit(benchmark::kMicrosecond);
 
     // ---- Perception (新感知后端 15k 点实测单帧延迟) ----

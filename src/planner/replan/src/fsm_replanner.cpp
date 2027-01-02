@@ -73,6 +73,7 @@ namespace {
         double gap = std::numeric_limits<double>::infinity();
         double time = 0;
         Eigen::Vector2d point = Eigen::Vector2d::Zero();
+        double first_conflict = std::numeric_limits<double>::infinity();
     };
     auto closest_encounter(
         const ma_spline_opt::MAsplineOutput& out,
@@ -88,7 +89,8 @@ namespace {
         for (int k = 1; (k - 1) * dt < motion.horizon; ++k) {
             const Eigen::Vector2d p = sampler.sample(from + k * dt);
             const double gap = motion.gap(prev, p, (k - 1) * dt, k * dt, now, clearance);
-            if (gap < result.gap) result = {gap, k * dt, p};
+            if (gap <= 0) result.first_conflict = std::min(result.first_conflict, (k - 1) * dt);
+            if (gap < result.gap) result = {gap, k * dt, p, result.first_conflict};
             prev = p;
         }
         return result;
@@ -322,7 +324,7 @@ public:
     ) -> path;
     auto set_param(const PlannerConfig& planner_config) -> void;
     auto set_clock(utils::Clock clock) -> void;
-    auto request_replan() -> void;
+    auto request_replan(int detour = 0) -> void;
     auto reset_task() -> void;
     path_planning::PathPlanning path_planning;
     ma_spline_opt::MaSplineTrajectoryOptimizer<minco_opt::GridMapESDF> ma_opt_;
@@ -355,6 +357,18 @@ private:
     utils::Clock clock_ = utils::Clock::steady();
     std::optional<double> last_trajectory_time_sec_; ///< 上一条轨迹的提交时刻（秒，跟随 clock_，刹车段按时间推进用）
     double last_monitor_t_ = 0.0; ///< 当前已提交执行轨迹上的监控进度游标（秒）
+    int detour_ = 0;
+    double retry_after_ = 0;
+    std::optional<Eigen::Vector2d> blocked_goal_;
+    int blocked_retries_ = 0;
+    bool yielding_ = false; // 临时侧让停车轨迹，解除占用后必须切回原目标
+    std::optional<double> retreat_since_;
+    struct Pass {
+        Eigen::Vector2d point, axis, origin, last_center;
+        int id;
+        double seen;
+    };
+    std::optional<Pass> passing_point_;
 
     auto transition(Event event) -> void;
     auto elapsed_since_last_traj() const -> double;
@@ -418,7 +432,13 @@ auto FsmReplan::Impl::set_clock(utils::Clock clock) -> void {
     last_trajectory_time_sec_.reset();
 }
 
-auto FsmReplan::Impl::request_replan() -> void {
+auto FsmReplan::Impl::request_replan(int detour) -> void {
+    detour_ = detour;
+    yielding_ = false;
+    if (detour) {
+        passing_point_.reset(); // 上一次绕行已经受阻，不能把同一个出口再强加给换侧候选。
+        retry_after_ = clock_.nowSec() + .3;
+    }
     // 仅丢弃已提交轨迹缓存与监控时刻，保留 old_goals_/working_goals_/working_active_idx_ 等多点进度；
     // 下一次同目标 plan() 因 !has_cur_traj 进入完整重规划，且不再复用旧轨迹做热启动或监控。
     result_.planning_traj = {};
@@ -433,6 +453,13 @@ auto FsmReplan::Impl::request_replan() -> void {
 }
 
 auto FsmReplan::Impl::reset_task() -> void {
+    detour_ = 0;
+    retry_after_ = 0;
+    blocked_goal_.reset();
+    blocked_retries_ = 0;
+    yielding_ = false;
+    retreat_since_.reset();
+    passing_point_.reset();
     state_ = State::IDLE;
     old_goals_.clear();
     working_goals_.clear();
@@ -465,8 +492,8 @@ auto FsmReplan::set_clock(utils::Clock clock) -> void {
     impl_->set_clock(clock);
 }
 
-auto FsmReplan::request_replan() -> void {
-    impl_->request_replan();
+auto FsmReplan::request_replan(int detour) -> void {
+    impl_->request_replan(detour);
 }
 
 auto FsmReplan::reset_task() -> void {
@@ -521,11 +548,13 @@ auto FsmReplan::Impl::plan_goals(
     const double r_opt = std::clamp(rp.via_opt_radius, 0.0, r_pass);
     const double via_hyst = std::max(0.0, rp.via_time_pass_hysteresis);
     const double elapsed_traj = elapsed_since_last_traj();
-    if (motion
-        && (!motion->valid(clock_.nowSec())
-            || std::none_of(motion->targets.begin(), motion->targets.begin() + motion->count, [](const auto& t) {
-                   return t.moving;
-               })))
+    const auto* foreground = motion && motion->valid(clock_.nowSec()) ? motion : nullptr;
+    if (!foreground
+        || std::none_of(
+            foreground->targets.begin(),
+            foreground->targets.begin() + foreground->count,
+            [](const auto& t) { return t.moving; }
+        ))
         motion = nullptr;
     bool notified = false;
     const auto stop_once = [&]() {
@@ -537,6 +566,11 @@ auto FsmReplan::Impl::plan_goals(
     const auto& cur_traj = result_.ma_spline_traj;
     const bool has_cur_traj = is_traj_valid(cur_traj);
     const bool reusing_task = (!goals_changed && !working_goals_.empty());
+    if (detour_ && (!reusing_task || !current_pose.rcv)) detour_ = 0;
+    if (detour_ && (clock_.nowSec() < retry_after_ || current_pose.v.head<2>().norm() > .1)) {
+        stop_once();
+        return tl::make_unexpected(PathError::PLANNING_FAILED);
+    }
 
     std::vector<utils::RobotState> new_goals;
     size_t candidate_active_idx = 0;
@@ -611,16 +645,105 @@ auto FsmReplan::Impl::plan_goals(
     }
 
     bool must_replan = (state_ == State::IDLE) || (state_ == State::RETRY_PENDING) || goals_changed || !has_cur_traj;
+    bool replace_required = false;
+    bool shortcut = false;
+    const double warning = safe_threshold - hard_clearance;
+    // 高速时按一帧行程及换向响应提前尝试换轨。只影响软预警，不能缩短制动窗口。
+    const double preview =
+        warning + (motion && current_pose.rcv ? std::min(.35, .15 * current_pose.v.head<2>().norm()) : 0.);
+    // 固定选边时的行进轴；并排或短时失联时不能因目标方向旋转而误判已经超过。
+    bool holding = false;
+    if (passing_point_ && !goals_changed) {
+        auto& pass = *passing_point_;
+        const double now = clock_.nowSec();
+        holding = now >= pass.seen && now - pass.seen <= .35;
+        if (foreground) {
+            const ma_map::MotionFrame::Target* tracked = nullptr;
+            int nearby = 0;
+            for (int i = 0; i < foreground->count; ++i) {
+                const auto& t = foreground->targets[i];
+                if (t.missed) continue;
+                if (t.id == pass.id) {
+                    tracked = &t;
+                    nearby = 1;
+                    break;
+                }
+                // 切面换 ID 时只允许唯一近邻继承引导；不改动感知侧的关联结果。
+                if (holding && (t.center - pass.last_center).norm() < .4) {
+                    tracked = &t;
+                    ++nearby;
+                }
+            }
+            if (tracked && nearby == 1) {
+                const auto& t = *tracked;
+                pass.id = t.id;
+                pass.last_center = t.center;
+                pass.seen = foreground->received;
+                const Eigen::Vector2d normal(-pass.axis.y(), pass.axis.x());
+                holding = (current_xy - t.center).dot(pass.axis) < t.radius + safe_threshold
+                    && std::abs((t.center - pass.origin).dot(normal)) < .55 + t.radius;
+                if (!holding) pass.seen = -std::numeric_limits<double>::infinity();
+                // 目标仍沿原轴前行时提前推迟回归点；只在有完整侧向通道时接续。
+                if (holding && t.moving && t.velocity.dot(pass.axis) > .25 && std::abs(t.velocity.dot(normal)) < .4
+                    && elapsed_traj >= .3 && !inside_final && candidate_active_idx + 1 == active_goals.size())
+                {
+                    const double remaining = (state_xy(active_goals.back()) - pass.point).dot(pass.axis);
+                    const double advance = std::min(remaining - .25, (t.center - pass.point).dot(pass.axis) + 1.3);
+                    const Eigen::Vector2d exit = pass.point + advance * pass.axis;
+                    if (advance > .45 && grid_map->isInsideMap(exit)
+                        && path_planning::detail::clear_snap_segment(*grid_map, pass.point, exit, safe_threshold))
+                    {
+                        pass.point = exit;
+                        must_replan = true;
+                    }
+                }
+            }
+        }
+    }
+    if (yielding_) {
+        // 侧让终点不是任务终点。停稳后回到占点检查，沿用退避计时和剩余次数；途中解除占用仍立即切回。
+        const auto& path = result_.planning_traj.optimized_path;
+        const bool settled = current_pose.rcv && current_pose.v.head<2>().norm() <= .1 && !path.empty()
+            && (current_xy - path.back()).norm() < .1;
+        must_replan |= settled || !grid_map->isCollision(state_xy(active_goals.back()), safe_threshold);
+    }
     // 滚动延伸失败时旧轨迹仍可能在执行，RETRY_PENDING 和横偏不能短路碰撞通知。
     if (proj_opt && (!must_replan || on_collision)) {
         const TrajProjection& proj = *proj_opt;
-        const bool collision = check_trajectory_collision(cur_traj, proj.t, *grid_map, hard_clearance)
-            || (motion && closest_encounter(cur_traj, proj.t, *motion, clock_.nowSec(), hard_clearance).gap <= 0);
+        const bool collision = check_trajectory_collision(cur_traj, proj.t, *grid_map, hard_clearance);
         if (collision) stop_once();
         must_replan = must_replan || collision || proj.dist > rp.replan_lateral_dev;
+        if (!collision && motion) {
+            const auto risk = closest_encounter(cur_traj, proj.t, *motion, clock_.nowSec(), hard_clearance);
+            replace_required = risk.gap <= 0;
+            // 近端风险即刻撤销；远端预测交叉先求替代解，失败仍撤销。控制组独立检查 MPC 和制动段。
+            const double decel = std::min(rp.brake_acc, planner_config_.path_planning_params.max_acc);
+            if (replace_required
+                && (!current_pose.rcv || !(decel > 0.)
+                    || risk.first_conflict <= .1 + current_pose.v.head<2>().norm() / decel))
+                stop_once();
+            must_replan |= replace_required || (!inside_final && risk.gap < preview && elapsed_traj >= .15);
+        }
         if (!must_replan && !window_includes_final_ && rp.horizon_length > 0.0 && elapsed_traj >= 0.3) {
             const double eff_replan_dist = std::min(std::max(0.0, rp.horizon_replan_dist), 0.7 * rp.horizon_length);
             must_replan = (remaining_arc_length(cur_traj, proj.t) <= eff_replan_dist);
+        }
+        // 只在低速、末个工作点且直达恢复时收回绕行。已有速度时不为瞬时空隙打断绕行。
+        if (!must_replan && !inside_final && !holding && (foreground || passing_point_) && elapsed_traj >= .2
+            && candidate_active_idx + 1 == active_goals.size() && proj.t >= cur_traj.brake.duration && current_pose.rcv
+            && current_pose.v.head<2>().norm() < .5)
+        {
+            const Eigen::Vector2d dest = state_xy(active_goals.back());
+            const double distance = (dest - current_xy).norm();
+            if ((passing_point_ || result_.planning_traj.optimized_path.size() > 2) && distance >= 1.
+                && current_pose.v.head<2>().dot(dest - current_xy) >= 0.
+                && !grid_map->isCollision(current_xy, safe_threshold) && !grid_map->isCollision(dest, safe_threshold)
+                && path_planning::detail::clear_snap_segment(*grid_map, current_xy, dest, safe_threshold)
+                && (passing_point_ || remaining_arc_length(cur_traj, proj.t) > distance + .4))
+            {
+                passing_point_.reset();
+                shortcut = must_replan = true;
+            }
         }
     }
     if (inside_final) {
@@ -635,16 +758,20 @@ auto FsmReplan::Impl::plan_goals(
             return result_;
         }
     }
-    if (!must_replan) {
+    const auto monitor = [&]() -> path {
         result_.active_goal_index = working_active_idx_;
         result_.remaining_goals = working_goals_.size() - working_active_idx_;
         transition(Event::KEEP_MONITORING);
         return result_;
-    }
+    };
+    if (!must_replan) return monitor();
 
     const bool new_task = state_ == State::IDLE && !reusing_task && !has_cur_traj;
     transition(Event::START);
     auto fail = [&](PathError err) -> path {
+        // 仅尝试缩短已通过本轮复核的旧绕行；新解不可用时沿用原轨迹，不切入强制重试。
+        if (shortcut && !notified) return monitor();
+        if (replace_required) stop_once();
         transition(Event::PLAN_FAILED);
         return tl::make_unexpected(err);
     };
@@ -676,9 +803,72 @@ auto FsmReplan::Impl::plan_goals(
     if (start != robot_pos && !path_planning::detail::clear_snap_segment(*grid_map, robot_pos, start, safe_threshold)) {
         return fail(PathError::PLANNING_FAILED);
     }
-    Eigen::Vector2d goal = get_safe_pos(state_xy(win_goal_state), *grid_map, safe_threshold);
+    const Eigen::Vector2d requested_goal = state_xy(win_goal_state);
+    // 目标被占时撤销执行权，低频检查可达停车点；障碍移开立即恢复。不要改变用户目标或刷新截止时间。
+    const bool blocked = win_includes_final && grid_map->isCollision(requested_goal, safe_threshold);
+    bool yield = false;
+    if (blocked && blocked_goal_ && *blocked_goal_ == requested_goal && clock_.nowSec() < retry_after_) {
+        stop_once();
+        return fail(PathError::PLANNING_FAILED);
+    }
+    // 同一个目标短暂露出一帧时立即尝试直达，但不重新发放侧让次数。
+    if (!blocked_goal_ || *blocked_goal_ != requested_goal || (!blocked && (requested_goal - robot_pos).norm() > 1.8)) {
+        blocked_goal_.reset();
+        blocked_retries_ = 0;
+    }
+    Eigen::Vector2d goal = get_safe_pos(requested_goal, *grid_map, safe_threshold);
+    if (blocked
+        && (grid_map->isCollision(goal, safe_threshold) || (goal - requested_goal).norm() >= rp.goal_reached_radius))
+    {
+        // 梯度在障碍内部可能退化。仅在原到达圆内试探两圈，最终仍经图搜索、样条和动态复核。
+        double best = std::numeric_limits<double>::infinity();
+        for (double scale: {.5, .85}) {
+            for (int k = 0; k < 16; ++k) {
+                const double angle = k * std::acos(-1.) / 8.;
+                const Eigen::Vector2d p =
+                    requested_goal + scale * rp.goal_reached_radius * Eigen::Vector2d(std::cos(angle), std::sin(angle));
+                if (!grid_map->isInsideMap(p) || grid_map->isCollision(p, safe_threshold)) continue;
+                const double score = (p - start).norm() + (p - requested_goal).norm();
+                if (score < best) {
+                    best = score;
+                    goal = p;
+                }
+            }
+        }
+        if (!std::isfinite(best)) {
+            stop_once();
+            blocked_goal_ = requested_goal;
+            retry_after_ = clock_.nowSec() + 0.25;
+            // 持续互等时给占点车辆留出通路。只在最后一段、已停稳、有新鲜目标证据时试两次横移。
+            const Eigen::Vector2d to_goal = requested_goal - robot_pos;
+            if (foreground && win_via_indices.empty() && current_pose.rcv && current_pose.v.head<2>().norm() <= .1
+                && to_goal.norm() < 1.8 && to_goal.norm() > rp.goal_reached_radius
+                && std::any_of(
+                    foreground->targets.begin(),
+                    foreground->targets.begin() + foreground->count,
+                    [&](const auto& t) { return !t.missed && (t.center - requested_goal).norm() < t.radius + .5; }
+                ))
+            {
+                ++blocked_retries_;
+                if (blocked_retries_ == 4 || blocked_retries_ == 8) {
+                    const Eigen::Vector2d lateral(-to_goal.y(), to_goal.x());
+                    double clearance = safe_threshold;
+                    for (double offset: {0.85, -0.85, 0.55, -0.55}) {
+                        const Eigen::Vector2d p = robot_pos + offset * lateral.normalized();
+                        if (!grid_map->isInsideMap(p) || grid_map->getDistance(p) <= clearance
+                            || !path_planning::detail::clear_snap_segment(*grid_map, robot_pos, p, safe_threshold))
+                            continue;
+                        clearance = grid_map->getDistance(p);
+                        goal = p;
+                        yield = true;
+                    }
+                }
+            }
+            if (!yield) return fail(PathError::PLANNING_FAILED);
+        }
+    }
     // 只修正最终目标到其可完成范围；滑动窗口中间终点仍可绕障调整。
-    if (win_includes_final && (goal - state_xy(win_goal_state)).norm() >= rp.goal_reached_radius) {
+    if (!yield && win_includes_final && (goal - requested_goal).norm() >= rp.goal_reached_radius) {
         stop_once();
         return fail(PathError::PLANNING_FAILED);
     }
@@ -722,6 +912,75 @@ auto FsmReplan::Impl::plan_goals(
 
     const bool start_moved = (start - robot_pos).norm() > 1e-6;
 
+    // 近车挡在直达线上时选前方仍有净空的一侧。临时引导不计入任务途径点。
+    const Eigen::Vector2d forward = (goal - start).normalized();
+    if (detour_ || yield || !safe_vias.empty() || (!holding && (goal - start).norm() < 1.5)) {
+        passing_point_.reset();
+    } else {
+        if (passing_point_) {
+            auto& pass = *passing_point_;
+            const double ahead = (pass.point - start).dot(pass.axis);
+            if (holding && ahead < .25) {
+                // 旧锚点落到车后时只沿原侧向前平移，禁止为追锚点倒车或越过终点。
+                pass.point += (std::min(.5, (goal - start).dot(pass.axis) - .2) - ahead) * pass.axis;
+            }
+            if (goals_changed || (pass.point - start).dot(pass.axis) < .1
+                || grid_map->isCollision(pass.point, safe_threshold)
+                || (!holding && (pass.point - start).dot(forward) < .25))
+                passing_point_.reset();
+        }
+        if (!passing_point_ && foreground && !shortcut) {
+            const Eigen::Vector2d normal(-forward.y(), forward.x());
+            double nearest = std::min(1.65 + preview - warning, (goal - start).norm() - .6);
+            for (int i = 0; i < foreground->count; ++i) {
+                const auto& target = foreground->targets[i];
+                const Eigen::Vector2d delta = target.center - start;
+                const double lateral = target.moving ? target.velocity.dot(normal) : 0.;
+                // 横向来车尚未压到直线时，按穿越时刻的纵向位置提早选车尾侧。
+                const double cross_time = std::abs(lateral) > .4 ? -delta.dot(normal) / lateral : -1.;
+                const bool crossing = cross_time > 0. && cross_time < ma_map::MotionFrame::horizon;
+                const double along = delta.dot(forward) + (crossing ? cross_time * target.velocity.dot(forward) : 0.);
+                if (target.missed || along < .5 || along >= nearest) continue;
+                if (!crossing
+                    && (std::abs(delta.dot(normal)) > .45
+                        || !grid_map->isCollision(start + along * forward, safe_threshold)))
+                    continue;
+                double best = 0.;
+                // 两侧先试原宽度。狭窄通道里外侧点可能压墙，再向内收约 0.10 / 0.19 m 找出口。
+                for (double side: {1., -1., .9, -.9, .8, -.8}) {
+                    if (std::abs(side) < 1. && std::abs(lateral) > .4) break;
+                    // 高速交会提前选边时，先排除侧向引导落在静态隔墙背面的情况。
+                    const Eigen::Vector2d p = start + along * forward + side * .95 * normal;
+                    if (!grid_map->isInsideMap(p) || grid_map->isCollision(p, safe_threshold)) continue;
+                    if (along > 1.65 && !path_planning::detail::clear_snap_segment(*grid_map, start, p, safe_threshold))
+                        continue;
+                    // 只看紧邻的两个采样会偏向先宽后封的死角。沿前进方向累计可用净空，远处空旷不抵消近处堵塞。
+                    double room = 0.;
+                    for (int j = 0; j < 8 && along + .3 * j < (goal - start).norm(); ++j) {
+                        const double d = grid_map->getDistance(p + (.3 * j) * forward);
+                        if (std::abs(lateral) <= .4 && d < safe_threshold) break;
+                        room += std::clamp(d - hard_clearance, 0., safe_threshold);
+                    }
+                    // 近处宽、远处封闭时，优先选能沿同一侧持续前进且可回到目标的出口。
+                    const Eigen::Vector2d exit = p + std::min(1.2, (goal - start).norm() - along - .6) * forward;
+                    const bool extend = std::abs(lateral) <= .4 && !grid_map->isCollision(exit, safe_threshold)
+                        && path_planning::detail::clear_snap_segment(*grid_map, p, exit, safe_threshold);
+                    if (extend && path_planning::detail::clear_snap_segment(*grid_map, exit, goal, safe_threshold))
+                        room += 4. * safe_threshold;
+                    // 横穿时优先从车尾通过，避免反复向车头抢行；只有车头侧可用时仍保留该解。
+                    if (side * lateral > .4) room *= .15;
+                    if (room > best) {
+                        passing_point_ =
+                            Pass {extend ? exit : p, forward, start, target.center, target.id, foreground->received};
+                        best = room;
+                        nearest = along;
+                    }
+                }
+            }
+        }
+        if (passing_point_) safe_vias.push_back(passing_point_->point);
+    }
+
     // 旧轨迹提供热启动加速度；无测速的离线调用仍沿用原参考速度。
     Eigen::Vector2d start_vel = Eigen::Vector2d::Zero();
     Eigen::Vector2d start_acc = Eigen::Vector2d::Zero();
@@ -741,7 +1000,7 @@ auto FsmReplan::Impl::plan_goals(
         if (!start_vel.allFinite()) return fail(PathError::PLANNING_FAILED);
     }
 
-    const int timeout_ms = std::max(1, planner_config_.path_planning_params.search_timeout_ms);
+    int timeout_ms = std::max(1, planner_config_.path_planning_params.search_timeout_ms);
     path_planning.set_velocity(Eigen::Vector3d(start_vel.x(), start_vel.y(), current_pose.wz), Eigen::Vector3d::Zero());
 
     auto run_frontend = [&](const Eigen::Vector2d& from) {
@@ -759,7 +1018,33 @@ auto FsmReplan::Impl::plan_goals(
         );
     };
 
+    const auto search_start = std::chrono::steady_clock::now();
     auto trajectory = run_frontend(start);
+    // 临时点落在障碍另一面时，强行追点可能绕过整块场地。先比较无锚点的可行路线。
+    auto route_length = [](const auto& path) {
+        double length = 0.;
+        for (size_t i = 1; i < path.size(); ++i)
+            length += (path[i] - path[i - 1]).norm();
+        return length;
+    };
+    if (passing_point_ && (!trajectory || route_length(trajectory->optimized_path) > 1.6 * (goal - start).norm() + 1.))
+    {
+        safe_vias.clear();
+        const auto used = std::chrono::steady_clock::now() - search_start;
+        timeout_ms -= static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(used).count());
+        if (timeout_ms > 0) {
+            auto direct = run_frontend(start);
+            if (direct
+                && (!trajectory || route_length(direct->optimized_path) + .5 < route_length(trajectory->optimized_path)
+                ))
+            {
+                passing_point_.reset();
+                trajectory = std::move(direct);
+            }
+        }
+        if (!trajectory) passing_point_.reset();
+        if (passing_point_) safe_vias.push_back(passing_point_->point);
+    }
     if (!trajectory.has_value()) {
         logger::warn(logger::fsm_replan, "planning failed");
         return fail(PathError::PLANNING_FAILED);
@@ -767,6 +1052,17 @@ auto FsmReplan::Impl::plan_goals(
 
     // 新路径首段方向，用于反向判定与速度投影
     Eigen::Vector2d first_dir = path_first_dir(trajectory->optimized_path);
+    // 横穿使最短路瞬时换边时，优先停车等通路恢复，避免追着障碍来回绕。持续封路仍允许规划绕远路。
+    if (!yield && foreground && reusing_task && win_via_indices.empty() && first_dir.dot(forward) < -.15) {
+        const double now = clock_.nowSec();
+        if (!retreat_since_) retreat_since_ = now;
+        if (now - *retreat_since_ < ma_map::MotionFrame::fresh) {
+            stop_once();
+            return fail(PathError::PLANNING_FAILED);
+        }
+    } else {
+        retreat_since_.reset();
+    }
 
     // ---------- 反向：速度与新路径首段夹角 > 90° ----------
     // 先沿当前速度方向匀减速刹停（刹车段），再从刹停点以零速规划反向轨迹。
@@ -815,7 +1111,17 @@ auto FsmReplan::Impl::plan_goals(
 
     // 注入中间途径点软球约束锚点（单点导航 safe_vias 为空时零开销跳过）
     std::vector<size_t> active_win_via_goal_indices;
-    if (!safe_vias.empty() && trajectory->via_knot_indices.size() == safe_vias.size()
+    if (passing_point_) {
+        if (trajectory->via_knot_indices.size() == 1) {
+            const int idx = trajectory->via_knot_indices.front();
+            if (idx > 0 && idx < static_cast<int>(ma_input.timed_trajectory.size()) - 1)
+                ma_input.via_anchors.push_back(
+                    {idx, passing_point_->point, .1, planner_config_.ma_spline_opt_params.via_point_weight}
+                );
+        }
+        trajectory->via_knot_indices.clear();
+    }
+    if (!win_via_indices.empty() && trajectory->via_knot_indices.size() == safe_vias.size()
         && ma_input.timed_trajectory.size() == trajectory->timed_trajectory.size())
     {
         const int num_knots = static_cast<int>(ma_input.timed_trajectory.size());
@@ -837,8 +1143,10 @@ auto FsmReplan::Impl::plan_goals(
         const double along = first_dir.norm() > 0.5 ? std::max(0.0, start_vel.dot(first_dir)) : 0.0;
         start_vel = along * first_dir;
         start_acc.setZero();
-    } else if (rp.start_acc > 0.0 && new_task && current_pose.rcv && speed <= 0.03 && brake.duration == 0.0) {
-        // 仅调整冷启动的样条边界，不给底盘强加最低速度；近目标和近转角仍从零加速度起步。
+    } else if (rp.start_acc > 0.0 && current_pose.rcv && brake.duration == 0.0
+               && ((new_task && speed <= .03) || shortcut))
+    {
+        // 直达恢复时低速重新提速，不继承绕行时指向侧方的加速度；短首段仍不补偿。
         const auto& path = trajectory->optimized_path;
         const double min_run = std::max(1.0, 2.0 * rp.goal_reached_radius);
         if (path.size() >= 2 && (path[1] - path[0]).norm() >= min_run && (goal - start).norm() >= min_run
@@ -885,19 +1193,81 @@ auto FsmReplan::Impl::plan_goals(
         return fail(PathError::MINCO_OPT_FIALED);
     }
 
-    if (motion) {
-        const auto encounter = closest_encounter(ma_output, 0, *motion, clock_.nowSec(), hard_clearance);
-        if (encounter.gap <= 0) {
-            stop_once();
-            // 只对冲突段做两次有界侧向引导；临时软锚点不参与任务进度，不改动已有途径点。
-            // 反向制动和起点恢复不插入转向；无安全解走原零速等待/重试出口。
+    const int detour = std::exchange(detour_, 0);
+    if (motion || detour) {
+        auto encounter =
+            motion ? closest_encounter(ma_output, 0, *motion, clock_.nowSec(), hard_clearance) : Encounter {};
+        const bool conflict = encounter.gap <= 0;
+        const bool proactive = !conflict && !detour && encounter.gap < preview && encounter.time > .1
+            && brake.duration == 0 && !start_moved && first_dir.norm() >= .5;
+        if (conflict || detour || proactive) {
+            if (conflict) replace_required = true;
+            ExecTrajSampler sampler(ma_output);
+            const double duration = ma_spline_opt::total_duration(ma_output);
+            if (!conflict && detour) {
+                encounter.time = std::min(0.8, 0.5 * duration);
+                encounter.point = sampler.sample(encounter.time);
+            }
             if (brake.duration > 0 || start_moved || encounter.time <= 0.1 || first_dir.norm() < 0.5)
                 return fail(PathError::PLANNING_FAILED);
+            // 用冲突点附近的实际切向（而非首段）定向。候选共用原预算，临时引导点不推进任务。
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
-            double best = std::numeric_limits<double>::infinity();
-            const Eigen::Vector2d normal(-first_dir.y(), first_dir.x());
-            for (double side: {-1., 1.}) {
-                if (std::chrono::steady_clock::now() >= deadline || !motion->valid(clock_.nowSec())) break;
+            const auto expired = [&]() {
+                return std::chrono::steady_clock::now() >= deadline || (motion && !motion->valid(clock_.nowSec()));
+            };
+            // 原轨迹与替代候选同口径计分。硬冲突先淘汰，软代价按秒折算。
+            const double score_time = clock_.nowSec();
+            auto execution_cost = [&](const ma_spline_opt::MAsplineOutput& out, double gap) {
+                ExecTrajSampler path(out);
+                double cost = ma_spline_opt::total_duration(out) + std::max(0., preview - gap);
+                const Eigen::Vector2d v = (path.sample(.3) - path.sample(0.)) / .3;
+                if (current_pose.rcv) {
+                    const Eigen::Vector2d measured = current_pose.v.head<2>();
+                    cost += .12 * (v - measured).norm();
+                    if (measured.norm() > .3)
+                        cost += .25 * std::max(0., measured.norm() - v.dot(measured.normalized()));
+                }
+                if (passing_point_) {
+                    const auto& pass = *passing_point_;
+                    const Eigen::Vector2d side(-pass.axis.y(), pass.axis.x());
+                    if ((path.sample(encounter.time) - pass.origin).dot(side) * (pass.point - pass.origin).dot(side)
+                        < 0.)
+                        cost += .5;
+                }
+                if (motion) {
+                    for (int k = 1; k <= 10; ++k) {
+                        const double t = k * .1;
+                        const double d = motion->nearest(path.sample(t), t, score_time, hard_clearance)[0].gap;
+                        cost += .2 * std::max(0., .15 - d);
+                    }
+                }
+                return cost;
+            };
+            double best =
+                proactive ? execution_cost(ma_output, encounter.gap) : std::numeric_limits<double>::infinity();
+            Eigen::Vector2d tangent = sampler.sample(encounter.time + .05) - sampler.sample(encounter.time - .05);
+            if (tangent.norm() < 1e-5) tangent = first_dir;
+            tangent.normalize();
+            const Eigen::Vector2d normal(-tangent.y(), tangent.x());
+            auto consider = [&](ma_spline_opt::MAsplineOutput trial, bool extra, double penalty) {
+                if (expired() || !is_traj_valid(trial)
+                    || trial.via_anchor_times.size() != ma_input.via_anchors.size() + extra
+                    || check_trajectory_collision(trial, 0., *grid_map, hard_clearance))
+                    return;
+                const double gap = motion ? closest_encounter(trial, 0, *motion, clock_.nowSec(), hard_clearance).gap
+                                          : std::numeric_limits<double>::infinity();
+                if (gap <= 0) return;
+                const double score = execution_cost(trial, gap) + penalty;
+                if (score < best) {
+                    if (extra) trial.via_anchor_times.pop_back();
+                    ma_output = std::move(trial);
+                    best = score;
+                }
+            };
+            for (double side: {-.6, .6, -1., 1., -1.5, 1.5}) {
+                if (detour && std::abs(side) < 1.) continue;
+                if (proactive && std::abs(side) > 1.) break;
+                if (expired()) break;
                 const Eigen::Vector2d guide = encounter.point + side * (safe_threshold + 0.35) * normal;
                 if (!grid_map->isInsideMap(guide) || grid_map->isCollision(guide, safe_threshold)) continue;
                 auto input = ma_input;
@@ -906,7 +1276,7 @@ auto FsmReplan::Impl::plan_goals(
                 auto it = std::lower_bound(
                     knots.begin() + 1,
                     knots.end() - 1,
-                    encounter.time,
+                    std::min(1., encounter.time / duration) * knots.back().t,
                     [](const auto& knot, double t) { return knot.t < t; }
                 );
                 const int idx = static_cast<int>(it - knots.begin());
@@ -916,28 +1286,29 @@ auto FsmReplan::Impl::plan_goals(
                 for (auto& anchor: input.via_anchors)
                     if (anchor.knot_index >= idx) ++anchor.knot_index;
                 input.via_anchors.push_back({idx, guide, 0.05, planner_config_.ma_spline_opt_params.via_point_weight});
-                auto trial = ma_opt_.optimize(input, grid_map_esdf);
-                if (!is_traj_valid(trial) || trial.via_anchor_times.size() != input.via_anchors.size()
-                    || check_trajectory_collision(trial, 0., *grid_map, hard_clearance))
-                    continue;
-                const auto risk = closest_encounter(trial, 0, *motion, clock_.nowSec(), hard_clearance);
-                if (risk.gap <= 0) continue;
-                const double score = ma_spline_opt::total_duration(trial) + std::max(0., safe_threshold - risk.gap);
-                if (score < best) {
-                    trial.via_anchor_times.pop_back();
-                    ma_output = std::move(trial);
-                    best = score;
-                }
+                const bool alternate = (detour == 1 && side < 0) || (detour == 2 && side > 0);
+                consider(ma_opt_.optimize(input, grid_map_esdf), true, alternate ? 1. : 0.);
+            }
+            if (conflict && !std::isfinite(best) && !expired()) {
+                // 让行候选重新求解时间和形状，保留实测起始速度；不能只改时间戳。
+                auto slow = planner_config_.ma_spline_opt_params;
+                slow.v_max *= .5;
+                slow.stage1.weight_time *= .25;
+                slow.stage2.weight_time *= .25;
+                decltype(ma_opt_) yielding;
+                yielding.set_config(slow);
+                consider(yielding.optimize(ma_input, grid_map_esdf), false, 0.);
             }
             if (!std::isfinite(best)) return fail(PathError::PLANNING_FAILED);
         }
         const double now = clock_.nowSec();
-        if (!motion->valid(now) || closest_encounter(ma_output, 0, *motion, now, hard_clearance).gap <= 0) {
-            stop_once();
+        if (motion && (!motion->valid(now) || closest_encounter(ma_output, 0, *motion, now, hard_clearance).gap <= 0)) {
+            if (!shortcut) stop_once();
             return fail(PathError::PLANNING_FAILED);
         }
     }
     // 优化成功后再组装并整体提交，失败时保持旧轨迹与旧任务进度不变。
+    if (passing_point_) ma_output.via_anchor_times.clear();
     ResultPath candidate;
     candidate.planning_traj = std::move(trajectory.value());
     candidate.ma_spline_traj = std::move(ma_output);
@@ -955,6 +1326,7 @@ auto FsmReplan::Impl::plan_goals(
     working_active_idx_ = candidate_active_idx;
     window_via_goal_indices_ = std::move(active_win_via_goal_indices);
     window_includes_final_ = win_includes_final;
+    yielding_ = yield;
     transition(Event::PLAN_SUCCEEDED);
     return result_;
 }

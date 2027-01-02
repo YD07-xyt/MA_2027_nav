@@ -37,7 +37,7 @@ public:
         double horizon_length = 12.0; ///< 滑动规划视野长度 (m)；<= 0 表示不截断全量规划
         double horizon_replan_dist = 6.0; ///< 有后续未纳入点时触发滚动延伸的剩余弧长阈值 (m)
         int max_waypoints = 64; ///< 单次多点任务允许的最大航点数上限，须 >= 1
-        double start_acc = 0.0; ///< 新任务静止长直起步的样条初始加速度 (m/s²)，非负，0 关闭
+        double start_acc = 0.0; ///< 长直起步/低速转直的初始加速度 (m/s²)，亦限制起步请求，非负，0 关闭
     };
     struct PlannerConfig {
         ReplanParam replan_params;
@@ -57,7 +57,8 @@ public:
     auto set_clock(utils::Clock clock) -> void;
     // 请求下一次 plan() 丢弃已提交轨迹缓存并强制完整重规划（仅用于同任务代次超时恢复/重试）。
     // 保留已确认目标与多点当前进度；若下次传入不同目标仍按新任务处理。由调用 plan() 的线程调用。
-    auto request_replan() -> void;
+    // 同任务无进展时 detour=1/2 依次优先尝试左右局部引导，先停车再尝试；0 为普通重规划。
+    auto request_replan(int detour = 0) -> void;
     // 开始新任务代次：清空轨迹缓存、目标缓存与多点进度并回到 IDLE，下一次 plan() 完整重新规划。
     // 不修改配置与时钟；由调用 plan() 的线程调用。
     auto reset_task() -> void;
@@ -111,10 +112,13 @@ public:
         grid_map::GridMap::ConstPtr grid_map
     ) -> path;
 
-    // 剩余轨迹碰撞或最终目标因碰撞被推出到达范围时，搜索前同步通知撤销执行权（包括失败重试）。
+    // 剩余轨迹违反地图硬净空或最终目标被推出到达范围时，搜索前同步通知撤销执行权（包括失败重试）。
     // 仅在本次调用内借用，回调不得重入规划器；安全的窗口延伸不通知。缓存及错误返回同上。
-    // motion 可选，借用同地图坐标系、同注入时钟的跟踪快照。过期不外推；动态冲突也撤销，
-    // 仅安全候选可提交，无可用候选时返回失败，调用方停车等待重试。
+    // motion 可选，借用同地图坐标系、同注入时钟的跟踪快照。过期不外推；近端冲突立即撤销。
+    // 制动窗口外的预测交叉优先连续换轨，失败仍通知停车；控制侧必须独立复核实际制动风险。
+    // 低速绕行中直达恢复时可尝试缩短路线，尝试失败且旧轨迹仍安全则返回监控结果。
+    // 末段动态占点时可提交临时横移让行轨迹；remaining_goals 仍包含原目标，解除后重规划。
+    // 同任务重试保留让行次数；reset_task 清空。计时使用 set_clock 注入的时钟（秒）。
     auto plan(
         const std::vector<utils::RobotState>& goals,
         const utils::RobotState& current_pose,

@@ -263,22 +263,18 @@ auto LayeredMap::saveExploredMap(std::string_view output_path, const std::option
         } else {
             if (static_layer_.hasLoadedCells()) {
                 const auto st_cells = static_layer_.cells();
-                const auto dyn_occ = dynamic_layer_.occupancy();
                 std::copy(st_cells.begin(), st_cells.end(), save_cells.begin());
-                for (size_t i = 0; i < n; ++i) {
-                    if (dyn_occ[i] != 0) {
-                        save_cells[i] = CellState::OCCUPIED;
-                    }
-                }
                 auto st_prior = static_layer_.terrainPrior();
                 if (st_prior && st_prior->isValid() && st_prior->geometry == save_geom) {
                     save_prior = std::move(st_prior);
                 }
             } else {
                 for (size_t i = 0; i < n; ++i) {
-                    save_cells[i] = composed_occ_[i] != 0 ? CellState::OCCUPIED : CellState::FREE;
+                    save_cells[i] = static_layer_.occupancy()[i] != 0 ? CellState::OCCUPIED : CellState::FREE;
                 }
             }
+            for (size_t i: dynamic_layer_.observedCells())
+                save_cells[i] = CellState::OCCUPIED;
         }
 
         if (options.has_value()) {

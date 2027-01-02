@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""ROS 2 Humble：同一目标下依次中断里程计、点云，检查停车与重新交接。"""
+"""ROS 2 Humble：输入断流、错误坐标和感知超限，检查停车与同任务重新交接。"""
 
 import math
 import os
 from pathlib import Path
 import signal
+import struct
 import subprocess
 import tempfile
 from time import monotonic
 
 import rclpy
 from geometry_msgs.msg import PoseStamped, Twist
-from nav_msgs.msg import Odometry
+from nav_msgs.msg import Odometry, Path as NavPath
 from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import Int16
 from visualization_msgs.msg import Marker
@@ -26,11 +27,19 @@ def exercise(node, proc, ros):
     odom_pub = node.create_publisher(Odometry, ros['odom_topic_name'], 10)
     cloud_pub = node.create_publisher(PointCloud2, ros['map_topic_name'], 10)
     goal_pub = node.create_publisher(PoseStamped, ros['target_topic_name'], 10)
+    path_pub = node.create_publisher(NavPath, ros['waypoints_topic_name'], 10)
     odom, cloud, goal = Odometry(), scan(False), PoseStamped()
     odom.pose.pose.position.x, goal.pose.position.x = 1.0, 8.0
     odom.pose.pose.orientation.w = goal.pose.orientation.w = 1.0
     for msg in (odom, cloud, goal):
         msg.header.frame_id = 'world'
+    # 远离参考线的 36 个独立簇；每簇两列多层，避免被零宽度噪声过滤。
+    overload = scan(False)
+    overload.header.frame_id = 'world'
+    overload.data = b''.join(struct.pack('<ffff', 1.525 + .25*i + dx, y, z, 1.)
+                             for i in range(18) for dx in (0., .05) for y in (-.625, .625)
+                             for z in (.175, .225, .275, .325, .375))
+    overload.width, overload.row_step = len(overload.data)//16, len(overload.data)
 
     last_running = last_plan = last_cmd = last_input = 0.0
     forward = 0
@@ -68,11 +77,13 @@ def exercise(node, proc, ros):
         if now - last_input >= 0.025:
             if phase != 'ready' and now - last_input > 0.15:
                 raise RuntimeError(f'{phase}: sensor publication stalled')
-            odom.header.stamp = cloud.header.stamp = node.get_clock().now().to_msg()
+            odom.header.stamp = cloud.header.stamp = overload.header.stamp = node.get_clock().now().to_msg()
+            odom.header.frame_id = 'bad' if drop == 'wrong_odom' else 'world'
+            cloud.header.frame_id = 'bad' if drop == 'wrong_cloud' else 'world'
             if drop != 'odom':
                 odom_pub.publish(odom)
             if drop != 'cloud':
-                cloud_pub.publish(cloud)
+                cloud_pub.publish(overload if drop == 'overload' else cloud)
             last_input = now
         if phase != 'ready' and last_cmd and now - last_cmd > 0.2:
             raise RuntimeError(f'{phase}: command stream lost')
@@ -87,11 +98,27 @@ def exercise(node, proc, ros):
 
     start = monotonic()
     while monotonic() - start < 1 or not all(
-        p.get_subscription_count() == 1 for p in (odom_pub, cloud_pub, goal_pub)
+        p.get_subscription_count() == 1 for p in (odom_pub, cloud_pub, goal_pub, path_pub)
     ):
         step()
         if monotonic() - start > 8:
             raise RuntimeError('ready: discovery timeout')
+    for frame in ('bad', 'bad', '', 'bad_path', 'bad_child'):
+        goal.header.frame_id = frame
+        if frame in ('bad_path', 'bad_child'):
+            path = NavPath()
+            path.header.frame_id = 'bad' if frame == 'bad_path' else 'world'
+            goal.header.frame_id = 'world' if frame == 'bad_path' else 'bad'
+            path.poses = [goal]
+            path_pub.publish(path)
+        else:
+            goal_pub.publish(goal)
+        end = monotonic() + .15
+        while monotonic() < end:
+            step()
+            if last_running or last_plan or forward:
+                raise RuntimeError('accepted goal in unknown frame')
+    goal.header.frame_id = 'world'
     # 空闲期没有连续发令契约，从发目标后的首条指令开始检查间隔。
     last_cmd = 0.0
     goal.header.stamp = node.get_clock().now().to_msg()
@@ -108,7 +135,8 @@ def exercise(node, proc, ros):
         print(f'{phase}: new trajectory, RUNNING, {forward} consecutive forward commands')
 
     moving('initial')
-    for phase, timeout in (('odom', ODOM_TIMEOUT), ('cloud', CLOUD_TIMEOUT)):
+    for phase, timeout in (('odom', ODOM_TIMEOUT), ('cloud', CLOUD_TIMEOUT),
+                           ('wrong_odom', ODOM_TIMEOUT), ('wrong_cloud', CLOUD_TIMEOUT), ('overload', .1)):
         # 从最后一次实际发布计时，给 DDS、控制周期和测试端调度留余量。
         sent = last_input
         while True:
@@ -118,7 +146,7 @@ def exercise(node, proc, ros):
             if values is not None and not any(values):
                 stopped = last_cmd
                 break
-        if stopped - sent < timeout - 0.03:
+        if phase != 'overload' and stopped - sent < timeout - 0.03:
             raise RuntimeError(f'{phase}: premature stop after {stopped-sent:.3f}s')
         zeros = 1
         while last_cmd - stopped < 1:
@@ -131,6 +159,29 @@ def exercise(node, proc, ros):
             raise RuntimeError(f'{phase}: insufficient zero samples: {zeros}')
         print(f'{phase}: stop after {stopped-sent:.3f}s, {zeros} zeros over {last_cmd-stopped:.3f}s')
         moving('resume ' + phase)
+
+    # 传感器持续有效，但位姿固定。观察真实发令重试及最终保持，不用推算的内部计数代替。
+    phase = 'immobile'
+    since = monotonic()
+    pauses = resumes = held = 0
+    moving_now = True
+    while monotonic() - since < 7.5:
+        values = step()
+        if values is None:
+            continue
+        if moving_now and not any(values):
+            moving_now = False
+            pauses += 1
+        elif not moving_now and any(values):
+            moving_now = True
+            resumes += 1
+        if last_cmd - since > 6.8:
+            if any(values):
+                raise RuntimeError('immobile: continued driving after bounded retries')
+            held += 1
+    if (pauses, resumes) != (3, 2) or held < 30:
+        raise RuntimeError(f'immobile: pauses={pauses}, resumes={resumes}, held={held}')
+    print(f'immobile: {resumes} retries, {held} final zero commands')
 
 
 def main():
@@ -174,7 +225,7 @@ def main():
             node.destroy_node()
             rclpy.try_shutdown()
             os.chdir(ROOT)
-    print('PASS: odom and cloud dropout, one goal, ma_nav exit 0')
+    print('PASS: dropout, wrong frames and overload, one valid goal, ma_nav exit 0')
 
 
 if __name__ == '__main__':

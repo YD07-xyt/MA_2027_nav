@@ -8,7 +8,7 @@
 
 namespace ma_map {
 
-// 单写者，输入为当帧去重后的世界系确认体素中心。无效或超限整帧清历史，空帧允许短时滑行。
+// 单写者，输入为当帧去重后的世界系确认体素中心。超限清历史并返回 overloaded，空帧允许短时滑行。
 class DynamicTracker {
     static constexpr int limit = MotionFrame::capacity;
     static constexpr double eps = 0.16;
@@ -19,9 +19,26 @@ class DynamicTracker {
         // XY 独立同噪声，共用一个 [位置,速度] 的对称协方差。
         double pp = 0.0025, pv = 0, vv = 4;
         int hits = 1;
+        int slow_hits = 0;
         double last_rx = 0;
+        double last_motion = 0;
+        std::array<std::array<uint8_t, MotionFrame::width>, MotionFrame::width> lifetime {};
+
+        void age_shape(double dt) {
+            const int ticks = std::max(1, static_cast<int>(std::round(dt * 200.)));
+            for (int y = 0; y < MotionFrame::width; ++y) {
+                auto& row = state.footprint[y];
+                for (auto bits = row; bits; bits &= bits - 1) {
+                    const int x = std::countr_zero(bits);
+                    auto& ttl = lifetime[y][x];
+                    if (ttl <= ticks) row &= ~(1u << x);
+                    else ttl -= ticks;
+                }
+            }
+        }
 
         void predict(double dt) {
+            age_shape(dt);
             state.center += dt * state.velocity;
             state.missed += dt;
             const double q = 9.0 * dt * dt;
@@ -30,10 +47,15 @@ class DynamicTracker {
             vv += q;
         }
         void correct(const Target& z, double rx) {
+            const XY previous_velocity = state.velocity;
             const XY residual = z.center - state.center;
             const double s = pp + 0.0025, kp = pp / s, kv = pv / s;
             state.center += kp * residual;
-            state.velocity += kv * residual;
+            // 已确认航迹只限制单次速度创新，位置仍跟随实测；初始两次校正保留快速收敛。
+            const XY innovation = kv * residual;
+            const double limit_dv = .15 + 6. * state.missed;
+            state.velocity +=
+                (hits >= 3 && innovation.norm() > limit_dv ? limit_dv / innovation.norm() : 1.) * innovation;
             vv -= kv * pv;
             pv *= 1 - kp;
             pp *= 1 - kp;
@@ -41,7 +63,13 @@ class DynamicTracker {
             state.missed = 0;
             last_rx = rx;
             const double speed = state.velocity.norm();
-            state.moving = ++hits >= 3 && speed >= 0.35 && speed <= 4.0;
+            // 快车三帧；初始就慢的目标须连续四次同向更新，避免单格来回抖动误激活。
+            ++hits;
+            slow_hits = speed >= 0.12 && state.velocity.dot(previous_velocity) >= 0 ? slow_hits + 1 : 0;
+            const bool moving = speed >= (state.moving ? 0.12 : 0.35) || slow_hits >= 4;
+            if (moving) last_motion = rx;
+            state.moving =
+                hits >= 3 && speed <= 4.0 && (moving || (state.moving && rx - last_motion <= 2 * MotionFrame::fresh));
         }
     };
     struct Point {
@@ -98,7 +126,7 @@ class DynamicTracker {
                 for (int j: neighbors_) {
                     auto& v = points_[j];
                     if (v.label >= 0) continue;
-                    if (v.label == -1) queue_.push_back(j);
+                    queue_.push_back(j);
                     box.extend(v.p);
                     v.label = count;
                 }
@@ -111,8 +139,14 @@ class DynamicTracker {
                 if (neighbors_.size() >= 3) expand();
             }
             const double width = box.diagonal().norm();
-            if (width < 0.5 * res || width > 0.8) continue;
-            if (count == limit) return -1;
+            if (width < 0.5 * res || width > 0.8) {
+                // 丢弃簇不能冒用下一有效簇的 label（后续按 label 融合足迹）。
+                seed.label = limit + 1;
+                for (int j: queue_)
+                    points_[j].label = limit + 1;
+                continue;
+            }
+            if (count == limit) return -2;
             auto& z = detections[count++];
             z.center = box.center();
             z.radius = 0.5 * width + 0.71 * res;
@@ -188,8 +222,15 @@ public:
 
     auto update(std::span<const Eigen::Vector3f> hits, double res, double stamp, double rx) -> MotionFrame {
         const double dt = stamp - stamp_;
-        if (hits.size() > 4096 || !std::isfinite(res) || res <= 0 || !std::isfinite(stamp) || stamp <= 0
-            || !std::isfinite(rx) || (stamp_ >= 0 && (dt <= 0 || rx <= received_)))
+        auto overflow = [this]() {
+            reset();
+            MotionFrame frame;
+            frame.overloaded = true;
+            return frame;
+        };
+        if (hits.size() > 4096) return overflow();
+        if (!std::isfinite(res) || res <= 0 || !std::isfinite(stamp) || stamp <= 0 || !std::isfinite(rx)
+            || (stamp_ >= 0 && (dt <= 0 || rx <= received_)))
         {
             reset();
             return {};
@@ -199,6 +240,7 @@ public:
         received_ = rx;
         std::array<Target, limit> obs;
         const int m = cluster(hits, res, obs);
+        if (m == -2) return overflow();
         if (m < 0) {
             reset();
             return {};
@@ -225,36 +267,50 @@ public:
             }
         }
         const auto match = assign(obs, m);
+        std::array<int, limit> owner;
+        owner.fill(-1);
         int kept = 0;
         for (int i = 0; i < n_; ++i) {
             auto& f = tracks_[i];
             const int j = match[i];
             if (j >= 0) {
                 f.correct(obs[j], rx);
+                owner[j] = kept;
                 used[j] = true;
             } else if (f.hits < 3) continue;
             tracks_[kept++] = f;
         }
         for (int j = 0; j < m; ++j) {
             if (used[j]) continue;
-            if (kept == limit) {
-                reset();
-                return {};
-            }
+            if (kept == limit) return overflow();
             if (serial_ == std::numeric_limits<int>::max()) serial_ = 0;
             obs[j].id = ++serial_;
             Filter f;
             f.state = obs[j];
             f.last_rx = rx;
+            owner[j] = kept;
             tracks_[kept++] = f;
         }
         n_ = kept;
+        for (const auto& point: points_) {
+            if (point.label < 0 || point.label >= m || owner[point.label] < 0) continue;
+            auto& f = tracks_[owner[point.label]];
+            const XY local = (point.p - f.state.center) / MotionFrame::cell;
+            constexpr int w = MotionFrame::width;
+            const int x = std::lround(local.x()) + w / 2, y = std::lround(local.y()) + w / 2;
+            if (x < 0 || x >= w || y < 0 || y >= w) continue;
+            f.state.footprint[y] |= 1u << x;
+            f.lifetime[y][x] = 70; // 5 ms / tick，约 0.35 s；漏测仍受航迹时效约束。
+        }
         MotionFrame out;
         out.stamp = stamp;
         out.received = rx;
         out.count = n_;
-        for (int i = 0; i < n_; ++i)
+        for (int i = 0; i < n_; ++i) {
             out.targets[i] = tracks_[i].state;
+            // 只冻结对外静止包络，不改变滤波器内部速度和关联预测。
+            if (out.targets[i].velocity.norm() < 0.12) out.targets[i].velocity.setZero();
+        }
         return out;
     }
 };

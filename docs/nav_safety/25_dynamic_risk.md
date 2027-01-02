@@ -1,5 +1,7 @@
 # 25｜同一路口，同一时刻才算动态冲突
 
+本页解释恒速硬检查。用于候选评分和 MPC 求解的衰减软距离见[时序查询](31_dynamic_cost.md)。
+
 把未来一秒所有预测位置写到融合 ESDF，会把错时通过也视为冲突。当前静态和融合 ESDF 继续表示空间占据，[MotionFrame::gap](../../src/map/include/map/perception/motion.hpp) 单独回答某段运动与其他车在同一时间的最小间距。参考 [哨兵导航 V2](https://www.bilibili.com/video/BV1CBCizNEUz/) 和 [纯点云 Tracker](https://www.bilibili.com/video/BV1zX1Xz2Eq5/) 公开简介中的动态速度场思路，采用解析查询，不假定视频内部实现。
 
 ## 时钟和距离

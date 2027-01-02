@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(ros2)
+find_package(ma_task_interfaces REQUIRED)
 
 file(GLOB_RECURSE sources CONFIGURE_DEPENDS "src/*.cpp")
 
@@ -11,6 +12,7 @@ ${sources}
 target_include_directories(${PROJECT_NAME} PUBLIC include)
 
 target_include_directories(${PROJECT_NAME} PUBLIC
+  ${ma_task_interfaces_INCLUDE_DIRS}
   ${rclcpp_INCLUDE_DIRS}
   ${std_msgs_INCLUDE_DIRS}
   ${sensor_msgs_INCLUDE_DIRS}
@@ -25,6 +27,7 @@ target_include_directories(${PROJECT_NAME} PUBLIC
 )
 
 target_link_libraries(ros2 PUBLIC
+    ${ma_task_interfaces_LIBRARIES}
     rclcpp::rclcpp
     ${std_msgs_LIBRARIES}
     ${geometry_msgs_LIBRARIES}

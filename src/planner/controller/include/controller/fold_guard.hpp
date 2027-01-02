@@ -220,9 +220,16 @@ public:
                 out.max_speed = 0.0;
             } else if (std::isfinite(s_rem)) {
                 const double s_to_gate = std::min(s_rem, (entry_pt - pos).norm());
-                const double s_eff = std::max(0.0, s_to_gate - std::max(0.0, params_.gate_stop_buffer));
+                // 栅格化的禁入边界有半格对角线误差。底盘收到零速后仍可能继续滑行，
+                // 未确认期间按 v·0.20 + v²/(2a) ≤ s_eff 留出响应行程，不能只按瞬时制动计算。
+                const double s_eff =
+                    std::max(0.0, s_to_gate - std::max(0.0, params_.gate_stop_buffer) - .71 * map->getResolution());
+                const double reaction = .20 * a_brake;
                 out.gate_active = true;
-                out.max_speed = std::sqrt(2.0 * a_brake * s_eff);
+                // 最后半格内按停靠处理，避免位置量化使门禁在零和极小速度之间反复切换。
+                out.max_speed = s_eff <= .5 * map->getResolution()
+                    ? 0.
+                    : std::sqrt(reaction * reaction + 2.0 * a_brake * s_eff) - reaction;
             }
         }
 

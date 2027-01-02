@@ -50,7 +50,8 @@ public:
     auto update_map() -> void;
     // 串行点云回调专用，独占消费本帧（不与分步入口交错）。仅有效观测被感知处理时返回 true；
     // 无有效位姿、不同步或无有效点不刷新就绪时间。返回值不表示占据发生变化。
-    auto process_cloud(rog_map::PointCloud&& cloud, double stamp_sec) -> bool;
+    // 可选输出只在调用期间写入；STVL 超限返回 false 并置位，调用者须停车等待下一有效帧。
+    auto process_cloud(rog_map::PointCloud&& cloud, double stamp_sec, bool* capacity_exceeded = nullptr) -> bool;
 
     // 确认地图覆盖世界坐标点 world_pt：
     // - MAPPING 模式若越界则尝试按块扩图（受 max_map_size 限制）；
@@ -115,7 +116,7 @@ public:
     auto get_config() const -> rog_map::Config;
 
 private:
-    auto consume_frame() -> bool;
+    auto consume_frame(bool* capacity_exceeded = nullptr) -> bool;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

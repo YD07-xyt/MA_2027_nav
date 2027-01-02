@@ -468,6 +468,7 @@ auto DynamicStvlLayer::update(
             auto it = active_voxels_.find(key);
             if (it == active_voxels_.end()) {
                 if (active_voxels_.size() >= cfg_.max_active_voxels) {
+                    frame.capacity_exceeded = true;
                     continue;
                 }
                 DynamicVoxel dv;

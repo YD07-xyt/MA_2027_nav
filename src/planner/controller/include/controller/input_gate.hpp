@@ -105,6 +105,13 @@ public:
         return ClockObservation {now, rollback_epoch_, rollback};
     }
 
+    // 超限与正常空视野不同。即使关闭超时也立即撤销旧执行权，健康帧只解除输入阻塞，仍须新规划。
+    auto on_capacity_exceeded() -> void {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (!overloaded_) note_stale_locked();
+        overloaded_ = true;
+    }
+
     auto on_cloud() -> ClockObservation {
         std::lock_guard<std::mutex> lock(mtx_);
         const auto [now, rollback] = advance_time_locked();
@@ -119,6 +126,7 @@ public:
                 note_stale_locked();
             }
         }
+        overloaded_ = false;
         has_cloud_ = true;
         cloud_recv_sec_ = now;
         cloud_needs_refresh_ = false;
@@ -147,14 +155,14 @@ public:
             fresh_locked(odom_enabled_, odom_timeout_, has_odom_, odom_recv_sec_, odom_needs_refresh_, now);
         const bool cloud_fresh =
             fresh_locked(cloud_enabled_, cloud_timeout_, has_cloud_, cloud_recv_sec_, cloud_needs_refresh_, now);
-        const bool fresh = odom_fresh && cloud_fresh;
+        const bool fresh = odom_fresh && cloud_fresh && !overloaded_;
         const bool any_enabled = odom_enabled_ || cloud_enabled_;
         if (any_enabled && !fresh && !noted) {
             note_stale_locked();
         }
         InputSnapshot out;
         out.control_odom_fresh = odom_fresh;
-        out.cloud_fresh = cloud_fresh;
+        out.cloud_fresh = cloud_fresh && !overloaded_;
         out.fresh = fresh;
         out.recovery_required = recovery_required_;
         out.clock_rollback = rollback && any_enabled;
@@ -191,7 +199,7 @@ public:
             fresh_locked(odom_enabled_, odom_timeout_, has_odom_, odom_recv_sec_, odom_needs_refresh_, now);
         const bool cloud_fresh =
             fresh_locked(cloud_enabled_, cloud_timeout_, has_cloud_, cloud_recv_sec_, cloud_needs_refresh_, now);
-        if (!(odom_fresh && cloud_fresh)) {
+        if (overloaded_ || !(odom_fresh && cloud_fresh)) {
             if ((odom_enabled_ || cloud_enabled_) && !noted) {
                 note_stale_locked();
             }
@@ -221,6 +229,7 @@ private:
         odom_needs_refresh_ = false;
         has_cloud_ = false;
         cloud_recv_sec_ = 0.0;
+        overloaded_ = false;
         cloud_needs_refresh_ = false;
     }
 
@@ -301,6 +310,7 @@ private:
     double odom_recv_sec_ = 0.0;
     bool odom_needs_refresh_ = false;
     bool cloud_enabled_ = false;
+    bool overloaded_ = false;
     double cloud_timeout_ = 0.0;
     bool has_cloud_ = false;
     double cloud_recv_sec_ = 0.0;

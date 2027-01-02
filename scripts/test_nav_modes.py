@@ -102,7 +102,9 @@ def exercise(node, proc, work, mode, ros, prefix):
                 odom.header.stamp = scan.header.stamp = stamp
                 base.publish(odom)
                 if mapping_pose:
+                    odom.header.frame_id = 'wrong' if mapping_pose == 'wrong' else ros['frame_id']
                     imu.publish(odom)
+                    odom.header.frame_id = ros['frame_id']
                 cloud.publish(scan)
             tick = monotonic() + 0.04
             while monotonic() < tick:
@@ -129,6 +131,8 @@ def exercise(node, proc, work, mode, ros, prefix):
     else:
         pump(0.6, sensors=True)
         require(not grids, 'grid published without mapping odom or static map')
+        pump(0.4, sensors=True, mapping_pose='wrong')
+        require(not grids, 'grid published with wrong mapping frame')
         target.header.stamp = scan.header.stamp
         goal.publish(target)
         pump(0.2)

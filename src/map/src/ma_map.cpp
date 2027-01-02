@@ -69,16 +69,21 @@ auto MaMap::update_map() -> void {
     consume_frame();
 }
 
-auto MaMap::process_cloud(rog_map::PointCloud&& cloud, double stamp_sec) -> bool {
-    return impl_->perception.updateCloud(std::move(cloud), stamp_sec) && consume_frame();
+auto MaMap::process_cloud(rog_map::PointCloud&& cloud, double stamp_sec, bool* capacity_exceeded) -> bool {
+    if (capacity_exceeded) *capacity_exceeded = false;
+    return impl_->perception.updateCloud(std::move(cloud), stamp_sec) && consume_frame(capacity_exceeded);
 }
 
-auto MaMap::consume_frame() -> bool {
+auto MaMap::consume_frame(bool* capacity_exceeded) -> bool {
     const MapMode mode = impl_->layered_map.mode();
     const StaticNavContext static_ctx =
         (mode == MapMode::NAVIGATION) ? impl_->layered_map.getStaticNavContext() : StaticNavContext {};
     bool observed = false;
     auto frame = impl_->perception.processPendingFrame(static_ctx, observed);
+    if (frame && frame->capacity_exceeded) {
+        if (capacity_exceeded) *capacity_exceeded = true;
+        return false;
+    }
     if (frame) {
         impl_->layered_map.updateFromPerception(*frame);
     }

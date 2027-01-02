@@ -1,4 +1,5 @@
 #pragma once
+#include "controller/execution_safety.hpp"
 #include "config.hpp"
 
 //planner
@@ -28,6 +29,8 @@
 #include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/twist.hpp>
+#include <ma_task_interfaces/msg/result.hpp>
+#include <ma_task_interfaces/msg/task.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <rclcpp/publisher.hpp>
@@ -68,12 +71,13 @@ private:
     Config config;
     rclcpp::Node::SharedPtr nh;
     std::string frame_id; // 来自 planner.yaml ros2.frame_id，构造时赋值
-    // 输入消息 frame_id 与配置不一致时只告警一次
+    // frame_id 不匹配逐条拒收，每个入口只告警一次。
     bool cloud_frame_warned_ = false;
     bool odom_frame_warned_ = false;
     bool map_odom_frame_warned_ = false;
     bool target_frame_warned_ = false;
     bool waypoints_frame_warned_ = false;
+    bool clicked_frame_warned_ = false;
     double last_odom_invalid_warn_sec_ = -1e9;
     double last_map_odom_invalid_warn_sec_ = -1e9;
     // 地图回调组独占：时钟回拨代次隔离与建图 odom 就绪状态。
@@ -97,6 +101,10 @@ private:
     std::mutex sim_clock_mtx_;
     // 可选输入超时门控：内部读取注入时钟并输出原子快照，超时/时钟倒退/未收到时要求零速与新规划。
     control::InputGate input_gate_;
+    control::ProgressGuard progress_guard_; // 控制组独占
+    Eigen::Vector2d blind_axis_ = Eigen::Vector2d::Zero(); // 车体系，按雷达视场下界归一化，只在初始化时写入
+    int dynamic_rejections_ = 0; // 控制组独占，仅连续拒绝同一活动轨迹时累计
+    int detour_request_ = 0; // nav_task_mtx_ 保护，与 prediction_replan_ 同步消费
 
     // 跨回调组共享状态：current_pose/current_XYTheta 由 map 组（odom_callback）写，
     // planner/control 组只读取快照；锁仅在短拷贝期间持有。
@@ -109,6 +117,16 @@ private:
 
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr map_sub_;
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr target_sub_;
+    using Task = ma_task_interfaces::msg::Task;
+    using Result = ma_task_interfaces::msg::Result;
+    // Simulation only. One writer, monotonically increasing IDs, metres in config.frame_id.
+    // Cache the last acknowledgement under nav_task_mtx_ (including after completion).
+    rclcpp::Subscription<Task>::SharedPtr task_sub_;
+    rclcpp::Publisher<Result>::SharedPtr result_pub_;
+    Result ack_;
+    uint64_t last_request_id_ = 0; // control group only, includes rejected attempts
+    void acknowledge_locked(uint8_t state);
+    void task_callback(const Task& request);
     rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr waypoints_sub_;
     rclcpp::Subscription<geometry_msgs::msg::PointStamped>::SharedPtr clickedPoint_sub_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
@@ -179,7 +197,7 @@ private:
     // 调用方需持有 traj_handoff_mtx_：清空待交接快照并把当前交接序号标记为已处理。
     void clear_pending_handoff_locked();
     // 发布零速并清零上一帧 MPC 速度状态。
-    void publish_zero_cmd();
+    void publish_zero_cmd(double pause_sec = .2);
 
 private:
     control::Mpc<control::MaSplineTrajectoryInterface> mpc_;
@@ -215,7 +233,7 @@ public:
     void odom_callback(const nav_msgs::msg::Odometry::SharedPtr& msg);
     // 建图位姿回调：把 world->IMU 的后验位姿转换到 base 后送入地图。
     void map_odom_callback(const nav_msgs::msg::Odometry::SharedPtr& msg);
-    void target_callback(const geometry_msgs::msg::PoseStamped::SharedPtr& msg);
+    void target_callback(const geometry_msgs::msg::PoseStamped::SharedPtr& msg, const Task* request = nullptr);
     void waypoints_callback(const nav_msgs::msg::Path::SharedPtr& msg);
     void clicked_point_callback(const geometry_msgs::msg::PointStamped::SharedPtr& msg);
     void planner_callback();

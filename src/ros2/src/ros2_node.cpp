@@ -34,40 +34,6 @@ namespace planner {
 
 namespace {
 
-    // 分段检查 MPC 实际预测位置。贴墙起步允许从膨胀带退离，不能向障碍更深处移动。
-    auto
-    prediction_blocked(const grid_map::GridMap& map, const std::vector<control::StateVector>& states, double margin)
-        -> bool {
-        const double step = 0.5 * map.getResolution();
-        const Eigen::Vector2d start = states.front().head<2>();
-        double required = std::min(map.getDistance(start), margin);
-        for (size_t i = 1; i < states.size(); ++i) {
-            const Eigen::Vector2d from = states[i - 1].head<2>();
-            const Eigen::Vector2d segment = states[i].head<2>() - from;
-            const double count = std::ceil(segment.norm() / step);
-            if (!std::isfinite(count) || count > 1024) {
-                return true;
-            }
-            const int n = std::max(1, static_cast<int>(count));
-            for (int j = 1; j <= n; ++j) {
-                const Eigen::Vector2d p = from + (static_cast<double>(j) / n) * segment;
-                if (required < 0 && !map.isInsideMap(p)) {
-                    const double d = map.getDistance(p);
-                    if (d < required - 1e-6) return true;
-                    required = std::max(required, d);
-                    continue;
-                }
-                if (map.isCollision(p, required - 1e-6)) {
-                    return true;
-                }
-                if (required < margin) {
-                    required = std::max(required, std::min(margin, map.getDistance(p)));
-                }
-            }
-        }
-        return false;
-    }
-
     template<typename T>
     auto copy_locked(std::mutex& mtx, const T& value) -> T {
         std::lock_guard<std::mutex> lock(mtx);
@@ -80,24 +46,20 @@ namespace {
                                                       : std::numeric_limits<double>::quiet_NaN();
     }
 
-    // 输入消息坐标系与配置的全局 frame_id 不一致时告警一次（本节点不做 TF 变换，坐标按原值使用）
-    auto warn_frame_mismatch_once(
-        bool& warned,
-        const std::string& topic,
-        const std::string& msg_frame,
-        const std::string& expect
-    ) -> void {
-        if (warned || msg_frame.empty() || msg_frame == expect) {
-            return;
-        }
+    // 节点不做 TF 转换。每帧都校验，告警只发一次，空 frame 不能当作已知全局坐标。
+    auto accepts_frame(bool& warned, const std::string& topic, const std::string& msg_frame, const std::string& expect)
+        -> bool {
+        if (!msg_frame.empty() && msg_frame == expect) return true;
+        if (warned) return false;
         warned = true;
         logger::warn(
             logger::ros2,
-            "Topic {} frame_id '{}' != configured ros2.frame_id '{}'; no TF transform is applied, check planner.yaml",
+            "Reject {} frame_id '{}', expected '{}'; no TF transform is applied",
             topic,
             msg_frame,
             expect
         );
+        return false;
     }
 
     auto
@@ -356,6 +318,13 @@ GlobalPlanner2d::GlobalPlanner2d(rclcpp::Node::SharedPtr nh_, std::string params
     brake.brake_acc = std::min(brake.brake_acc, brake_limit);
     brake.brake_acc_max = std::min(brake.brake_acc_max, brake_limit);
     fsm_replanner.set_param(config.planner_config);
+    const auto sensor = ma_map_->get_config();
+    const double lower = sensor.perception_fov_min_elev_deg - sensor.perception_fov_margin_deg;
+    if (lower < 0. && lower > -90.) {
+        Eigen::Matrix<double, 6, 1> extrinsics;
+        extrinsics << sensor.perception_t_base_lidar, sensor.perception_rpy_deg;
+        blind_axis_ = build_T_base_imu(extrinsics).linear().col(2).head<2>() / std::sin(lower * M_PI / 180.);
+    }
 
     // 时间源：use_sim_time=true 时全程跟随 /clock（仿真/回放）；false 使用 steady_clock（真机）。
     if (!nh->has_parameter("use_sim_time")) {
@@ -428,20 +397,33 @@ GlobalPlanner2d::GlobalPlanner2d(rclcpp::Node::SharedPtr nh_, std::string params
         config.odom_topic_name
     );
 
-    target_sub_ = nh->create_subscription<geometry_msgs::msg::PoseStamped>(
-        config.target_topic_name,
-        rclcpp::QoS(10),
-        [this](const geometry_msgs::msg::PoseStamped::SharedPtr msg) { target_callback(msg); },
-        opts_target
-    );
-
-    waypoints_sub_ = nh->create_subscription<nav_msgs::msg::Path>(
-        config.waypoints_topic_name,
-        rclcpp::QoS(10),
-        [this](const nav_msgs::msg::Path::SharedPtr msg) { waypoints_callback(msg); },
-        opts_target
-    );
-
+    const auto episode = nh->declare_parameter<int64_t>("task_episode", 0);
+    if (episode < 0 || episode > UINT32_MAX || (episode && !use_sim_time_)) {
+        throw std::invalid_argument("task_episode requires a simulation uint32 episode");
+    }
+    if (episode) {
+        ack_.episode_id = static_cast<uint32_t>(episode);
+        result_pub_ = nh->create_publisher<Result>("/ma_nav/result", 10);
+        task_sub_ = nh->create_subscription<Task>(
+            "/ma_nav/task",
+            rclcpp::QoS(10),
+            [this](const Task& request) { task_callback(request); },
+            opts_target
+        );
+    } else {
+        target_sub_ = nh->create_subscription<geometry_msgs::msg::PoseStamped>(
+            config.target_topic_name,
+            rclcpp::QoS(10),
+            [this](const geometry_msgs::msg::PoseStamped::SharedPtr msg) { target_callback(msg); },
+            opts_target
+        );
+        waypoints_sub_ = nh->create_subscription<nav_msgs::msg::Path>(
+            config.waypoints_topic_name,
+            rclcpp::QoS(10),
+            [this](const nav_msgs::msg::Path::SharedPtr msg) { waypoints_callback(msg); },
+            opts_target
+        );
+    }
     fold_feedback_sub_ = nh->create_subscription<std_msgs::msg::Bool>(
         config.fold_feedback_topic_name,
         rclcpp::QoS(10),
@@ -567,6 +549,10 @@ void GlobalPlanner2d::finish_nav_task(replan::FsmReplan::PathState state, uint64
         cmd_vel_pub_->publish(geometry_msgs::msg::Twist {});
         const auto terminal_msg = make_nav_feedback_msg(state);
         nav_feedback_pub_->publish(terminal_msg);
+        if (result_pub_) {
+            // Planner timeouts and generic failures do not establish route blockage.
+            acknowledge_locked(state == replan::FsmReplan::PathState::SUCCESSED ? Result::SUCCESS : Result::FAILED);
+        }
     }
 }
 
@@ -586,7 +572,8 @@ void GlobalPlanner2d::clear_pending_handoff_locked() {
     active_traj_gen_ = pending_traj_gen_;
 }
 
-void GlobalPlanner2d::publish_zero_cmd() {
+void GlobalPlanner2d::publish_zero_cmd(double pause_sec) {
+    progress_guard_.pause(pause_sec);
     geometry_msgs::msg::Twist zero;
     cmd_vel_pub_->publish(zero);
     last_vx_world_cmd_ = 0.0;
@@ -631,6 +618,7 @@ void GlobalPlanner2d::publish_fold_cmd_if_due(const control::FoldDecision& decis
 }
 
 void GlobalPlanner2d::controller_callback() {
+    const int last_rejections = std::exchange(dynamic_rejections_, 0);
     const double now_sec = clock_.nowSec();
     std::optional<Eigen::Vector3d> current_xytheta;
     std::optional<utils::RobotState> current_pose_snapshot;
@@ -781,7 +769,7 @@ void GlobalPlanner2d::controller_callback() {
         !inputs_fresh || zero_cmd_required_ || (task_gen != 0 && (!has_valid_traj || need_new_plan));
     if (!has_valid_traj) {
         if (zero_required) {
-            publish_zero_cmd();
+            publish_zero_cmd(inputs_fresh && !need_new_plan ? dt_ctrl : .2);
         }
         return;
     }
@@ -830,7 +818,26 @@ void GlobalPlanner2d::controller_callback() {
     std::vector<control::StateVector> predicted_states;
     std::vector<control::InputVector> predicted_inputs;
 
-    if (!mpc_.solve(x0, t_now, u_cmd, predicted_states, predicted_inputs)) {
+    const auto& planner = config.planner_config;
+    const double margin = std::min(planner.replan_params.hard_clearance, planner.path_planning_params.safe_threshold);
+    const auto read_now = [this]() { return clock_.nowSec(); };
+    const auto reference_map = ma_map_->get_grid_map();
+    const auto forecast = crossing_guard_ ? crossing_guard_->snapshot(read_now) : ma_map::MotionFrame {};
+    const bool refine = !awaiting_brake_stop_ && !fold_decision.gate_active && !fold_decision.fold_cmd;
+    if (!reference_map
+        || !mpc_.solve_tracking(
+            x0,
+            t_now,
+            u_cmd,
+            predicted_states,
+            predicted_inputs,
+            forecast,
+            read_now(),
+            margin,
+            *reference_map,
+            refine
+        ))
+    {
         // 调试时打印 x0，确认是不是速度导致 infeasible
         logger::warn(logger::ros2, "MPC solve failed, x0=[{:.3f}, {:.3f}, {:.3f}, {:.3f}]", x0(0), x0(1), x0(2), x0(3));
         abort_command();
@@ -844,80 +851,139 @@ void GlobalPlanner2d::controller_callback() {
     }
 
     const auto execution_map = ma_map_->get_grid_map();
-    const auto& planner = config.planner_config;
-    const double margin = std::min(planner.replan_params.hard_clearance, planner.path_planning_params.safe_threshold);
-    if (!execution_map || prediction_blocked(*execution_map, predicted_states, margin)) {
+    auto stop_and_replan = [&](int detour = 0) {
         {
             std::lock_guard<std::mutex> nav_lock(nav_task_mtx_);
-            if (nav_task_gen_ == task_gen && !goal_poses_.empty()) {
-                prediction_replan_ = true;
+            if (nav_task_gen_ == task_gen && !goal_poses_.empty() && collision_epoch_ == collision_epoch) {
                 std::lock_guard<std::mutex> traj_lock(traj_handoff_mtx_);
-                clear_pending_handoff_locked();
+                // 计算期间已交接的新轨迹须在下一拍独立验收，旧轨迹的拒绝不能撤销它。
+                if (pending_traj_gen_ == active_traj_gen_) {
+                    prediction_replan_ = true;
+                    if (detour) detour_request_ = detour;
+                    clear_pending_handoff_locked();
+                }
             }
         }
         revoke_active_trajectory();
-        publish_zero_cmd();
+        publish_zero_cmd(dt_ctrl);
+    };
+    if (!execution_map || control::prediction_blocked(*execution_map, predicted_states, margin)) {
+        stop_and_replan();
         return;
     }
 
-    const auto read_now = [this]() { return clock_.nowSec(); };
-    const auto dynamic = crossing_guard_ ? crossing_guard_->snapshot(read_now) : ma_map::MotionFrame {};
+    std::array<Eigen::Vector2d, 2> corners;
+    const auto dynamic = crossing_guard_ ? crossing_guard_->snapshot(read_now, &corners) : ma_map::MotionFrame {};
     const double check_time = read_now();
-    const double dynamic_gap = CrossingGuard::minimum_gap(dynamic, predicted_states, bounds.dt, check_time, margin);
+    const auto& limits = planner.path_planning_params;
+    const Eigen::Vector2d measured = current_pose_snapshot->v.head<2>();
+    const double decel = std::min({limits.max_acc, bounds.u_max.minCoeff(), -bounds.u_min.maxCoeff()});
+    const double dynamic_gap = control::minimum_gap(dynamic, predicted_states, bounds.dt, check_time, margin);
     if (dynamic_gap <= 0) {
-        publish_zero_cmd();
+        const int rejected = has_incoming ? 1 : last_rejections + 1;
+        if (rejected >= 3
+            || control::
+                braking_conflict(dynamic, pos, measured, Eigen::Vector2d::Zero(), bounds.dt, decel, check_time, margin))
+        {
+            stop_and_replan();
+        } else {
+            dynamic_rejections_ = rejected;
+            publish_zero_cmd(dt_ctrl);
+        }
         return;
     }
 
     // 指令积分以实际下发值为起点，不将底盘打滑、测速跳变直接叠加到指令。
     const Eigen::Vector2d previous =
         has_last_mpc_cmd_ ? Eigen::Vector2d(last_vx_world_cmd_, last_vy_world_cmd_) : Eigen::Vector2d(x0.tail<2>());
-    // 允许一个预测步的跟踪误差：静摩擦下仍可累加起步指令，持续阻挡时不无限积分。
-    const Eigen::Vector2d error = previous - x0.tail<2>();
-    const Eigen::Vector2d lead = error.cwiseMax(bounds.u_min * bounds.dt).cwiseMin(bounds.u_max * bounds.dt);
-    const Eigen::Vector2d requested = lead - error + u_cmd * dt_ctrl;
-    Eigen::Vector2d delta = requested.cwiseMax(bounds.u_min * dt_ctrl).cwiseMin(bounds.u_max * dt_ctrl);
-    const auto& limits = config.planner_config.path_planning_params;
-    const double max_step = limits.max_acc * dt_ctrl;
-    if (delta.norm() > max_step) {
-        delta *= max_step / delta.norm();
-    }
-    // 硬冲突外的预警带：在原合加速度预算内减速让行；硬冲突仍优先立即零速。
-    if (dynamic_gap < limits.safe_threshold - margin && !awaiting_brake_stop_) {
-        delta = -std::min(1., max_step / std::max(previous.norm(), 1e-9)) * previous;
-        delta = delta.cwiseMax(bounds.u_min * dt_ctrl).cwiseMin(bounds.u_max * dt_ctrl);
-    }
-    Eigen::Vector2d vel_world = previous + delta;
-    vel_world = vel_world.cwiseMax(bounds.x_min.tail<2>()).cwiseMin(bounds.x_max.tail<2>());
-    if (vel_world.norm() > limits.max_vel) {
-        vel_world *= limits.max_vel / vel_world.norm();
-    }
-    if (awaiting_brake_stop_) {
-        // 刹车期间不得再加速或提前反向，已发零速时保持零速。
-        const double cap = std::min(previous.norm(), current_pose_snapshot->v.head<2>().norm());
-        if (vel_world.dot(current_pose_snapshot->v.head<2>()) <= 0.0) {
-            vel_world.setZero();
-        } else if (vel_world.norm() > cap) {
-            vel_world *= cap / vel_world.norm();
+    const double band = limits.safe_threshold - margin;
+    const double caution = dynamic_gap < band ? 1. - dynamic_gap / band : 0.;
+    double launch = 0.;
+    if (planner.replan_params.start_acc > 0. && t_now < .4 && ma_traj_interface_->duration() - t_now > 1.
+        && ma_traj_interface_->brake_duration() == 0. && !fold_decision.fold_cmd && !fold_decision.gate_active
+        && !awaiting_brake_stop_ && caution == 0. && execution_map->getDistance(pos) > limits.safe_threshold + margin)
+    {
+        // 低速起步前几步尚未形成明显的速度方向，取前 0.4 s 内的预测末速验证方向。
+        const size_t lookahead = std::clamp(.4 / bounds.dt, 1., static_cast<double>(predicted_states.size() - 1));
+        const auto& ahead = predicted_states[lookahead];
+        control::TrajectoryTypes::ReferencePoint end;
+        const Eigen::Vector2d direction = ahead.tail<2>().normalized();
+        if (ma_traj_interface_->sample(ma_traj_interface_->duration(), end) && (end.state.head<2>() - pos).norm() >= 1.
+            && !execution_map->isCollision(pos + .3 * direction, limits.safe_threshold))
+        {
+            launch = control::launch_request(
+                u_cmd,
+                ahead.tail<2>(),
+                measured,
+                planner.replan_params.start_acc,
+                limits.max_acc
+            );
         }
+    }
+    const Eigen::Vector2d blind = Eigen::Rotation2Dd(yaw) * blind_axis_;
+    if (crossing_guard_ && !awaiting_brake_stop_ && !fold_decision.gate_active && launch == 0.) {
+        control::limit_corner_closing(
+            u_cmd,
+            previous,
+            pos,
+            blind,
+            dynamic,
+            check_time,
+            dt_ctrl,
+            decel,
+            limits.safe_threshold,
+            corners
+        );
+    }
+    // 折叠期间按实际周期收敛到隧道巡航速度；未确认反馈的停车门禁仍有最终否决权。
+    const double cruise = fold_decision.fold_cmd ? std::min(1.5, limits.max_vel) : limits.max_vel;
+    if (fold_decision.fold_cmd && previous.norm() > cruise && !awaiting_brake_stop_) {
+        const Eigen::Vector2d along = previous.normalized();
+        u_cmd -= std::max(0., u_cmd.dot(along) + decel) * along;
+    }
+    Eigen::Vector2d vel_world = control::limited_velocity(
+        bounds,
+        previous,
+        measured,
+        u_cmd,
+        dt_ctrl,
+        limits.max_acc,
+        std::min(limits.max_vel, std::max(cruise, previous.norm())),
+        caution,
+        awaiting_brake_stop_,
+        launch
+    );
+    if (blind_axis_.squaredNorm() > 1. && !awaiting_brake_stop_) {
+        const bool confined =
+            vel_world.dot(blind) > vel_world.norm()
+            && std::any_of(predicted_states.begin(), predicted_states.end(), [&](const auto& state) {
+                   return execution_map->getDistance(state.template head<2>()) < 2. * limits.safe_threshold;
+               });
+        const bool clear_axis = confined && crossing_guard_ && caution == 0. && !corners[0].allFinite()
+            && !corners[1].allFinite() && !fold_decision.fold_cmd
+            && (pos - predicted_states.back().head<2>()).norm() > .6
+            && execution_map->getDistance(pos + .5 * previous) > limits.safe_threshold;
+        control::limit_blind_approach(vel_world, previous, blind, decel, limits.safe_threshold, confined, clear_axis);
     }
     if (control::FoldGuard::apply_velocity_gate(vel_world, fold_decision)) {
         warn_fold_gate_throttled();
     }
     // 门禁、合量限制后的实际速度与 MPC 预测可能不同，复核一个预测步及实测速度的制动包络。
+    if (control::braking_blocked(*execution_map, pos, measured, vel_world, bounds.dt, decel, margin)) {
+        stop_and_replan();
+        return;
+    }
     if (dynamic.count
-        && CrossingGuard::braking_conflict(
-            dynamic,
-            pos,
-            current_pose_snapshot->v.head<2>(),
-            vel_world,
-            bounds.dt,
-            limits.max_acc,
-            check_time,
-            margin
-        ))
+        && control::braking_conflict(dynamic, pos, measured, vel_world, bounds.dt, decel, check_time, margin))
     {
-        publish_zero_cmd();
+        stop_and_replan();
+        return;
+    }
+    const double drive = fold_decision.gate_active || awaiting_brake_stop_ ? 0.0 : vel_world.norm();
+    const int retry = progress_guard_.update(task_gen, pos, drive, dt_ctrl);
+    if (retry) {
+        if (retry <= 2) stop_and_replan(retry);
+        else publish_zero_cmd();
         return;
     }
     last_vx_world_cmd_ = vel_world.x();
@@ -966,6 +1032,7 @@ void GlobalPlanner2d::plan_omni() {
     uint64_t task_gen = 0;
     size_t active_idx_before = 0;
     bool force_replan = false;
+    int detour = 0;
     double deadline = 0.0;
     {
         std::lock_guard<std::mutex> lock(nav_task_mtx_);
@@ -975,6 +1042,7 @@ void GlobalPlanner2d::plan_omni() {
         }
         goals_snapshot = goal_poses_;
         force_replan = prediction_replan_;
+        detour = std::exchange(detour_request_, 0);
         prediction_replan_ = false;
         task_gen = nav_task_gen_;
         active_idx_before = last_active_goal_idx_;
@@ -992,7 +1060,7 @@ void GlobalPlanner2d::plan_omni() {
         fsm_replanner.reset_task();
         fsm_task_gen_ = task_gen;
     } else if (force_replan) {
-        fsm_replanner.request_replan();
+        fsm_replanner.request_replan(detour);
     }
     // 任务计时不因输入超时/缺位姿中断；到截止时间仍按失败收尾。
     if (now >= deadline) {
@@ -1080,8 +1148,7 @@ void GlobalPlanner2d::plan_omni() {
         return;
     }
     auto path_result = result.value();
-
-    // 通过中间途径点时刷新单段超时计时（总任务上限不变）。
+    // 通过用户中间途径点时刷新单段超时计时（总任务上限不变）。
     if (path_result.active_goal_index > active_idx_before) {
         std::lock_guard<std::mutex> lock(nav_task_mtx_);
         if (nav_task_gen_ == task_gen) {
@@ -1177,11 +1244,11 @@ auto GlobalPlanner2d::pub_nav_feedback() -> std_msgs::msg::Int16 {
 }
 
 void GlobalPlanner2d::odom_callback(const nav_msgs::msg::Odometry::SharedPtr& msg) {
-    warn_frame_mismatch_once(odom_frame_warned_, config.odom_topic_name, msg->header.frame_id, frame_id);
+    const bool frame_ok = accepts_frame(odom_frame_warned_, config.odom_topic_name, msg->header.frame_id, frame_id);
     const auto& pos = msg->pose.pose.position;
     const auto& quat = msg->pose.pose.orientation;
     const auto& twist = msg->twist.twist;
-    if (!control::is_valid_odom_pose(pos.x, pos.y, pos.z, quat.x, quat.y, quat.z, quat.w)
+    if (!frame_ok || !control::is_valid_odom_pose(pos.x, pos.y, pos.z, quat.x, quat.y, quat.z, quat.w)
         || !control::is_valid_odom_twist(
             twist.linear.x,
             twist.linear.y,
@@ -1192,7 +1259,7 @@ void GlobalPlanner2d::odom_callback(const nav_msgs::msg::Odometry::SharedPtr& ms
         ))
     {
         const double now_sec = clock_.nowSec();
-        if (now_sec < last_odom_invalid_warn_sec_ || (now_sec - last_odom_invalid_warn_sec_) >= 1.0) {
+        if (frame_ok && (now_sec < last_odom_invalid_warn_sec_ || (now_sec - last_odom_invalid_warn_sec_) >= 1.0)) {
             last_odom_invalid_warn_sec_ = now_sec;
             logger::warn(logger::ros2, "Reject invalid control odometry (non-finite pose/twist or invalid quaternion)");
         }
@@ -1221,6 +1288,7 @@ void GlobalPlanner2d::odom_callback(const nav_msgs::msg::Odometry::SharedPtr& ms
     pose_state.v.y() = twist.linear.y;
     pose_state.v.z() = twist.linear.z;
     pose_state.rcv = true;
+    pose_state.q = q_eigen;
     pose_state.yaw = yaw;
     pose_state.wz = twist.angular.z;
     const Eigen::Vector3d xytheta(pos.x, pos.y, yaw);
@@ -1239,13 +1307,14 @@ void GlobalPlanner2d::odom_callback(const nav_msgs::msg::Odometry::SharedPtr& ms
 }
 
 void GlobalPlanner2d::map_odom_callback(const nav_msgs::msg::Odometry::SharedPtr& msg) {
-    warn_frame_mismatch_once(map_odom_frame_warned_, config.map_odom_topic_name, msg->header.frame_id, frame_id);
+    const bool frame_ok =
+        accepts_frame(map_odom_frame_warned_, config.map_odom_topic_name, msg->header.frame_id, frame_id);
     const auto clock_obs = input_gate_.observe_clock();
     sync_mapping_clock_generation(clock_obs.rollback_epoch);
     const auto& p = msg->pose.pose.position;
     const auto& quat = msg->pose.pose.orientation;
     const auto& twist = msg->twist.twist;
-    if (!control::is_valid_odom_pose(p.x, p.y, p.z, quat.x, quat.y, quat.z, quat.w)
+    if (!frame_ok || !control::is_valid_odom_pose(p.x, p.y, p.z, quat.x, quat.y, quat.z, quat.w)
         || !control::is_valid_odom_twist(
             twist.linear.x,
             twist.linear.y,
@@ -1256,7 +1325,9 @@ void GlobalPlanner2d::map_odom_callback(const nav_msgs::msg::Odometry::SharedPtr
         ))
     {
         const double now_sec = clock_.nowSec();
-        if (now_sec < last_map_odom_invalid_warn_sec_ || (now_sec - last_map_odom_invalid_warn_sec_) >= 1.0) {
+        if (frame_ok
+            && (now_sec < last_map_odom_invalid_warn_sec_ || (now_sec - last_map_odom_invalid_warn_sec_) >= 1.0))
+        {
             last_map_odom_invalid_warn_sec_ = now_sec;
             logger::warn(logger::ros2, "Reject invalid mapping odometry (non-finite pose/twist or invalid quaternion)");
         }
@@ -1280,29 +1351,39 @@ void GlobalPlanner2d::map_odom_callback(const nav_msgs::msg::Odometry::SharedPtr
 }
 
 void GlobalPlanner2d::map_callback(const sensor_msgs::msg::PointCloud2::SharedPtr& msg) {
-    warn_frame_mismatch_once(cloud_frame_warned_, config.map_topic_name, msg->header.frame_id, frame_id);
+    if (!accepts_frame(cloud_frame_warned_, config.map_topic_name, msg->header.frame_id, frame_id)) return;
     const auto clock_obs = input_gate_.observe_clock();
     sync_mapping_clock_generation(clock_obs.rollback_epoch);
     bool observed = false;
+    bool overloaded = false;
     if (mapping_odom_ready_) {
         rog_map::PointCloud pc;
         pcl::fromROSMsg(*msg, pc);
-        observed = ma_map_->process_cloud(std::move(pc), stamp_to_sec(msg->header.stamp));
-        if (observed) {
-            const auto cloud_clock = input_gate_.on_cloud();
-            sync_mapping_clock_generation(cloud_clock.rollback_epoch);
-        }
+        observed = ma_map_->process_cloud(std::move(pc), stamp_to_sec(msg->header.stamp), &overloaded);
     }
     if (crossing_guard_) {
-        if (observed && mapping_odom_ready_ && msg->header.frame_id == frame_id) {
-            crossing_guard_->observe_map(*ma_map_, stamp_to_sec(msg->header.stamp), clock_obs.now_sec);
-            if (tracks_pub_->get_subscription_count()) {
-                const auto motion = crossing_guard_->snapshot([this]() { return clock_.nowSec(); });
-                tracks_pub_->publish(motion_markers(motion, msg->header));
+        if (observed && mapping_odom_ready_) {
+            const auto pose = get_current_pose();
+            Eigen::Vector2d pos = Eigen::Vector2d::Zero(), blind = Eigen::Vector2d::Zero();
+            if (pose) {
+                pos = pose->p.head<2>();
+                blind = Eigen::Rotation2Dd(pose->yaw) * blind_axis_;
             }
+            overloaded =
+                !crossing_guard_->observe_map(*ma_map_, stamp_to_sec(msg->header.stamp), clock_obs.now_sec, pos, blind);
         } else {
             crossing_guard_->reset();
         }
+    }
+    if (overloaded) {
+        input_gate_.on_capacity_exceeded();
+    } else if (observed) {
+        const auto cloud_clock = input_gate_.on_cloud();
+        sync_mapping_clock_generation(cloud_clock.rollback_epoch);
+    }
+    if (crossing_guard_ && (observed || overloaded) && tracks_pub_->get_subscription_count()) {
+        const auto motion = crossing_guard_->snapshot([this]() { return clock_.nowSec(); });
+        tracks_pub_->publish(motion_markers(motion, msg->header));
     }
     const auto grid_map = ma_map_->get_grid_map();
     if (grid_map) {
@@ -1354,7 +1435,65 @@ void GlobalPlanner2d::pub_callback() {
     }
 }
 
-void GlobalPlanner2d::target_callback(const geometry_msgs::msg::PoseStamped::SharedPtr& msg) {
+void GlobalPlanner2d::acknowledge_locked(uint8_t state) {
+    ack_.state = state;
+    ack_.stamp = nh->now();
+    result_pub_->publish(ack_);
+}
+
+void GlobalPlanner2d::task_callback(const Task& request) {
+    bool cancelled = false;
+    {
+        std::lock_guard<std::mutex> lock(nav_task_mtx_);
+        if (!request.task_id || request.episode_id != ack_.episode_id || request.task_id < ack_.task_id) return;
+        if (request.task_id == ack_.task_id) {
+            if (request.target_id != ack_.target_id) return;
+            if (!request.cancel || ack_.state != Result::RUNNING) {
+                result_pub_->publish(ack_);
+                return;
+            }
+            ++nav_task_gen_;
+            goal_poses_.clear();
+            old_goal_pose_.reset();
+            nav_state = replan::FsmReplan::PathState::IDLE;
+            {
+                std::lock_guard<std::mutex> traj_lock(traj_handoff_mtx_);
+                clear_pending_handoff_locked();
+            }
+            cmd_vel_pub_->publish(geometry_msgs::msg::Twist {});
+            acknowledge_locked(Result::CANCELLED);
+            cancelled = true;
+        } else if (request.cancel) {
+            return;
+        }
+    }
+    if (cancelled) {
+        revoke_active_trajectory();
+        return;
+    }
+    if (request.task_id <= last_request_id_) return;
+    const auto& header = request.goal.header;
+    if (header.stamp.sec < 0 || header.stamp.nanosec >= 1000000000u) return;
+    const auto age = (nh->now() - rclcpp::Time(header.stamp)).seconds();
+    if (age < -0.05 || age > 0.5) return;
+    last_request_id_ = request.task_id;
+    const auto& q = request.goal.pose.orientation;
+    if (header.frame_id == frame_id && std::abs(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w - 1.0) < 1e-4) {
+        target_callback(std::make_shared<geometry_msgs::msg::PoseStamped>(request.goal), &request);
+    }
+    std::lock_guard<std::mutex> lock(nav_task_mtx_);
+    if (ack_.task_id != request.task_id) {
+        Result rejected;
+        rejected.episode_id = request.episode_id;
+        rejected.task_id = request.task_id;
+        rejected.target_id = request.target_id;
+        rejected.state = Result::REJECTED;
+        rejected.stamp = nh->now();
+        result_pub_->publish(rejected);
+    }
+}
+
+void GlobalPlanner2d::target_callback(const geometry_msgs::msg::PoseStamped::SharedPtr& msg, const Task* request) {
     // logger::info(
     //     logger::ros2,
     //     "Received target pose with position ({:2f},{:2f},{:2f})",
@@ -1362,7 +1501,7 @@ void GlobalPlanner2d::target_callback(const geometry_msgs::msg::PoseStamped::Sha
     //     msg->pose.position.y,
     //     msg->pose.position.z
     // );
-    warn_frame_mismatch_once(target_frame_warned_, config.target_topic_name, msg->header.frame_id, frame_id);
+    if (!accepts_frame(target_frame_warned_, config.target_topic_name, msg->header.frame_id, frame_id)) return;
     if (!mapInitialized) {
         logger::warn(logger::ros2, "map no init");
         return;
@@ -1375,7 +1514,7 @@ void GlobalPlanner2d::target_callback(const geometry_msgs::msg::PoseStamped::Sha
     const Eigen::Vector3d goal(goal_xy.x(), goal_xy.y(), 1.0);
     {
         std::lock_guard<std::mutex> lock(nav_task_mtx_);
-        if (old_goal_pose_.has_value() && old_goal_pose_.value() == goal) {
+        if (!request && old_goal_pose_.has_value() && old_goal_pose_.value() == goal) {
             //logger::warn(logger::ros2,"old_goal_pose_==goal");
             return;
         }
@@ -1388,8 +1527,14 @@ void GlobalPlanner2d::target_callback(const geometry_msgs::msg::PoseStamped::Sha
     // goal_poses_/nav_state/计时字段会被 planner 组并发读取，短临界区内整体更新。
     {
         std::lock_guard<std::mutex> lock(nav_task_mtx_);
-        if (old_goal_pose_.has_value() && old_goal_pose_.value() == goal) {
+        if (!request && old_goal_pose_.has_value() && old_goal_pose_.value() == goal) {
             return;
+        }
+        if (request) {
+            if (ack_.state == Result::RUNNING) acknowledge_locked(Result::CANCELLED);
+            ack_.task_id = request->task_id;
+            ack_.target_id = request->target_id;
+            acknowledge_locked(Result::RUNNING);
         }
         goal_poses_.assign(1, temp_goal_pose);
         nav_state = replan::FsmReplan::PathState::RUNNING;
@@ -1410,7 +1555,7 @@ void GlobalPlanner2d::target_callback(const geometry_msgs::msg::PoseStamped::Sha
 }
 
 void GlobalPlanner2d::waypoints_callback(const nav_msgs::msg::Path::SharedPtr& msg) {
-    warn_frame_mismatch_once(waypoints_frame_warned_, config.waypoints_topic_name, msg->header.frame_id, frame_id);
+    if (!accepts_frame(waypoints_frame_warned_, config.waypoints_topic_name, msg->header.frame_id, frame_id)) return;
     if (!mapInitialized) {
         logger::warn(logger::ros2, "map no init");
         return;
@@ -1432,7 +1577,10 @@ void GlobalPlanner2d::waypoints_callback(const nav_msgs::msg::Path::SharedPtr& m
     parsed_goals.reserve(msg->poses.size());
     for (size_t i = 0; i < msg->poses.size(); ++i) {
         const auto& ps = msg->poses[i];
-        warn_frame_mismatch_once(waypoints_frame_warned_, config.waypoints_topic_name, ps.header.frame_id, frame_id);
+        // Path 子点未单列 frame 时继承已经校验的路径头；显式冲突则整条拒收。
+        if (!ps.header.frame_id.empty()
+            && !accepts_frame(waypoints_frame_warned_, config.waypoints_topic_name, ps.header.frame_id, frame_id))
+            return;
         const Eigen::Vector2d xy(ps.pose.position.x, ps.pose.position.y);
         if (!xy.allFinite()) {
             logger::warn(logger::ros2, "Reject waypoints path: non-finite pose at index {}", i);
@@ -1492,6 +1640,7 @@ void GlobalPlanner2d::publish_clicked_regions() {
     clicked_region_pub_->publish(regions);
 }
 void GlobalPlanner2d::clicked_point_callback(const geometry_msgs::msg::PointStamped::SharedPtr& msg) {
+    if (!accepts_frame(clicked_frame_warned_, config.clickedPoint_topic_name, msg->header.frame_id, frame_id)) return;
     clicked_points_.push_back(msg->point);
     logger::info(
         logger::ros2,

@@ -127,6 +127,11 @@ public:
     auto update(const LocalTerrainFrame& frame) -> void;
     auto updateChanged(const LocalTerrainFrame& frame) -> bool;
 
+    // 仅本帧原始投影（不含临时缺面余量），供保存；下次更新/重置/调整尺寸后失效。
+    auto observedCells() const -> std::span<const size_t> {
+        return {occupied_.data(), observed_count_};
+    }
+
     auto occupancy() const -> std::span<const uint8_t> {
         return occ_;
     }
@@ -135,6 +140,7 @@ private:
     grid_map::GridGeometry geom_;
     std::vector<uint8_t> occ_;
     std::vector<size_t> occupied_;
+    size_t observed_count_ = 0;
     std::vector<size_t> next_;
 };
 

@@ -12,6 +12,8 @@
 
 `GlobalPlanner2d` 在 [src/ros2](../src/ros2/) 中承担地图更新、规划/控制回调、状态与通信编排；这不是已完成的薄壳隔离。
 
+联合仿真可指定 `task_episode`（ROS 参数，默认 0，正 uint32 仅允许 `use_sim_time=true`）。正值时单写者用 `ma_task_interfaces/Task` → `/ma_nav/task` 替代单点和多点输入，`/ma_nav/result` 返回 `Result`，均 reliable 深度 10；旧 `Int16` 仅供观察。单点坐标为配置 frame 的米、单位四元数，时间为 ROS 时钟，新请求允许提前 50 ms、迟到 500 ms。局号随进程重建；任务号从 1 递增，同号同目标为重传，重发最近确认，不重新规划。`target_id=0` 表示非巡逻。控制组同步借用请求，接受时在 `nav_task_mtx_` 内关联规划代次，旧任务被替换或显式取消发 CANCELLED，拒绝非法目标发 REJECTED；成功为 SUCCESS，超时等为 FAILED，不推断 BLOCKED。只有当前代次可发布终态。该接口依赖上层工作区 `ma_task_interfaces`，不进入离线核心。
+
 ## 当前 CMake 结构与直接依赖
 
 箭头为调用/链接方 → 依赖；这里只列一方 `target_link_libraries` 声明，不声称已验证完整传递依赖。各库还直接链接 spdlog、Eigen3、yaml-cpp、PCL、OSQP/OsqpEigen 或 qpOASES 等第三方库，完整声明见各 `CMakeLists.txt`。
@@ -29,6 +31,8 @@ path_planning → 3d_occ_map + utils
 根 `CMakeLists.txt` 提供 `MA_NAV_WITH_ROS2`（默认 `ON`；`OFF` 时跳过 ROS 目标和包导出；只有同时关闭 `BUILD_TESTING` 才不构建离线程序）和 `MA_NAV_ENABLE_LTO`（默认 `ON`），`include(CTest)` 使 `BUILD_TESTING` 默认 `ON` 并加入 `src/test/`。`MA_NAV_WITH_ROS2=OFF` 且未关闭测试时仍会构建 `src/test/` 的离线程序（含 `bench_nav_pipeline`）；`-DBUILD_TESTING=OFF` 才不构建测试/离线工具。`src/test/` 构建离线比较、优化、地图转换、地形回放与核心管线基准程序；CTest 仅注册单项 `nav_pipeline_sanity`（运行 `bench_nav_pipeline --sanity-only`）。选项默认与构建命令见 [TOOLCHAIN.md](TOOLCHAIN.md)，验证状态见 [STANDARD_GAPS.md](STANDARD_GAPS.md)。
 
 ## 通信与执行边界
+
+所有输入坐标均按配置的 `ros2.frame_id` 解释，节点不执行 TF 转换。点云、两路里程计、目标、路径头和点选消息的空或错误 frame 逐帧拒收；`Path` 子点可继承路径头，显式冲突则整条拒收。拒收不刷新输入时效、不开新任务。独立建图位姿无效时，后续点云需等有效位姿。
 
 节点 main 创建 `MultiThreadedExecutor`（线程数来自 YAML `ros2.num_threads`，`0` 表示交由 rclcpp 选择），使用 [`executor.spin()`](nav_safety/07_executor.md) 调度各回调组。
 
@@ -58,10 +62,16 @@ path_planning → 3d_occ_map + utils
 
 ## 导航安全行为与问题记录
 
-- [仿真长直起步](nav_safety/17_start_acc.md)：`planner_config.replan_params.start_acc` 只设置新任务静止起步的 MA Spline 加速度边界，默认关闭，仿真模板取 2.0 m/s²。MPC 和 FoldGuard 继续使用原投影进度。
+- 主动避障 28–35：[拒绝反馈](nav_safety/28_rejection.md)、[足迹](nav_safety/29_footprint.md)、[速度估计](nav_safety/30_velocity.md)、[时序查询](nav_safety/31_dynamic_cost.md)、[动态 QP](nav_safety/32_active_mpc.md)、[绕行保持](nav_safety/33_pass.md)、[候选评分](nav_safety/34_score.md)、[二次参考](nav_safety/35_refine.md)和[本轮验证](nav_safety/35_validation.md)。地图组独占足迹帧龄，`MotionFrame` 按值传递二值掩码。规划器和控制器共享软距离查询，控制侧 `solve_tracking` 在求解前取快照，求解后重新取图和运动快照做独立硬复核。
+- [低速起步](nav_safety/17_start_acc.md)：`planner_config.replan_params.start_acc` 用于长直冷启动、绕行转直时的样条加速度边界及控制侧起步补偿。缺省关闭，仿真模板取 2.0 m/s²。MPC 和 FoldGuard 继续使用原投影进度。
+- [平地地图与点位](nav_safety/38_flat_map.md)：RMUC2027 red1 的普通坡面禁行由独立 PGM 提供，限高区和地形先验沿用测绘原件。规划组直接传递任务点，不再生成坡沿临时点。切换地图不会切换决策目标。
+- [交会、受阻与隧道](nav_safety/40_flat_execution.md)：控制组按雷达安装方向和相对接近速度保护盲侧车角。折叠期间限制巡航速度，FoldGuard 保留最终停车权。验证见[六车实测](nav_safety/43_flat_validation.md)。
 - 感知与输入：[地图模式](nav_safety/12_map_modes.md)、[断流保护](nav_safety/06_input_timeout.md)、[原交叉预警](nav_safety/13_crossing_guard.md)。导航模式地图组把当帧确认命中交给 `DynamicTracker`；`CrossingGuard` 锁内复制 `MotionFrame`，规划与控制分别复核。调试云按订阅采集，预测不写占据图。实车与仿真走同一实现。
 - 动态感知：[六车基准与 RViz](nav_safety/18_dynamic_benchmark.md)、[命中与占据](nav_safety/19_current_hits.md)、[遮挡与清除](nav_safety/20_visibility.md)、[悬空结构](nav_safety/21_overhang.md)、[体素聚类](nav_safety/22_dbscan.md)。
 - 动态规划：[CV 与关联](nav_safety/23_tracking.md)、[合并与重关联](nav_safety/24_occlusion.md)、[时序距离](nav_safety/25_dynamic_risk.md)、[样条候选](nav_safety/26_dynamic_spline.md)、[制动与实测](nav_safety/27_dynamic_validation.md)。
+- 交互避障更新：`DynamicObstacleLayer` 仅在导航融合层为近场成片前景增加距离递减的缺面余量。保存用 `observedCells()` 取实际投影；跟踪仍只读当帧确认命中。`DynamicTracker` 支持慢速起步和减速滞回。STVL 新体素被拒收时 `MaMap::process_cloud` 不提交该帧，跟踪命中超过 4096 或簇/轨迹超过 32 时 `MotionFrame::overloaded` 置位。两者均经 `InputGate` 撤销执行权，健康观测后需新规划才能恢复。
+- `FsmReplan` 对近场绕行保留临时通过点，直达恢复时尝试缩短绕路。动态预警区可提前比较侧向样条，制动窗口外的预测交叉优先连续换轨；旧轨迹触犯地图硬净空、近端冲突或必要替换失败仍撤销。最终目标受阻先在到达圆内找停车点，无解等待；持续互等时检查横移让行空间。临时引导和让行均不推进任务点，解除后重规划到原目标，原截止时间有效。
+- [执行安全](../src/planner/controller/include/controller/execution_safety.hpp)负责 MPC 分段净空、动态间距、制动包络和无进展判断；盲侧斜向接近时先依据当帧前景检查向车角靠拢的分量，再由[控制限幅](../src/planner/controller/include/controller/mpc.h)按实际周期积分。控制组在折叠限速后分别按实测速度与最终指令复查融合地图到刹停的整段，再核对动态风险和任务代次。持续有驱动指令却无位移时停车，重试两侧绕行，耗尽后保持零速。局部进度计时与受阻区域的重试次数分开重置。`GlobalPlanner2d` 保有跨组交接、任务计时、反馈和实际发布权。
 - 搜索与任务：[起点恢复](nav_safety/09_start_snap.md)、[搜索预算](nav_safety/15_search_budget.md)、[目标外推](nav_safety/10_goal_adjustment.md)、[碰撞撤销](nav_safety/01_collision_stop.md)、[最终停车](nav_safety/11_stop_at_goal.md)。
 - [终点平滑减速](nav_safety/11b_final_approach.md)：进入最终半径后，仍向规划停车点接近的安全末段继续由 MPC 跟踪。`plan()` 返回可用轨迹不代表任务完成；只有 `remaining_goals == 0` 才按到达收尾。
 - 运动控制：[实际周期](nav_safety/02_control_period.md)、[速度反馈](nav_safety/04_velocity_feedback.md)、[合量限制](nav_safety/14_vector_limits.md)、[反向抢占](nav_safety/03_reverse_preemption.md)、[制动上限](nav_safety/05_braking.md)、[预测净空](nav_safety/08_prediction_check.md)。[执行器](nav_safety/07_executor.md)允许规划和控制并行。控制拒绝预测轨迹后禁止旧规划提交，由规划组消费重规划请求。

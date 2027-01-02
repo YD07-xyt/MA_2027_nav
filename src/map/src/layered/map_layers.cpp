@@ -285,6 +285,10 @@ auto DynamicObstacleLayer::resize(
     const Eigen::Vector2i& shift,
     bool preserve_data
 ) -> void {
+    // 仅搬运真实投影；余量依赖分辨率和位姿，由下一帧重新生成。
+    for (size_t i = observed_count_; i < occupied_.size(); ++i)
+        occ_[occupied_[i]] = 0;
+    observed_count_ = 0;
     occupied_.clear();
     if (!new_geom.isValid()) {
         geom_ = grid_map::GridGeometry {};
@@ -297,10 +301,12 @@ auto DynamicObstacleLayer::resize(
         for (size_t i = 0; i < occ_.size(); ++i) {
             if (occ_[i]) occupied_.push_back(i);
         }
+        observed_count_ = occupied_.size();
     }
 }
 
 auto DynamicObstacleLayer::reset() -> void {
+    observed_count_ = 0;
     for (size_t i: occupied_)
         occ_[i] = 0;
     occupied_.clear();
@@ -316,14 +322,64 @@ auto DynamicObstacleLayer::updateChanged(const LocalTerrainFrame& frame) -> bool
     }
     next_.clear();
     bool added = false;
-    // 2 只在本次光栅化期间表示已访问，兼容重复点和重叠投影。
-    forEachTerrainCell(geom_, frame.obstacle_cells, frame.terrain_resolution, [&](int x, int y) {
+    // 临时值 2 为本帧 STVL，3 为近场观测余量；后者不能参与邻域计数或跨帧传播。
+    auto mark = [&](int x, int y, uint8_t value) {
         const size_t i = static_cast<size_t>(geom_.toAddress(x, y));
-        if (occ_[i] == 2) return;
+        if (occ_[i] >= 2) return;
         added |= occ_[i] == 0;
         next_.push_back(i);
-        occ_[i] = 2;
-    });
+        occ_[i] = value;
+    };
+    forEachTerrainCell(geom_, frame.obstacle_cells, frame.terrain_resolution, [&](int x, int y) { mark(x, y, 2); });
+    // 近车可能只剩远侧表面回波。仅对有局部成片证据的前景留余量，不膨胀静态墙、孤点或原始跟踪输入。
+    observed_count_ = next_.size();
+    if (frame.has_robot_pos && observed_count_ >= 2) {
+        const int ny = geom_.voxel_num.y();
+        for (size_t j = 0; j < observed_count_; ++j) {
+            const Eigen::Vector2i cell(next_[j] / ny, next_[j] % ny);
+            // 在 1 m 内保留完整缺面余量，向 3 m 渐退，避免远处横穿引起左右路线反复切换。
+            const double range = (geom_.indexToPos(cell) - frame.robot_pos).norm();
+            // 贴身时可能看不见最近车角；额外预留最多 10 cm，不扩大远端预警带。
+            double padding = .28 * std::clamp((3. - range) * .5, 0., 1.) + .10 * std::clamp((1.2 - range) * 2., 0., 1.);
+            if (padding < geom_.resolution || (observed_count_ < 5 && range >= 1.)) continue;
+            int support = 0;
+            for (int dx = -2; dx <= 2 && support < 5; ++dx) {
+                for (int dy = -2; dy <= 2; ++dy) {
+                    const Eigen::Vector2i p(cell.x() + dx, cell.y() + dy);
+                    if (geom_.isInside(p) && occ_[geom_.toAddress(p)] == 2) ++support;
+                }
+            }
+            // 贴身时可能仅见两个已确认投影格。只补一个底盘半径，孤格、远端稀疏回波不扩张。
+            if (support < 2) continue;
+            if (support < 5) padding = frame.robot_footprint_radius * std::clamp((1. - range) / .3, 0., 1.);
+            // 近车的两维轮廓已显露时，不能再从每个边缘补一整块缺面，否则墙边通路会反复开闭。
+            // 只读本帧实际投影；稀疏、单线切面沿用原余量。扫描有固定上限且只在贴近时执行。
+            if (padding > .25 && support >= 5 && observed_count_ >= 16) {
+                const int cells = static_cast<int>(std::min(10., .5 / geom_.resolution));
+                int count = 0;
+                Eigen::Vector2i lo = cell, hi = cell;
+                for (int dx = -cells; dx <= cells; ++dx) {
+                    for (int dy = -cells; dy <= cells; ++dy) {
+                        const Eigen::Vector2i p(cell.x() + dx, cell.y() + dy);
+                        if (!geom_.isInside(p) || occ_[geom_.toAddress(p)] != 2) continue;
+                        ++count;
+                        lo = lo.cwiseMin(p);
+                        hi = hi.cwiseMax(p);
+                    }
+                }
+                if (count >= 16 && (hi - lo).minCoeff() * geom_.resolution >= .30) padding = .25;
+            }
+            if (!(padding >= geom_.resolution)) continue;
+            const int radius = static_cast<int>(std::min(16., std::floor(padding / geom_.resolution)));
+            for (int dx = -radius; dx <= radius; ++dx) {
+                for (int dy = -radius; dy <= radius; ++dy) {
+                    if ((dx * dx + dy * dy) * geom_.resolution * geom_.resolution > padding * padding) continue;
+                    const Eigen::Vector2i p(cell.x() + dx, cell.y() + dy);
+                    if (geom_.isInside(p)) mark(p.x(), p.y(), 3);
+                }
+            }
+        }
+    }
     const bool changed = added || occupied_.size() != next_.size();
     for (size_t i: occupied_)
         occ_[i] = 0;

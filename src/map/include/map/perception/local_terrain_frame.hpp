@@ -19,6 +19,7 @@ struct LocalTerrainFrame {
     bool has_robot_pos = false;
     // true 时 free_cells 来自已累积多帧 3D 证据（如 OnlineTerrainMapper），单帧即可清除旧 OCCUPIED
     bool authoritative_free = false;
+    bool capacity_exceeded = false; // STVL 无法收纳新体素；不得以不完整帧替换上一份融合占据。
 };
 
 } // namespace ma_map
