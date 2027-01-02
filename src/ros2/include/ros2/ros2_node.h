@@ -102,7 +102,6 @@ private:
     // 可选输入超时门控：内部读取注入时钟并输出原子快照，超时/时钟倒退/未收到时要求零速与新规划。
     control::InputGate input_gate_;
     control::ProgressGuard progress_guard_; // 控制组独占
-    Eigen::Vector2d blind_axis_ = Eigen::Vector2d::Zero(); // 车体系，按雷达视场下界归一化，只在初始化时写入
     int dynamic_rejections_ = 0; // 控制组独占，仅连续拒绝同一活动轨迹时累计
     int detour_request_ = 0; // nav_task_mtx_ 保护，与 prediction_replan_ 同步消费
 

@@ -318,13 +318,6 @@ GlobalPlanner2d::GlobalPlanner2d(rclcpp::Node::SharedPtr nh_, std::string params
     brake.brake_acc = std::min(brake.brake_acc, brake_limit);
     brake.brake_acc_max = std::min(brake.brake_acc_max, brake_limit);
     fsm_replanner.set_param(config.planner_config);
-    const auto sensor = ma_map_->get_config();
-    const double lower = sensor.perception_fov_min_elev_deg - sensor.perception_fov_margin_deg;
-    if (lower < 0. && lower > -90.) {
-        Eigen::Matrix<double, 6, 1> extrinsics;
-        extrinsics << sensor.perception_t_base_lidar, sensor.perception_rpy_deg;
-        blind_axis_ = build_T_base_imu(extrinsics).linear().col(2).head<2>() / std::sin(lower * M_PI / 180.);
-    }
 
     // 时间源：use_sim_time=true 时全程跟随 /clock（仿真/回放）；false 使用 steady_clock（真机）。
     if (!nh->has_parameter("use_sim_time")) {
@@ -872,8 +865,7 @@ void GlobalPlanner2d::controller_callback() {
         return;
     }
 
-    std::array<Eigen::Vector2d, 2> corners;
-    const auto dynamic = crossing_guard_ ? crossing_guard_->snapshot(read_now, &corners) : ma_map::MotionFrame {};
+    const auto dynamic = crossing_guard_ ? crossing_guard_->snapshot(read_now) : ma_map::MotionFrame {};
     const double check_time = read_now();
     const auto& limits = planner.path_planning_params;
     const Eigen::Vector2d measured = current_pose_snapshot->v.head<2>();
@@ -920,21 +912,6 @@ void GlobalPlanner2d::controller_callback() {
             );
         }
     }
-    const Eigen::Vector2d blind = Eigen::Rotation2Dd(yaw) * blind_axis_;
-    if (crossing_guard_ && !awaiting_brake_stop_ && !fold_decision.gate_active && launch == 0.) {
-        control::limit_corner_closing(
-            u_cmd,
-            previous,
-            pos,
-            blind,
-            dynamic,
-            check_time,
-            dt_ctrl,
-            decel,
-            limits.safe_threshold,
-            corners
-        );
-    }
     // 折叠期间按实际周期收敛到隧道巡航速度；未确认反馈的停车门禁仍有最终否决权。
     const double cruise = fold_decision.fold_cmd ? std::min(1.5, limits.max_vel) : limits.max_vel;
     if (fold_decision.fold_cmd && previous.norm() > cruise && !awaiting_brake_stop_) {
@@ -953,18 +930,6 @@ void GlobalPlanner2d::controller_callback() {
         awaiting_brake_stop_,
         launch
     );
-    if (blind_axis_.squaredNorm() > 1. && !awaiting_brake_stop_) {
-        const bool confined =
-            vel_world.dot(blind) > vel_world.norm()
-            && std::any_of(predicted_states.begin(), predicted_states.end(), [&](const auto& state) {
-                   return execution_map->getDistance(state.template head<2>()) < 2. * limits.safe_threshold;
-               });
-        const bool clear_axis = confined && crossing_guard_ && caution == 0. && !corners[0].allFinite()
-            && !corners[1].allFinite() && !fold_decision.fold_cmd
-            && (pos - predicted_states.back().head<2>()).norm() > .6
-            && execution_map->getDistance(pos + .5 * previous) > limits.safe_threshold;
-        control::limit_blind_approach(vel_world, previous, blind, decel, limits.safe_threshold, confined, clear_axis);
-    }
     if (control::FoldGuard::apply_velocity_gate(vel_world, fold_decision)) {
         warn_fold_gate_throttled();
     }
@@ -1363,14 +1328,7 @@ void GlobalPlanner2d::map_callback(const sensor_msgs::msg::PointCloud2::SharedPt
     }
     if (crossing_guard_) {
         if (observed && mapping_odom_ready_) {
-            const auto pose = get_current_pose();
-            Eigen::Vector2d pos = Eigen::Vector2d::Zero(), blind = Eigen::Vector2d::Zero();
-            if (pose) {
-                pos = pose->p.head<2>();
-                blind = Eigen::Rotation2Dd(pose->yaw) * blind_axis_;
-            }
-            overloaded =
-                !crossing_guard_->observe_map(*ma_map_, stamp_to_sec(msg->header.stamp), clock_obs.now_sec, pos, blind);
+            overloaded = !crossing_guard_->observe_map(*ma_map_, stamp_to_sec(msg->header.stamp), clock_obs.now_sec);
         } else {
             crossing_guard_->reset();
         }

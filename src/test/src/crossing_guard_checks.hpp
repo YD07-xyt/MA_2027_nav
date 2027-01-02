@@ -120,6 +120,11 @@ inline auto check_crossing_guard() -> bool {
     check(guard.crosses(path, 0.8, 18.2, 0.2), "one voxel per frame after float rounding");
     guard.observe_map(cloud, 8.3, 18.3);
     check(!guard.crosses(path, 0.8, 18.3, 0.2), "duplicate revision invalidates prediction");
+    planner::CrossingGuard sparse;
+    ++cloud.revision;
+    cloud.dynamic = {{1.10f, -.80f, .19f}};
+    check(sparse.observe_map(cloud, 1., 5.), "single confirmed voxel fits hit capacity");
+    check(!sparse.snapshot([]() { return 5.1; }).count, "single confirmed voxel must not create a track");
     ma_map::DynamicTracker tracker;
     auto pair = [&](int k, bool merged) {
         std::vector<Eigen::Vector3f> hits;
@@ -216,78 +221,6 @@ inline auto check_crossing_guard() -> bool {
         "hard check includes third vehicle outside soft shortlist"
     );
     control::ProgressGuard progress;
-    Eigen::Vector2d oblique(.6, -.85);
-    control::limit_blind_approach(oblique, {.6, -.82}, {0., -1.68}, 3., .2);
-    check(
-        std::abs(oblique.y() * oblique.y() / 6. - .1 * oblique.y() - .2) < 1e-6 && oblique.x() == .6,
-        "keep lateral blind-side escape and reserve one observation before braking"
-    );
-    Eigen::Vector2d visible(.6, 1.12);
-    control::limit_blind_approach(visible, {.6, 1.09}, {0., -1.68}, 3., .2);
-    check(visible.y() == 1.12, "no speed limit toward visible side");
-    Eigen::Vector2d narrow(.1, -.73);
-    control::limit_blind_approach(narrow, {.1, -.70}, {0., -1.68}, 3., .3, true);
-    check(
-        std::abs(narrow.y() * narrow.y() / 6. - .3 * narrow.y() - .3) < 1e-6 && narrow.x() == .1,
-        "confined blind approach keeps three frames for association before braking"
-    );
-    Eigen::Vector2d rotating(0., -1.6);
-    control::limit_blind_approach(rotating, {0., -1.58}, {0., -1.68}, 3., .2);
-    check(rotating.y() == -1.58, "entering blind sector does not command a speed step");
-    Eigen::Vector2d unseen(.25, -.65);
-    control::limit_blind_approach(unseen, {.23, -.65}, {0., -1.68}, 3., .3, true, true);
-    check(
-        unseen.x() >= .23 && unseen.x() < .24 && unseen.y() == -.65,
-        "limit unseen lateral drift without slowing travel"
-    );
-    ma_map::MotionFrame corner;
-    corner.count = 1;
-    corner.targets[0].center = {.72, -.45};
-    corner.targets[0].radius = .1;
-    const auto approach = [&](double vx, double now) {
-        Eigen::Vector2d u(.2, -.4);
-        control::limit_corner_closing(u, {vx, -.72}, {0., 0.}, {0., -1.68}, corner, now, .01, 3., .3);
-        return u;
-    };
-    check(approach(.23, 0.) == Eigen::Vector2d(-3., -.4), "brake corner closing before motion confirmation");
-    check(approach(-.23, 0.).x() == .2 && approach(.23, .21).x() == .2, "keep escape or expired observation");
-    corner.targets[0].center = {1., -.78};
-    corner.targets[0].moving = true;
-    corner.targets[0].velocity = {-.95, 0.};
-    check(approach(.23, 0.).x() == -3., "oncoming corner accounts for relative lateral travel");
-    corner.targets[0].velocity = {.95, 0.};
-    check(approach(.23, 0.).x() == .2, "departing traffic does not extend the corner guard");
-    corner.targets[0].center = {.94, -.36};
-    corner.targets[0].velocity = {-.37, -.13};
-    check(approach(.2, 0.).x() < 0., "partial flank return brakes before the other chassis disappears");
-    corner.targets[0].center = {.65, -.45};
-    check(approach(0., 0.).x() == 0., "no renewed corner closing while the flank remains occupied");
-    corner.targets[0].missed = .1;
-    check(approach(.23, 0.).x() == .2, "coasting track cannot trigger corner correction");
-    {
-        planner::CrossingGuard sparse;
-        ++cloud.revision;
-        cloud.dynamic = {{1.10f, -.80f, .19f}};
-        sparse.observe_map(cloud, 1., 5., {0., 0.}, {0., -1.68});
-        const auto lateral = [&](double now, double vx) {
-            std::array<Eigen::Vector2d, 2> points;
-            const auto shot = sparse.snapshot([now]() { return now; }, &points);
-            check(!shot.count, "single confirmed voxel must not create a track");
-            Eigen::Vector2d u(.3, -.6);
-            control::limit_corner_closing(u, {vx, -.72}, {0., 0.}, {0., -1.68}, shot, now, .01, 3., .3, points);
-            return u;
-        };
-        check(lateral(5.1, .2) == Eigen::Vector2d(-3., -.6), "blind flank guards before DBSCAN");
-        check(lateral(5.1, -.2).x() == .3 && lateral(5.21, .2).x() == .3, "preserve escape and expire flank hit");
-        ++cloud.revision;
-        cloud.dynamic = {{.36f, -.58f, .19f}};
-        sparse.observe_map(cloud, 1.2, 5.2, {0., 0.}, {0., -1.68});
-        check(lateral(5.22, -.2) == Eigen::Vector2d(.3, 3.), "late blind return brakes approach but keeps steering");
-        ++cloud.revision;
-        cloud.dynamic.clear();
-        sparse.observe_map(cloud, 1.3, 5.3, {0., 0.}, {0., -1.68});
-        check(lateral(5.31, .2).x() == .3, "empty observation drops old flank hit");
-    }
     for (int retry = 1; retry <= 3; ++retry) {
         int request = 0;
         for (int i = 0; i < 160 && !request; ++i)
